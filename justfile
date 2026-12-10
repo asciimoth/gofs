@@ -13,6 +13,18 @@ test-min:
 test-race:
     go test -race -count=1 ./...
 
+# Fuzz every target for 5 seconds by default.
+fuzz $fuzz_time="5s":
+    #!/bin/sh -eu
+    packages=$(go list ./...)
+    for package in $packages; do
+        listed=$(go test -list '^Fuzz' "$package")
+        targets=$(printf '%s\n' "$listed" | sed -n '/^Fuzz/p')
+        for target in $targets; do
+            go test -run '^$' -fuzz "^${target}$" -fuzztime "$fuzz_time" "$package"
+        done
+    done
+
 coverage:
     go test -coverprofile=coverage.out ./...
     go tool cover -func=coverage.out
@@ -25,7 +37,7 @@ govulncheck:
 verify:
     gobra -i gofs.go
 
-check: hooks test-race verify govulncheck
+check: hooks test-race fuzz verify govulncheck
 
 check-nix:
     nix flake check path:.
