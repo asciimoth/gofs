@@ -1,0 +1,106 @@
+package gofs
+
+// A successful parse supplies exactly the precondition for MustPath.
+func parsingClient(s string) {
+    p, err := ParsePath(s)
+    if err == nil {
+        q := MustPath(s)
+        assert p == q
+        spelling := q.String()
+        assert spelling == s
+    }
+    r := MustPath("/")
+    root := Root()
+    assert r == root
+}
+
+func nameClient(s string) {
+    n, err := ParseName(s)
+    if err == nil {
+        q := MustName(s)
+        assert n == q
+        spelling := q.String()
+        assert spelling == s
+    }
+}
+
+func navigationClient() {
+    var zero Path
+    root := Root()
+    zeroValid := zero.IsValid()
+    rootValid := root.IsValid()
+    zeroIsRoot := zero.IsRoot()
+    rootIsRoot := root.IsRoot()
+    assert !zeroValid && rootValid
+    assert !zeroIsRoot && rootIsRoot
+
+    zeroParent := zero.Parent()
+    rootParent := root.Parent()
+    assert zeroParent == zero && rootParent == root
+
+    zeroBase, zeroHasBase := zero.Base()
+    rootBase, rootHasBase := root.Base()
+    assert !zeroHasBase && !rootHasBase
+    assert zeroBase == Name{} && rootBase == Name{}
+}
+
+// Compose the public parse, append and navigation contracts.
+requires len(s) < maxPathLen
+func childClient(s string) {
+    name, parseErr := ParseName(s)
+    if parseErr != nil {
+        return
+    }
+
+    root := Root()
+    child, appendErr := root.Child(name)
+    assert appendErr == nil
+    spelling := child.String()
+    assert spelling == "/" + s
+
+    relative, ok := child.RelativeTo(root)
+    assert ok && relative != nil
+}
+
+requires canonicalPath(s) && len(s) > 1
+requires separatorCount(s[1:], 0) == 0
+func singleComponentClient(s string) {
+    p := MustPath(s)
+    root := Root()
+    names, ok := p.RelativeTo(root)
+    assert ok && len(names) == 1
+    spelling := names[0].String()
+    assert spelling == s[1:]
+}
+
+// Every component of a non-root relative suffix preserves its original bytes.
+requires canonicalPath(s) && canonicalPath(baseSpelling)
+requires baseSpelling != "/" && s != baseSpelling && componentPrefix(s, baseSpelling)
+requires separatorCount(s[len(baseSpelling)+1:], 0) == 1
+func twoComponentClient(s string, baseSpelling string) {
+    p := MustPath(s)
+    base := MustPath(baseSpelling)
+    names, ok := p.RelativeTo(base)
+    assert ok && len(names) == 2
+
+    ghost suffix := s[len(baseSpelling)+1:]
+    ghost separator := firstSlash(suffix)
+    ghost rest := suffix[separator+1:]
+    assert separatorCount(rest, 0) == 0
+    assert componentSpellings(rest) == seq[string]{rest}
+    first := names[0].String()
+    second := names[1].String()
+    assert first == suffix[:separator] && second == rest
+}
+
+// Callers can keep and edit a component slice after another call.
+func componentClient(p Path) {
+    first := p.Components()
+    second := p.Components()
+    if first != nil && second != nil {
+        assert len(first) == len(second)
+        saved := second[0]
+        first[0] = Name{}
+        assert second[0] == saved
+    }
+}

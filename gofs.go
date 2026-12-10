@@ -1,10 +1,3 @@
-// Package gofs provides file system abstractions.
+// Package gofs provides byte-preserving virtual filesystem paths, metadata
+// values and portable operation errors.
 package gofs
-
-// @ ensures name == "gofs"
-
-// Name returns the library name.
-// Stub. Remove when actual package code will be added.
-func Name() (name string) {
-	return "gofs"
-}

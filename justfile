@@ -33,9 +33,9 @@ coverage:
 govulncheck:
     govulncheck ./...
 
-# Verify the contract on the Go stub.
+# Verify the value contracts and reject the out-of-bounds negative control.
 verify:
-    gobra -i gofs.go
+    sh verification/check.sh
 
 check: hooks test-race fuzz verify govulncheck
 

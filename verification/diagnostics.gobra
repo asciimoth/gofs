@@ -1,0 +1,11 @@
+package gofs
+
+// Go uses fmt.Errorf to wrap the corresponding path or name sentinel.
+ensures err != nil
+func invalidName(s string) (err error)
+
+ensures err != nil
+func invalidPath(s string) (err error)
+
+ensures err != nil
+func pathTooLong() (err error)

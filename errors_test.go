@@ -1,0 +1,209 @@
+package gofs_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"strings"
+	"testing"
+
+	"github.com/asciimoth/gofs"
+)
+
+var coreCodes = []error{
+	gofs.ErrInvalidPath, gofs.ErrInvalidName, gofs.ErrInvalidLink, gofs.ErrInvalidOptions,
+	gofs.ErrNotExist, gofs.ErrExist, gofs.ErrNotDir, gofs.ErrIsDir, gofs.ErrNotEmpty,
+	gofs.ErrNotSymlink, gofs.ErrSameFile, gofs.ErrSymlink, gofs.ErrSymlinkLoop, gofs.ErrEscape,
+	gofs.ErrPermission, gofs.ErrNotSupported, gofs.ErrCrossDevice, gofs.ErrConflict,
+	gofs.ErrLocked, gofs.ErrClosed,
+}
+
+type lookalike struct{ error }
+
+func (lookalike) Is(error) bool { return true }
+
+// The type is comparable, but this particular value cannot be compared safely.
+type extensionError struct{ payload any }
+
+func (extensionError) Error() string { return "extension error" }
+
+type joined []error
+
+func (joined) Error() string     { return "joined" }
+func (j joined) Unwrap() []error { return j }
+
+func checkClass(t *testing.T, err, want error, effect gofs.Effect) {
+	t.Helper()
+	code, got := gofs.Classify(err)
+	if code != want || got != effect {
+		t.Fatalf("Classify(%v) = (%v, %v), want (%v, %v)", err, code, got, want, effect)
+	}
+}
+
+func TestCoreCodes(t *testing.T) {
+	if gofs.ErrNotExist != fs.ErrNotExist || gofs.ErrExist != fs.ErrExist ||
+		gofs.ErrClosed != fs.ErrClosed || gofs.ErrPermission != fs.ErrPermission ||
+		gofs.ErrNotSupported != errors.ErrUnsupported {
+		t.Fatal("standard sentinel identity lost")
+	}
+	seen := map[error]bool{}
+	for _, code := range coreCodes {
+		if seen[code] {
+			t.Fatalf("duplicate sentinel %v", code)
+		}
+		seen[code] = true
+		for _, err := range []error{code, fmt.Errorf("trace: %w", code), errors.Join(code)} {
+			checkClass(t, err, code, gofs.EffectNone)
+		}
+		checkClass(t, errors.New(code.Error()), nil, gofs.EffectUnknown)
+		checkClass(t, lookalike{code}, nil, gofs.EffectUnknown)
+	}
+}
+
+func TestOpError(t *testing.T) {
+	var absent *gofs.OpError
+	if absent.Error() == "" || absent.Unwrap() != nil || absent.Is(io.EOF) {
+		t.Fatal("invalid nil-receiver behavior")
+	}
+	bad := extensionError{[]int{1}}
+	for _, err := range []error{nil, absent, io.EOF, context.Canceled, bad, joined{},
+		errors.Join(io.EOF, gofs.ErrNotExist), errors.Join(gofs.ErrNotExist, gofs.ErrNotExist),
+		&gofs.OpError{Effect: 255}, &gofs.OpError{Code: bad, Effect: gofs.EffectNone}} {
+		checkClass(t, err, nil, gofs.EffectUnknown)
+	}
+	if (&gofs.OpError{Code: bad}).Is(bad) || (&gofs.OpError{Code: gofs.ErrExist}).Is(bad) ||
+		(&gofs.OpError{Code: gofs.ErrExist}).Is(nil) || (&gofs.OpError{}).Is(io.EOF) {
+		t.Fatal("unexpected code match")
+	}
+	if (&gofs.OpError{}).Error() == "" {
+		t.Fatal("missing diagnostic")
+	}
+	adapter := errors.New("revision mismatch")
+	e := &gofs.OpError{
+		Op: "rename", Stage: "publish", Path: gofs.MustPath("/a/\xff"),
+		NewPath: gofs.MustPath("/b"), Component: gofs.MustPath("/a"),
+		Code: adapter, Effect: gofs.EffectPartial, Err: errors.Join(io.EOF, gofs.ErrNotExist),
+	}
+	msg := e.Error()
+	for _, part := range []string{e.Op, e.Path.Display(), e.NewPath.Display(), e.Component.Display(),
+		e.Stage, adapter.Error(), e.Err.Error()} {
+		_, after, ok := strings.Cut(msg, part)
+		if !ok {
+			t.Fatalf("missing or out of order %q in %q", part, e.Error())
+		}
+		msg = after
+	}
+	for _, target := range []error{adapter, io.EOF, gofs.ErrNotExist} {
+		if !errors.Is(e, target) {
+			t.Fatalf("lost cause or code %v", target)
+		}
+	}
+	checkClass(t, adapter, nil, gofs.EffectUnknown)
+	checkClass(t, errors.Join(e), adapter, gofs.EffectPartial)
+	outer := &gofs.OpError{Effect: gofs.EffectApplied, Err: e}
+	wrapped := fmt.Errorf("trace: %w", outer)
+	checkClass(t, wrapped, nil, gofs.EffectApplied)
+	var boundary *gofs.OpError
+	if !errors.As(wrapped, &boundary) || boundary != outer || outer.Unwrap() != e {
+		t.Fatal("lost the operation boundary or its cause")
+	}
+	if !errors.Is(wrapped, adapter) {
+		t.Fatal("lost the inner code through the outer boundary")
+	}
+	checkClass(t, &gofs.OpError{Code: bad, Effect: gofs.EffectNone, Err: e}, nil, gofs.EffectUnknown)
+	checkClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: 255, Err: e}, nil, gofs.EffectUnknown)
+	checkClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: gofs.EffectUnknown}, gofs.ErrNotExist, gofs.EffectUnknown)
+	canceled := &gofs.OpError{Effect: gofs.EffectNone, Err: context.Canceled}
+	checkClass(t, canceled, nil, gofs.EffectNone)
+	if !errors.Is(canceled, context.Canceled) {
+		t.Fatal("lost the cancellation cause")
+	}
+}
+
+func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
+	code := gofs.ErrNotExist
+	e := &gofs.OpError{Op: "open", Path: gofs.MustPath("/a"), Code: code, Err: code}
+	want := "open: \"/a\": " + code.Error()
+	if got := e.Error(); got != want {
+		t.Fatalf("Error() = %q, want %q", got, want)
+	}
+	// Distinct causes still carry their own context, even when they match the code.
+	e.Err = fmt.Errorf("lookup: %w", code)
+	if !strings.Contains(e.Error(), e.Err.Error()) || e.Unwrap() != e.Err {
+		t.Fatalf("lost wrapped cause in %q", e.Error())
+	}
+}
+
+func FuzzOpError(f *testing.F) {
+	for i := range coreCodes {
+		f.Add(byte(i), byte(i%4), []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9})
+	}
+	f.Add(byte(0), byte(0), []byte{8, 2}) // errors.Join discards a nil child.
+	f.Fuzz(func(t *testing.T, selection, rawEffect byte, steps []byte) {
+		code := coreCodes[int(selection)%len(coreCodes)]
+		var err error = code
+		want, effect := code, gofs.EffectNone
+		// Keep the error tree small enough to format on failure.
+		for i, step := range steps {
+			if i == 32 {
+				break
+			}
+			switch step % 10 {
+			case 0:
+				err = fmt.Errorf("trace: %w", err)
+			case 1:
+				err = errors.Join(err)
+			case 2:
+				want, effect = nil, gofs.EffectUnknown
+				if err == nil {
+					want, effect = code, gofs.EffectNone
+				}
+				err = errors.Join(err, code)
+			case 3, 4:
+				want = code
+				if step%10 == 4 {
+					want = nil
+				}
+				effect = gofs.Effect(rawEffect)
+				p := gofs.MustPath(fmt.Sprintf("/%x", step))
+				e := &gofs.OpError{Op: "move", Stage: "publish", Path: p, NewPath: gofs.Root(), Component: p,
+					Code: want, Effect: effect, Err: err}
+				if !strings.Contains(e.Error(), p.Display()) {
+					t.Fatal("missing quoted operand")
+				}
+				if e.Is(code) != (want == code) || e.Unwrap() != err {
+					t.Fatal("lost boundary information")
+				}
+				err = e
+				if effect > gofs.EffectApplied {
+					want, effect = nil, gofs.EffectUnknown
+				}
+			case 5:
+				err = &gofs.OpError{Code: extensionError{[]byte{}}, Err: err}
+				want, effect = nil, gofs.EffectUnknown
+			case 6:
+				err = lookalike{code}
+				want, effect = nil, gofs.EffectUnknown
+			case 7:
+				var absent *gofs.OpError
+				if absent.Unwrap() != nil || absent.Is(code) || absent.Error() == "" {
+					t.Fatal("invalid nil receiver")
+				}
+				err = absent
+				want, effect = nil, gofs.EffectUnknown
+			case 8:
+				err = nil
+				want, effect = nil, gofs.EffectUnknown
+			case 9:
+				err = &gofs.OpError{}
+				if err.Error() == "" {
+					t.Fatal("missing diagnostic")
+				}
+				want, effect = nil, gofs.EffectUnknown
+			}
+			checkClass(t, err, want, effect)
+		}
+	})
+}

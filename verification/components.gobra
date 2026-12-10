@@ -1,0 +1,34 @@
+package gofs
+
+ghost
+requires 0 <= start && start <= len(s)
+ensures 0 <= count && count <= len(s) - start
+decreases len(s) - start
+pure func separatorCount(s string, start int) (count int) {
+    return start == len(s) ? 0 : separatorCount(s, start+1) + (s[start] == '/' ? 1 : 0)
+}
+
+// Models strings.IndexByte for a string that contains at least one slash.
+ghost
+requires separatorCount(s, 0) > 0
+ensures 0 <= index && index < len(s) && s[index] == '/'
+ensures forall i int :: { s[i] } 0 <= i && i < index ==> s[i] != '/'
+ensures separatorCount(s[index+1:], 0) == separatorCount(s, 0) - 1
+decreases
+pure func firstSlash(s string) (index int)
+
+ghost
+ensures len(parts) == separatorCount(s, 0) + 1
+decreases separatorCount(s, 0)
+pure func componentSpellings(s string) (parts seq[string]) {
+    return separatorCount(s, 0) == 0 ? seq[string]{s} :
+        seq[string]{s[:firstSlash(s)]} ++ componentSpellings(s[firstSlash(s)+1:])
+}
+
+// The adapters use strings.Count and strings.IndexByte with a slash separator.
+ensures count == separatorCount(s, 0)
+func countSeparators(s string) (count int)
+
+requires separatorCount(s, 0) > 0
+ensures index == firstSlash(s)
+func firstSeparator(s string) (index int)

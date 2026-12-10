@@ -50,6 +50,14 @@ jobs:
       - name: Test with race detection
         run: go test -race -count=1 ./...
 
+      # Exercise path length overflow with 32-bit Go integers.
+      - name: Test on Linux 386
+        if: runner.os == 'Linux'
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: go test -count=1 ./...
+
   repository-checks:
     name: Repository checks on Linux
     runs-on: ubuntu-latest

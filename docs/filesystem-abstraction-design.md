@@ -14,7 +14,9 @@ define caller and implementer obligations. The
 [implementation plan](#implementation-sequence) gives the delivery order and
 acceptance criteria. The [verification plan](#verification-plan) identifies the
 first proofs and their assumptions. Each platform support claim requires
-evidence for the operation and configuration named.
+evidence for the operation and configuration named. The
+[package overview](../ARCHITECTURE.md) lists the values and errors available
+today.
 
 ## 1. Design in brief
 
@@ -138,33 +140,45 @@ operational failures retain their own errors.
 
 ```go
 type Path struct{ value string }
-type Name struct{ value string }
+type Name struct{ component string }
 
 func ParsePath(s string) (Path, error)
 func MustPath(s string) Path // Caller must establish canonical spelling.
 func Root() Path
 
+func (p Path) IsValid() bool
 func (p Path) String() string  // exact bytes
 func (p Path) Display() string // quoted UTF-8 for diagnostics
+func (p Path) ASCII() string   // printable ASCII with slash separators
 func (p Path) IsRoot() bool
 func (p Path) Base() (Name, bool)
 func (p Path) Parent() Path
+func (p Path) Child(name Name) (Path, error)
+func (p Path) Join(names ...Name) (Path, error)
+func (p Path) Components() []Name
+func (p Path) HasPrefix(prefix Path) bool
+func (p Path) RelativeTo(base Path) ([]Name, bool)
 
 func ParseName(s string) (Name, error)
+func MustName(s string) Name // Caller must establish a valid component.
+func (n Name) IsValid() bool
 func (n Name) String() string  // exact bytes
 func (n Name) Display() string // quoted UTF-8 for diagnostics
+func (n Name) ASCII() string   // printable ASCII
+func (n Name) SplitExt() (stem, ext string)
+func (n Name) Ext() string
 ```
 
 A `Name` is one nonempty component. It may contain neither slash nor NUL and
 cannot equal `.` or `..`. A `Path` is `/` or one or more valid names separated
 by single slashes after an initial slash. Parsing validates the spelling without
-cleaning it or consulting a filesystem. `ParsePath` returns `ErrInvalidPath` on
-invalid input, `ParseName` returns `ErrInvalidName`, and `MustPath` panics on
-invalid input. The precondition for `MustPath(s)` is exactly that `ParsePath(s)`
-would succeed. A caller can establish this precondition for a canonical literal
-at its call site. Use the total parser for external input. A failed parse
-returns the zero value and its validation error. For the root, `Base` returns
-false and `Parent` returns the root. The zero values of `Path` and `Name` are
+cleaning it or consulting a filesystem. On invalid input, `ParsePath` and
+`ParseName` return the zero value and an error wrapping `ErrInvalidPath` or
+`ErrInvalidName`, respectively. `MustPath` and `MustName` panic with that error.
+Each `Must` function requires input accepted by its parser. A caller can
+establish this precondition for a canonical literal at its call site. Use the
+total parser for external input. For the root, `Base` returns a zero name and
+false, and `Parent` returns the root. The zero values of `Path` and `Name` are
 invalid. Backends reject a zero `Path` with `ErrInvalidPath`. On a zero `Path`,
 `IsRoot()` is false, `Base()` returns a zero name and false, and `Parent()`
 returns a zero path. Repeated navigation from an invalid value must never turn
@@ -175,7 +189,7 @@ it into a usable root. Use `Root()` explicitly.
 | `/`, `/data/report.json` | Valid virtual paths |
 | `data/report.json`, `/a//b`, `/a/`, `/a/../b` | `ErrInvalidPath` |
 | `C:\work`, `//server/share`, `https://example.org/a` | `ErrInvalidPath` under the same grammar |
-| `/a\b`, `/C:/work` | Valid virtual names. A native backend may reject an unrepresentable component with `ErrInvalidName`. |
+| `/a\b`, `/C:/work` | Valid virtual paths. A native backend may reject an unrepresentable component with `ErrInvalidName`. |
 
 Names and paths are byte strings and can contain invalid UTF-8. A slash
 separates components, and a colon or backslash has no host-path meaning. Parsing
@@ -194,6 +208,36 @@ control characters, and literal backslashes. A name containing byte `FF`
 displays as `"\xff"`. The four literal characters backslash, x, f, f display as
 `"\\xff"`. To recover the bytes from display text use `strconv.Unquote` before
 parsing. [Go string quoting](https://pkg.go.dev/strconv#Quote)
+
+`ASCII()` uses `url.PathEscape` on each name or path component and keeps the
+path's slash separators. It returns printable ASCII, including when the input
+contains control characters or invalid UTF-8. Use `url.PathUnescape` to
+recover the original bytes before parsing.
+
+The two `IsValid` methods distinguish zero values from successfully parsed or
+constructed values.
+
+`SplitExt` and `Ext` inspect the last dot of a name. A leading dot alone
+stays in the stem, and an extension includes its dot. For example,
+`archive.tar.gz` splits into `archive.tar` and `.gz`, while `.env` has an
+empty extension. A trailing dot is the extension `.`. A zero name yields
+an empty stem and extension. The stem is a string because it can be `.` or
+`..`.
+
+`Child` appends a single name. `Join` appends zero or more names in order.
+Both preserve the original bytes. They return a zero path and an error
+wrapping `ErrInvalidPath` for a zero receiver or `ErrInvalidName` for a zero
+name on a valid receiver. If all operands are valid but the result exceeds
+the maximum Go string length, both return a zero path and an error wrapping
+`ErrInvalidPath`.
+
+`Components` returns an independent slice in root-to-leaf order. Root and
+the zero path return nil. `HasPrefix` checks
+lexical ancestry, including equality, using whole components. `RelativeTo`
+returns an independent slice of names to pass to `base.Join` to reconstruct
+the path. Equal valid paths yield a nil slice and true. A zero operand or a
+mismatched prefix yields false for both checks and a nil slice from
+`RelativeTo`. These operations compare byte spellings without filesystem I/O.
 
 ### Public proof contracts
 
@@ -226,7 +270,7 @@ or error implementation behaves correctly.
 
 | Operation | What the caller provides | What the implementation owes |
 | --- | --- | --- |
-| `ParsePath`, `ParseName`, `Base`, `Parent` | Every Go byte string is admissible for parsing. Navigation accepts the zero value. `MustPath` alone requires a canonical input. | Success preserves the exact bytes, including invalid UTF-8. Invalid input returns the parser’s documented error. Root and zero navigation have the distinct results specified above. |
+| `ParsePath`, `ParseName`, `MustPath`, `MustName`, `Base`, `Parent` | The parsers accept every Go byte string. `MustPath` and `MustName` require input accepted by the corresponding parser. Navigation accepts the zero value. | Success preserves the exact bytes, including invalid UTF-8. Invalid input returns the parser’s documented error. Root and zero navigation have the distinct results specified above. |
 | `Open`, `Sub`, `OpenDir`, constructors | Borrow the input view or source under its method contract. Invalid path values and flag combinations are inputs the implementation must handle. | Success transfers one usable, independently closable object of the promised kind and rights. Failure transfers none and returns a genuine nil interface. Account for earlier effects and cleanup. `NewMemory` always supplies a live, fresh root. |
 | `File.Read(p)`, `ReadAt(file,p,off)` | Exclusive access to the elements of `p` during the call. Nil and empty slices qualify. Honor the handle’s concurrency rules. | Give back access to every element, even on error. Always return `0 <= n && n <= len(p)`. Only `p[:n]` is payload. A stream reader may use the rest of the buffer as scratch. Never retain the slice. |
 | `File.Write(p)`, `WriteAt(file,p,off)` | Read access to every element of `p` for the call. An alias may read those bytes concurrently if the handle’s own concurrency rules allow the operations. | Give back the borrow, preserve all input bytes and retain no slice. Return a bounded count on every exit and a non-nil error on a short write. Buffered implementations copy any data needed later. |
@@ -241,12 +285,12 @@ can attach to each declaration. It still satisfies `io.Reader`, `io.Writer` and
 independently of success. In particular, a reader may return both data and an
 error. [Go reader and writer contracts](https://pkg.go.dev/io#Reader)
 
-The path precondition can be written directly on the intended declarations. Here
-`canonicalPath(s)` is a pure ghost predicate defined from the byte grammar in
-[Paths and names](#paths-and-names), independently of the parser. These are
-proposed Gobra contracts. The implementation must supply bodies for checking.
-The parser’s error branch must also meet the portable error contract for
-`ErrInvalidPath`, including when wrapped for diagnostics.
+The implementation checks these Gobra contracts on `ParsePath` and
+`MustPath`. The ghost predicate `canonicalPath(s)` expresses the byte grammar
+in [Paths and names](#paths-and-names) independently of the parser.
+`ParseName` and `MustName` use the corresponding predicate for a single
+component. Go tests check the wrapped sentinel and quoted input on the error
+and panic branches.
 
 ```gobra
 ensures (err == nil) == canonicalPath(s)
@@ -459,6 +503,9 @@ type CreateSecurity struct {
     Perm         OptionalMode
     Owner, Group OptionalPrincipal
 }
+
+func (s CreateSecurity) Validate() error
+func (s CreateSecurity) Equal(other CreateSecurity) bool
 ```
 
 The zero value requests the destination backend’s normal creation policy.
@@ -472,6 +519,11 @@ explicit `0000`. Bits outside `0777`, an unknown `Access`, or a principal ID
 with an empty authority, scheme, or ID give `ErrInvalidOptions`. Compare the
 full principal triple. IDs from another authority require an explicit mapping by
 the caller.
+
+`CreateSecurity.Validate` checks the syntax of the request, including the
+`OwnerOnly` permission mask. `CreateSecurity.Equal` compares access and present
+fields, skipping an absent field's payload. Backends separately check whether
+they can apply a valid request.
 
 `OwnerOnly` takes effect when the new entry first becomes accessible. For a
 file, only its owner may read, write, or execute its contents under ordinary
@@ -781,9 +833,9 @@ reading a raw `File` retains control of its own loop.
 
 #### Classifying a returned error
 
-The first well-formed `*gofs.OpError` on a single chain owns the classification
-of the call. Its code must be nil or a documented sentinel safe to compare by
-value. A malformed boundary with an uncomparable code or invalid effect yields
+The first `*gofs.OpError` on a single chain owns the classification of the
+call. Its code must be nil or a documented sentinel safe to compare by value.
+A malformed boundary with an uncomparable code or invalid effect yields
 unknown classification. Keep the dynamic comparability check in the Go adapter.
 Use only normalized observations when deciding whether to retry. `Error` also
 handles a nil `*OpError` receiver with a fixed diagnostic. Its cause remains
@@ -3907,10 +3959,10 @@ nil dereferences and dispatch, slice bounds and allocation lengths, unsafe type
 assertions, interface comparison, nil map writes, division and explicit `panic`
 wherever they occur. Check the integer widths of supported targets before
 offsets, lengths, capacities or conversions reach these operations. `MustPath`
-has an intentional panic outside its contract. Public validators must still
-prove their error branches for malformed paths, options and counts. Termination,
-deadlock freedom, process-level resource exhaustion, external method bodies and
-platform persistence require separate evidence.
+and `MustName` intentionally panic outside their contracts. Public validators
+must still prove their error branches for malformed paths, options and counts.
+Termination, deadlock freedom, process-level resource exhaustion, external
+method bodies and platform persistence require separate evidence.
 [Go language specification](https://go.dev/ref/spec) ·
 [Gobra tutorial](https://github.com/viperproject/gobra/blob/master/docs/tutorial.md)
 
@@ -4182,19 +4234,25 @@ func (n Name) String() string
 func (p Path) IsRoot() bool
 func (p Path) Display() string
 func (n Name) Display() string
+func (p Path) ASCII() string
+func (n Name) ASCII() string
 func (p Path) Base() (Name, bool)
 func (p Path) Parent() Path
+func (p Path) Child(name Name) (Path, error)
+func (p Path) Join(names ...Name) (Path, error)
+func (p Path) Components() []Name
+func (p Path) HasPrefix(prefix Path) bool
+func (p Path) RelativeTo(base Path) ([]Name, bool)
+func (p Path) IsValid() bool
+func (n Name) IsValid() bool
+func (n Name) SplitExt() (stem, ext string)
+func (n Name) Ext() string
 func ParseName(s string) (Name, error)
+func MustName(s string) Name // Caller must establish a valid component.
 func ParsePath(s string) (Path, error)
 func MustPath(s string) Path // Caller must establish canonical spelling.
 func Classify(err error) (code error, effect Effect)
 func ResolveLexically(cwd Path, input string) (Path, error)
-```
-
-##### Proposed additions
-
-```go
-func (p Path) Child(name Name) (Path, error)
 ```
 
 #### Direct dispatch and single-call checks
@@ -4455,21 +4513,22 @@ remains in [deferred operations](#deferred-operations).
 
 ### Recommended helper contracts
 
-Start with `Path.Child`, `OpenDir`, `Sub`, `Lookup` and `ReadFileLimit`. They
-cover common read and navigation workflows on a minimal backend. Add the three
-write helpers for callers that need a specific collision, append or publication
-policy. Build the configured `View` last from the tested functions. Each is a
-proposed addition to the public API. The [index](#public-helper-index) gives the
-signatures.
+Use `Path.Child` from the values milestone when implementing navigation
+helpers. Start with `OpenDir`, `Sub`, `Lookup` and `ReadFileLimit` to cover
+common read and navigation workflows on a minimal backend. Add the three write
+helpers for callers that need a specific collision, append or publication
+policy. Build the configured `View` last from the tested functions. The
+[index](#public-helper-index) gives the signatures.
 
 #### Building and looking up names
 
 **`Path.Child`** constructs the path of one entry returned by enumeration. For
 example, `Root().Child(entry.Name)` produces a single leading slash. Append
 exactly the bytes of a valid `Name`, including invalid UTF-8 or a literal
-backslash. Return a zero `Path` and `ErrInvalidPath` for an invalid receiver, or
-`ErrInvalidName` for an invalid name on a valid receiver. This is a lexical
-operation and needs no view or context.
+backslash. Return a zero `Path` and an error wrapping `ErrInvalidPath` for an
+invalid receiver or a result too long for a Go string, or `ErrInvalidName`
+for an invalid name on a valid receiver.
+This is a lexical operation and needs no view or context.
 
 **`OpenDir` and `Sub`** let a caller scan a directory in batches or explicitly
 bind a new root using an expression such as `../assets`. Resolve an existing

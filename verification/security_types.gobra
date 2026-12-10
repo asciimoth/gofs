@@ -1,0 +1,58 @@
+package gofs
+
+type Mode uint32
+var ErrInvalidOptions error
+
+ghost
+decreases
+pure func validPrincipal(p OptionalPrincipal) bool {
+    return p.Set ==> p.Value.Authority != "" && p.Value.Scheme != "" && p.Value.ID != ""
+}
+
+ghost
+decreases
+pure func validSecurity(s CreateSecurity) bool {
+    return (s.Access == BackendDefault || s.Access == OwnerOnly) &&
+        (!s.Perm.Set || s.Perm.Value &^ (s.Access == OwnerOnly ? Mode(0700) : Mode(0777)) == 0) &&
+        validPrincipal(s.Owner) && validPrincipal(s.Group)
+}
+
+ghost
+decreases
+pure func normalizedMode(m OptionalMode) OptionalMode {
+    return m.Set ? m : OptionalMode{}
+}
+
+ghost
+decreases
+pure func normalizedPrincipal(p OptionalPrincipal) OptionalPrincipal {
+    return p.Set ? p : OptionalPrincipal{}
+}
+
+ghost
+decreases
+pure func samePolicy(a CreateSecurity, b CreateSecurity) bool {
+    return a.Access == b.Access && normalizedMode(a.Perm) == normalizedMode(b.Perm) &&
+        normalizedPrincipal(a.Owner) == normalizedPrincipal(b.Owner) &&
+        normalizedPrincipal(a.Group) == normalizedPrincipal(b.Group)
+}
+
+// The Go alias fs.FileMode has underlying type uint32. Go initializes the
+// sentinel with errors.New, which returns a non-nil, comparable value.
+requires ErrInvalidOptions != nil && isComparable(ErrInvalidOptions)
+func policyClient(p CreateSecurity) {
+    q := p
+    if !q.Perm.Set {
+        q.Perm.Value = 0777
+    }
+    if !q.Owner.Set {
+        q.Owner.Value.Authority = "ignored"
+    }
+    if !q.Group.Set {
+        q.Group.Value.ID = "ignored"
+    }
+    assert p.Equal(q)
+    first := p.Validate()
+    second := q.Validate()
+    assert (first == nil) == (second == nil)
+}
