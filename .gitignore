@@ -13,9 +13,9 @@
 
 # Code coverage profiles and other test artifacts
 *.out
-coverage.html
-coverage.txt
-coverage.xml
+coverage.*
+!coverage.go
+!/scripts/coverage.sh
 *.coverprofile
 profile.cov
 
@@ -26,9 +26,17 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
-.env
-
 # Editor/IDE
 # .idea/
 # .vscode/
+
+.env
+/.envrc
+/.pre-commit-config.yaml
+/.direnv
+
+/local
+
+# Nix build outputs
+/result
+/result-*

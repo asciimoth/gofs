@@ -1,0 +1,5 @@
+[files]
+extend-exclude = ["flake.lock", "coverage.out"]
+
+[default.extend-words]
+gofs = "gofs"
