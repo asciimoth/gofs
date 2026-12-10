@@ -76,8 +76,14 @@
             src = ./.;
             default_stages = [ "pre-commit" ];
             hooks = {
+              actionlint.enable = true;
               check-added-large-files.enable = true;
               check-case-conflicts.enable = true;
+              check-json = {
+                enable = true;
+                files = ''(^flake\.lock$|\.json$)'';
+                types = [ "file" ];
+              };
               check-merge-conflicts.enable = true;
               check-toml.enable = true;
               check-yaml.enable = true;
@@ -96,9 +102,19 @@
               };
               markdownlint.enable = true;
               nixfmt.enable = true;
+              shellcheck.enable = true;
               statix.enable = true;
               trim-trailing-whitespace.enable = true;
               typos.enable = true;
+              yamllint = {
+                enable = true;
+                settings.configuration = ''
+                  extends: default
+                  rules:
+                    document-start: disable
+                    line-length: disable
+                '';
+              };
             };
           };
         }

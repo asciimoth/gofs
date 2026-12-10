@@ -43,10 +43,10 @@ check-nix:
     nix flake check path:.
 
 lint:
-    go vet ./...
-    deadnix --fail flake.nix
-    statix check .
-    markdownlint README.md
+    #!/bin/sh -eu
+    for hook in go-vet deadnix statix markdownlint check-toml check-json check-yaml yamllint shellcheck actionlint; do
+        pre-commit run "$hook" --all-files
+    done
 
 typos:
     typos
