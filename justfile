@@ -17,7 +17,11 @@ coverage:
     go test -coverprofile=coverage.out ./...
     go tool cover -func=coverage.out
 
-check: hooks test-race
+# Scan all packages for known Go vulnerabilities.
+govulncheck:
+    govulncheck ./...
+
+check: hooks test-race govulncheck
 
 check-nix:
     nix flake check path:.

@@ -118,6 +118,7 @@
               // {
                 packages = [
                   go
+                  pkgs.govulncheck
                   pkgs.just
                 ]
                 ++ builtins.filter (package: package != pkgs.go) hooks.enabledPackages;
