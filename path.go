@@ -8,6 +8,7 @@ type Name struct{ component string }
 // bytes and may contain invalid UTF-8. Its zero value is invalid.
 type Path struct{ value string }
 
+// @ requires len(s) <= maxPathLen
 // @ ensures (err == nil) == canonicalName(s)
 // @ ensures err == nil ==> n.component == s
 // @ ensures err != nil ==> n.component == ""
@@ -22,6 +23,7 @@ func ParseName(s string) (n Name, err error) {
 	return Name{s}, nil
 }
 
+// @ requires len(s) <= maxPathLen
 // @ requires canonicalName(s)
 // @ ensures n.component == s
 
@@ -34,6 +36,7 @@ func MustName(s string) (n Name) {
 	return n
 }
 
+// @ requires len(s) <= maxPathLen
 // @ ensures (err == nil) == canonicalPath(s)
 // @ ensures err == nil ==> p.value == s
 // @ ensures err != nil ==> p.value == ""
@@ -48,6 +51,7 @@ func ParsePath(s string) (p Path, err error) {
 	return Path{s}, nil
 }
 
+// @ requires len(s) <= maxPathLen
 // @ requires canonicalPath(s)
 // @ ensures p.value == s
 
@@ -80,6 +84,7 @@ func (p Path) String() (s string) { return p.value }
 // IsValid reports whether n contains a parsed or constructed name.
 func (n Name) IsValid() (valid bool) { return n.component != "" }
 
+// @ requires len(p.value) <= maxPathLen
 // @ ensures valid == (len(p.value) != 0)
 
 // IsValid reports whether p contains a canonical path, including root.
@@ -90,6 +95,7 @@ func (p Path) IsValid() (valid bool) { return len(p.value) != 0 }
 // IsRoot reports whether p denotes the virtual root.
 func (p Path) IsRoot() (root bool) { return p.value == "/" }
 
+// @ requires len(p.value) <= maxPathLen
 // @ ensures ok == (p.value != "" && p.value != "/")
 // @ ensures !ok ==> n.component == ""
 // @ ensures ok ==> n.component == p.value[lastByteIndex(p.value, len(p.value), '/')+1:]
@@ -103,6 +109,7 @@ func (p Path) Base() (n Name, ok bool) {
 	return Name{p.value[i+1:]}, true
 }
 
+// @ requires len(p.value) <= maxPathLen
 // @ ensures p.value == "/" ==> parent == p
 // @ ensures p.value != "/" && lastByteIndex(p.value, len(p.value), '/') < 0 ==> parent.value == ""
 // @ ensures p.value != "/" && lastByteIndex(p.value, len(p.value), '/') == 0 ==> parent.value == "/"
@@ -131,9 +138,11 @@ func (p Path) joinPrefix() (prefix string) {
 	return p.value
 }
 
+// @ requires len(p.value) <= maxPathLen && len(name.component) <= maxPathLen
 // @ ensures (err == nil) == (len(p.value) != 0 && name.component != "" &&
 // @     (p.value == "/" ? 0 : len(p.value)) + 1 + len(name.component) <= maxPathLen)
 // @ ensures err != nil ==> child.value == ""
+// @ ensures len(child.value) <= maxPathLen
 // @ ensures err == nil && p.value == "/" ==> child.value == "/" + name.component
 // @ ensures err == nil && p.value != "/" ==> child.value == p.value + "/" + name.component
 
@@ -161,9 +170,10 @@ func (p Path) Child(name Name) (child Path, err error) {
 // @ decreases
 // @ pure func componentPrefix(s string, prefix string) bool {
 // @     return len(s) != 0 && len(prefix) != 0 && (s == prefix || prefix == "/" ||
-// @         (len(prefix) < len(s) && s[:len(prefix)] == prefix && s[len(prefix)] == '/'))
+// @         (len(prefix) < len(s) && s[:len(prefix)] == prefix && byteIs(s, len(prefix), '/')))
 // @ }
 
+// @ requires len(p.value) <= maxPathLen && len(prefix.value) <= maxPathLen
 // @ ensures found == componentPrefix(p.value, prefix.value)
 
 // HasPrefix reports whether prefix is p itself or a lexical ancestor.
@@ -176,9 +186,13 @@ func (p Path) HasPrefix(prefix Path) (found bool) {
 		return true
 	}
 	n := len(prefix.value)
-	return n < len(p.value) && p.value[n] == '/' && p.value[:n] == prefix.value
+	if n >= len(p.value) {
+		return false
+	}
+	return p.value[n] == '/' && p.value[:n] == prefix.value
 }
 
+// @ requires len(p.value) <= maxPathLen
 // @ ensures (names == nil) == (len(p.value) == 0 || p.value == "/")
 // @ ensures names != nil ==> len(names) == separatorCount(p.value[1:], 0) + 1
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> acc(&names[i])
@@ -196,6 +210,7 @@ func (p Path) Components() (names []Name) {
 
 // splitNames splits a slash-separated list without an initial slash.
 //
+// @ requires len(s) < maxPathLen
 // @ ensures names != nil
 // @ ensures len(names) == separatorCount(s, 0) + 1
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> acc(&names[i])
@@ -206,6 +221,7 @@ func splitNames(s string) (names []Name) {
 	rest := s
 	// @ ghost parsed := seq[string]{}
 	// @ invariant 0 <= i && i <= count && len(names) == count+1
+	// @ invariant len(rest) <= len(s)
 	// @ invariant separatorCount(rest, 0) == count-i
 	// @ invariant len(parsed) == i && componentSpellings(s) == parsed ++ componentSpellings(rest)
 	// @ invariant forall j int :: { &names[j] } 0 <= j && j < len(names) ==> acc(&names[j])
@@ -220,6 +236,7 @@ func splitNames(s string) (names []Name) {
 	return names
 }
 
+// @ requires len(p.value) <= maxPathLen && len(base.value) <= maxPathLen
 // @ ensures ok == componentPrefix(p.value, base.value)
 // @ ensures (names == nil) == (!ok || p == base)
 // @ ensures names != nil && base.value == "/" ==> len(names) == separatorCount(p.value[1:], 0) + 1
@@ -246,6 +263,7 @@ func (p Path) RelativeTo(base Path) (names []Name, ok bool) {
 	return splitNames(p.value[len(base.value)+1:]), true
 }
 
+// @ requires len(n.component) <= maxPathLen
 // @ ensures lastByteIndex(n.component, len(n.component), '.') <= 0 ==> stem == n.component && ext == ""
 // @ ensures lastByteIndex(n.component, len(n.component), '.') > 0 ==> stem == n.component[:lastByteIndex(n.component, len(n.component), '.')] && ext == n.component[lastByteIndex(n.component, len(n.component), '.'):]
 
@@ -261,6 +279,7 @@ func (n Name) SplitExt() (stem, ext string) {
 	return n.component[:i], n.component[i:]
 }
 
+// @ requires len(n.component) <= maxPathLen
 // @ ensures lastByteIndex(n.component, len(n.component), '.') <= 0 ==> ext == ""
 // @ ensures lastByteIndex(n.component, len(n.component), '.') > 0 ==> ext == n.component[lastByteIndex(n.component, len(n.component), '.'):]
 

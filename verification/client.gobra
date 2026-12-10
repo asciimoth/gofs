@@ -1,6 +1,7 @@
 package gofs
 
 // A successful parse supplies exactly the precondition for MustPath.
+requires len(s) <= maxPathLen
 func parsingClient(s string) {
     p, err := ParsePath(s)
     if err == nil {
@@ -14,6 +15,7 @@ func parsingClient(s string) {
     assert r == root
 }
 
+requires len(s) <= maxPathLen
 func nameClient(s string) {
     n, err := ParseName(s)
     if err == nil {
@@ -62,7 +64,8 @@ func childClient(s string) {
     assert ok && relative != nil
 }
 
-requires canonicalPath(s) && len(s) > 1
+requires 1 < len(s) && len(s) <= maxPathLen
+requires canonicalPath(s)
 requires separatorCount(s[1:], 0) == 0
 func singleComponentClient(s string) {
     p := MustPath(s)
@@ -74,6 +77,7 @@ func singleComponentClient(s string) {
 }
 
 // Every component of a non-root relative suffix preserves its original bytes.
+requires len(s) <= maxPathLen && len(baseSpelling) <= maxPathLen
 requires canonicalPath(s) && canonicalPath(baseSpelling)
 requires baseSpelling != "/" && s != baseSpelling && componentPrefix(s, baseSpelling)
 requires separatorCount(s[len(baseSpelling)+1:], 0) == 1
@@ -94,6 +98,7 @@ func twoComponentClient(s string, baseSpelling string) {
 }
 
 // Callers can keep and edit a component slice after another call.
+requires len(p.value) <= maxPathLen
 func componentClient(p Path) {
     first := p.Components()
     second := p.Components()

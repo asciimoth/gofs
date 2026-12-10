@@ -30,35 +30,37 @@ constructor, navigate from root and zero paths, and append a parsed name to
 root. Other clients recover component spellings relative to root and a
 non-root base and edit one component slice while retaining another.
 
-As a negative control, the recipe weakens the name scanner's loop guard in a
-temporary copy. It requires exactly one verification failure at the byte access.
-
-The path proofs use Gobra's string model and mathematical integer arithmetic
-(`--nooverflow`). With overflow checking enabled, Gobra cannot establish that
-string lengths fit in `int`. In Go, `len` returns an `int`. The scanner loops
-advance only below that length or decrement a positive index, and the relative
-suffix starts at most one byte past a proper prefix. The component splitter
-receives a suffix with at least the leading slash removed, so its separator
-count plus one fits in `int`. The adapters in
-`verification/diagnostics.gobra` assume error construction returns a non-nil
-error. The specifications in `verification/components.gobra` model how
+The recipe enables Gobra's `--overflow` on all proofs and runs them with
+both 64-bit and 32-bit integers. Gobra models arbitrary string lengths as
+nonnegative integers. The proofs add the Go upper bound on string inputs
+using `math.MaxInt` for the target width. The scanner and separator
+specifications use mathematical integers to describe the expected results.
+Gobra checks the machine-integer arithmetic in the Go implementations.
+The component splitter receives a suffix with at least the
+leading slash removed, so its separator count plus one fits in `int`. The
+adapters in `verification/diagnostics.gobra` assume error construction returns
+a non-nil error. The specifications in `verification/components.gobra` model how
 `strings.Count` and `strings.IndexByte` count and locate separators. Gobra
 checks the splitter's allocation length, string and slice bounds, the order
 and bytes of the components, and ownership of its fresh slice. Go tests also
 exercise multi-component splits and check the diagnostic sentinel and input.
 
-Gobra checks the byte-length calculation shared by `Child` and `Join` with
-machine-integer overflow checking and a model of `math.MaxInt` for each target
-width. Both reject an unrepresentable length before constructing the string.
+Gobra checks the byte-length calculation shared by `Child` and `Join`.
+Both reject an unrepresentable length before constructing the string.
 Linux CI also runs the Go tests with `GOARCH=386`. The overflow test reuses
 one name enough times to exceed the maximum string length through `Join`.
 
+The recipe checks two temporary mutations at each integer width. Weakening
+the name scanner's loop guard must fail at the byte access. Adding the path
+lengths before comparing them to the limit must fail with an integer
+overflow diagnostic.
+
 Gobra checks `CreateSecurity.Validate` against the presence, mode-mask and
 principal rules, and `CreateSecurity.Equal` against policies with absent
-payloads cleared. These proofs enable machine-integer overflow checking. The
-model uses the underlying `uint32` representation of `fs.FileMode` and assumes
-the package sentinel remains non-nil and comparable. A proof client checks
-that changing absent payloads preserves equality and validity.
+payloads cleared. The model uses the underlying `uint32` representation of
+`fs.FileMode` and assumes the package sentinel remains non-nil and comparable.
+A proof client checks that changing absent payloads preserves equality and
+validity.
 
 Go tests and fuzz targets check the public byte grammar against an independent
 component-splitting oracle and exercise creation policies. They also check

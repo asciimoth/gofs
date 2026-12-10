@@ -1,10 +1,19 @@
 package gofs
 
+// Gobra's overflow pass checks subexpressions outside their short-circuit
+// guards. A boolean helper keeps each ghost byte access at a bounded index.
+// @ ghost
+// @ requires 0 <= i && i < len(s)
+// @ decreases
+// @ pure func byteIs(s string, i integer, target byte) bool {
+// @     return s[i] == target
+// @ }
+
 // @ ghost
 // @ requires 0 <= n && n <= len(s)
 // @ decreases n
-// @ pure func nameBytes(s string, n int) bool {
-// @     return n == 0 ? true : s[n-1] != 0 && s[n-1] != '/' && nameBytes(s, n-1)
+// @ pure func nameBytes(s string, n integer) bool {
+// @     return n == 0 ? true : !byteIs(s, n-1, 0) && !byteIs(s, n-1, '/') && nameBytes(s, n-1)
 // @ }
 
 // @ ghost
@@ -13,6 +22,7 @@ package gofs
 // @     return len(s) > 0 && s != "." && s != ".." && nameBytes(s, len(s))
 // @ }
 
+// @ requires len(s) <= maxPathLen
 // @ ensures valid == canonicalName(s)
 func validName(s string) (valid bool) {
 	if len(s) == 0 || s == "." || s == ".." {
@@ -33,23 +43,27 @@ func validName(s string) (valid bool) {
 // @ ghost
 // @ requires 0 <= start && start <= i && i <= len(s)
 // @ decreases len(s) - i
-// @ pure func canonicalSuffix(s string, start int, i int) bool {
+// @ pure func canonicalSuffix(s string, start integer, i integer) bool {
 // @     return i == len(s) ? canonicalName(s[start:i]) :
-// @         (s[i] == '/' ? canonicalName(s[start:i]) && canonicalSuffix(s, i+1, i+1) : canonicalSuffix(s, start, i+1))
+// @         (byteIs(s, i, '/') ? canonicalName(s[start:i]) && canonicalSuffix(s, i+1, i+1) : canonicalSuffix(s, start, i+1))
 // @ }
 
 // @ ghost
 // @ decreases
 // @ pure func canonicalPath(s string) bool {
-// @     return s == "/" || (len(s) > 0 && s[0] == '/' && canonicalSuffix(s, 1, 1))
+// @     return s == "/" || (len(s) > 0 && byteIs(s, 0, '/') && canonicalSuffix(s, 1, 1))
 // @ }
 
+// @ requires len(s) <= maxPathLen
 // @ ensures valid == canonicalPath(s)
 func validPath(s string) (valid bool) {
 	if s == "/" {
 		return true
 	}
-	if len(s) == 0 || s[0] != '/' {
+	if len(s) == 0 {
+		return false
+	}
+	if s[0] != '/' {
 		return false
 	}
 	start := 1
@@ -70,12 +84,13 @@ func validPath(s string) (valid bool) {
 // @ requires 0 <= end && end <= len(s)
 // @ ensures -1 <= res && res < end
 // @ decreases end
-// @ pure func lastByteIndex(s string, end int, target byte) (res int) {
-// @     return end == 0 ? -1 : (s[end-1] == target ? end-1 : lastByteIndex(s, end-1, target))
+// @ pure func lastByteIndex(s string, end integer, target byte) (res integer) {
+// @     return end == 0 ? -1 : (byteIs(s, end-1, target) ? end-1 : lastByteIndex(s, end-1, target))
 // @ }
 
 // lastByte returns the last index of target or -1 if s has no such byte.
 //
+// @ requires len(s) <= maxPathLen
 // @ ensures index == lastByteIndex(s, len(s), target)
 func lastByte(s string, target byte) (index int) {
 	// @ invariant 0 <= i && i <= len(s)
