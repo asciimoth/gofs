@@ -96,25 +96,39 @@ func TestJoinLengthOverflow(t *testing.T) {
 
 func FuzzPathHelpers(f *testing.F) {
 	for _, s := range spellings {
-		f.Add(s, "/a")
+		f.Add(s, "/a", uint(1))
 	}
-	f.Fuzz(func(t *testing.T, s, base string) {
+	const deep = "a/\xff/é/.env/tail"
+	for _, depth := range []uint{0, 2, 5} {
+		f.Add(deep, "/a", depth)
+	}
+	f.Fuzz(func(t *testing.T, s, base string, splitAt uint) {
 		checkNameHelpers(t, s)
 		checkPathHelpers(t, s, base)
 		checkPathHelpers(t, "/"+s, base)
-		name, err := gofs.ParseName(s)
-		if err != nil {
-			return
+
+		// Build valid components from the input bytes, with empty input
+		// representing the root. Keep the components as the suffix oracle.
+		var parts []string
+		if s != "" {
+			parts = strings.Split(s, "/")
 		}
-		// Generate a non-root base and a multi-component suffix even when
-		// the raw inputs did not form related absolute paths.
-		parent := gofs.MustPath("/prefix/" + name.String())
-		suffix := []gofs.Name{name, gofs.MustName("tail")}
-		want := gofs.MustPath(parent.String() + "/" + name.String() + "/tail")
-		if got, err := parent.Join(suffix...); err != nil || got != want {
-			t.Fatalf("Join(%q, %q) = %q, %v, want %q", parent, suffix, got, err, want)
+		for i, part := range parts {
+			part = strings.ReplaceAll(part, "\x00", "_")
+			switch part {
+			case "", ".", "..":
+				part = "_" + part
+			}
+			parts[i] = part
 		}
-		checkRelative(t, want, parent, true, suffix)
+		depth := int(splitAt % (uint(len(parts)) + 1))
+		p := gofs.MustPath("/" + strings.Join(parts, "/"))
+		ancestor := gofs.MustPath("/" + strings.Join(parts[:depth], "/"))
+		suffix := make([]gofs.Name, len(parts)-depth)
+		for i, part := range parts[depth:] {
+			suffix[i] = gofs.MustName(part)
+		}
+		checkRelative(t, p, ancestor, true, suffix)
 	})
 }
 
