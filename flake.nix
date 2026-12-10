@@ -111,6 +111,18 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           hooks = self.checks.${system}.pre-commit-check;
+          # The upstream tools bundle contains the Gobra CLI in its portable server JAR.
+          gobraTools = pkgs.fetchurl {
+            url = "https://github.com/viperproject/gobra-ide/releases/download/v3.1.2/GobraToolsLinux.zip";
+            hash = "sha256-ifVu/9HLDTlq3UjXm/S1r9uUUqfWc3X2gDOkS4H+LIE=";
+          };
+          gobraJar = pkgs.runCommand "gobra.jar" { } ''
+            ${pkgs.unzip}/bin/unzip -p ${gobraTools} server/server.jar > "$out"
+          '';
+          gobra = pkgs.writeShellScriptBin "gobra" ''
+            export Z3_EXE=${pkgs.z3}/bin/z3
+            exec ${pkgs.jdk21_headless}/bin/java -Xss128m -cp ${gobraJar} viper.gobra.GobraRunner "$@"
+          '';
           shellFor =
             go:
             pkgs.mkShell (
@@ -118,6 +130,7 @@
               // {
                 packages = [
                   go
+                  gobra
                   pkgs.govulncheck
                   pkgs.just
                 ]

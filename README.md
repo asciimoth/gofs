@@ -8,7 +8,8 @@ The last file system abstraction for Go.
 | --- | --- |
 | `just test` | Run the Go tests |
 | `just test-min` | Run the tests with Go 1.22 |
-| `just check` | Run the pre-commit checks, race tests, and vulnerability scan |
+| `just check` | Run hooks, race tests, Gobra, and the vulnerability scan |
+| `just verify` | Prove that `gofs.Name()` returns `"gofs"` with Gobra |
 | `just govulncheck` | Scan Go packages using the Go vulnerability database |
 | `just check-nix` | Run both Go versions and hooks in the Nix sandbox |
 | `just fmt` | Format Go, Nix, and Just files |

@@ -21,7 +21,11 @@ coverage:
 govulncheck:
     govulncheck ./...
 
-check: hooks test-race govulncheck
+# Verify the contract on the Go stub.
+verify:
+    gobra -i gofs.go
+
+check: hooks test-race verify govulncheck
 
 check-nix:
     nix flake check path:.
