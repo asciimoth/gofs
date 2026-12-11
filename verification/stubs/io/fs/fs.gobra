@@ -1,0 +1,3 @@
+package fs
+type FileMode uint32
+const ModeDir = 1 << 31

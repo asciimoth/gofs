@@ -21,6 +21,8 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+      # Go 1.27 includes the fuzztime deadline fix (golang/go#75804).
+      goCurrent = system: nixpkgs.legacyPackages.${system}.go_1_27;
       go122 = system: nixpkgs-go122.legacyPackages.${system}.go_1_22;
       goEnv = {
         GOTOOLCHAIN = "local";
@@ -63,14 +65,14 @@
           goHook = name: command: {
             inherit name;
             enable = true;
-            entry = "${pkgs.coreutils}/bin/env ${goEnvArgs} ${pkgs.go}/bin/go ${command} ./...";
+            entry = "${pkgs.coreutils}/bin/env ${goEnvArgs} ${goCurrent system}/bin/go ${command} ./...";
             files = "(\\.go$|^go\\.(mod|sum)$)";
             pass_filenames = false;
             require_serial = true;
           };
         in
         {
-          go = checkGo pkgs.go;
+          go = checkGo (goCurrent system);
           go122 = checkGo (go122 system);
           pre-commit-check = git-hooks.lib.${system}.run {
             src = ./.;
@@ -156,7 +158,7 @@
             );
         in
         {
-          default = shellFor pkgs.go;
+          default = shellFor (goCurrent system);
           go122 = shellFor (go122 system);
         }
       );

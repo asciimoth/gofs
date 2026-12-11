@@ -1,0 +1,4 @@
+package time
+
+// Timestamps are copied as opaque, comparable values.
+type Time struct { wall uint64; ext int64; location *int }

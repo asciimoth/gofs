@@ -1,3 +1,3 @@
-// Package gofs provides byte-preserving virtual filesystem paths, metadata
-// values and portable operation errors.
+// Package gofs provides rooted filesystem views, byte-preserving virtual paths,
+// stream and directory handles, and a deterministic in-memory implementation.
 package gofs

@@ -1,0 +1,3 @@
+package sync
+// Only the pointer identity is used in the checked stream methods.
+type RWMutex struct { state int }

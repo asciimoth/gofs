@@ -1,0 +1,169 @@
+package gofs
+
+import "context"
+import "io"
+
+var ErrExist error
+var ErrIsDir error
+var ErrSymlink error
+var ErrNotSupported error
+var ErrClosed error
+var ErrPermission error
+
+pred buffer(p []byte) {
+    forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+}
+
+pred (v *memoryFS) viewState() { acc(&v.mu) && v.mu != nil }
+
+pred (f *memoryFile) fileState(read, write bool) {
+    acc(f) && 0 <= f.offset && f.offset <= maxMemoryLen &&
+    read == (f.node != nil && f.readable) && write == (f.node != nil && f.writable) &&
+    (f.node != nil) == (read || write) &&
+    ErrClosed != nil && ErrPermission != nil
+}
+
+// The namespace lock and synchronized data helpers are the trust boundary.
+requires 0 < q && q <= 1 && acc(v.viewState(), q)
+ensures err == nil ==> node != nil && (opts.Read || opts.Write) && ErrClosed != nil && ErrPermission != nil
+ensures acc(v.viewState(), q)
+func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions, ghost q perm) (node *memoryNode, err error)
+
+requires acc(f) && f.node != nil && f.readable && f.offset >= 0 && buffer(p)
+ensures acc(f) && buffer(p) && *f == old(*f)
+ensures 0 <= n && n <= len(p) && f.offset + n <= maxMemoryLen
+func (f *memoryFile) readAt(p []byte) (n int, err error)
+
+requires acc(f) && f.node != nil && f.writable && f.offset >= 0
+requires 0 < q && q < 1
+requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+ensures acc(f) && f.offset >= 0 && f.offset <= maxMemoryLen
+ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+ensures f.node == old(f.node)
+ensures f.writable == old(f.writable) && f.readable == old(f.readable) && f.appendMode == old(f.appendMode)
+ensures 0 <= n && n <= len(p) && (n < len(p) ==> err != nil)
+func (f *memoryFile) writeAt(p []byte, ghost q perm) (n int, err error)
+
+requires 0 < q && q <= 1 && acc(v.viewState(), q)
+ensures acc(v.viewState(), q)
+func (v *memoryFS) Lstat(ctx context.Context, path Path, ghost q perm) (Info, error)
+
+requires 0 < q && q <= 1 && acc(v.viewState(), q)
+ensures acc(v.viewState(), q)
+ensures err == nil ==> entryBuffer(entries) && len(entries) <= maxMemoryLen
+ensures err == nil ==> ErrInvalidOptions != nil && ErrClosed != nil && io.EOF != nil
+ensures err == nil ==> isComparable(ErrInvalidOptions) && isComparable(io.EOF)
+func (v *memoryFS) directorySnapshot(ctx context.Context, path Path, ghost q perm) (entries []Entry, err error)
+
+requires 0 < q && q <= 1 && acc(v.viewState(), q)
+ensures err == nil ==> child != nil && child.viewState()
+ensures err != nil ==> child == nil
+ensures acc(v.viewState(), q)
+func (v *memoryFS) Sub(ctx context.Context, path Path, ghost q perm) (child FS, err error)
+
+requires 0 < q && q <= 1 && acc(v.viewState(), q)
+ensures acc(v.viewState(), q)
+func (v *memoryFS) Close(ghost q perm) error
+
+(*memoryFS) implements FS {}
+(*memoryFile) implements File {}
+
+requires len(s) <= maxPathLen && buffer(p)
+ensures buffer(p)
+func memoryClient(ctx context.Context, s string, p []byte) {
+    path, parseErr := ParsePath(s)
+    if parseErr != nil { return }
+    view := NewMemory()
+    f, openErr := view.Open(ctx, path, OpenOptions{Read:true, Create:true}, 1/4)
+    _ = view.Close(1/4)
+    if openErr != nil { return }
+    consumeMemoryFile(f, p)
+}
+
+requires f != nil && f.fileState(true, false) && buffer(p)
+ensures buffer(p)
+ensures f.fileState(false, false)
+func consumeMemoryFile(f File, p []byte) {
+    // Even a small read-only borrow suffices for a denied write. The client
+    // recovers all buffer permissions and may immediately read into it.
+    unfold buffer(p)
+    denied, writeErr := f.Write(p, 1/8, true, false)
+    assert denied == 0 && writeErr != nil
+    fold buffer(p)
+    n, readErr := f.Read(p, true, false)
+    unfold buffer(p)
+    assert n <= len(p)
+    data := p[:n]
+    if len(data) > 0 { _ = data[0] }
+    fold buffer(p)
+    // Close even when the read reports an error alongside bytes.
+    _ = f.Close(true, false)
+    n, readErr = f.Read(p, false, false)
+    assert n == 0 && readErr != nil
+}
+
+ensures !isNil ==> ctx != nil
+func nilContext(ctx context.Context) (isNil bool)
+requires err != nil
+ensures failure != nil && isComparable(failure)
+func contextError(ctx context.Context, op string, path Path, err error) (failure error)
+
+// Keep each record folded while slicing. The cursor transfers whole entries
+// and does not need permission to inspect their individual metadata fields.
+pred ownedEntry(e *Entry) { acc(e) }
+
+requires ownedEntry(e)
+decreases
+pure func entryValue(e *Entry) Entry {
+    return unfolding ownedEntry(e) in *e
+}
+
+pred entryBuffer(entries []Entry) {
+    forall i int :: { &entries[i] } 0 <= i && i < len(entries) ==> ownedEntry(&entries[i])
+}
+pred (d *memoryDir) dirState(closed bool) {
+    acc(d) && entryBuffer(d.entries) && len(d.entries) <= maxMemoryLen &&
+        closed == d.closed && (closed ==> len(d.entries) == 0 && d.terminal == nil) &&
+        ErrInvalidOptions != nil && ErrClosed != nil && io.EOF != nil &&
+        isComparable(ErrInvalidOptions) && isComparable(io.EOF) && isComparable(d.terminal)
+}
+
+(*memoryDir) implements Dir {
+    (d *memoryDir) ReadDir(ctx context.Context, maxEntries int, ghost closed bool) (entries []Entry, err error) {
+        unfold d.dirState(closed)
+        entries, err = d.ReadDir(ctx, maxEntries, closed)
+        fold d.dirState(closed)
+    }
+    (d *memoryDir) Close(ghost closed bool) (err error) {
+        unfold d.dirState(closed)
+        err = d.Close(closed)
+        fold entryBuffer(d.entries)
+        fold d.dirState(true)
+    }
+}
+
+func memoryDirectoryClient(ctx context.Context) {
+    view := NewMemory()
+    d, openErr := view.OpenDir(ctx, Root(), 1/4)
+    _ = view.Close(1/4)
+    if openErr == nil {
+        consumeMemoryDir(d, ctx)
+    }
+}
+
+requires d != nil && d.dirState(false)
+ensures d.dirState(true)
+func consumeMemoryDir(d Dir, ctx context.Context) {
+    entries, readErr := d.ReadDir(ctx, 1, false)
+    if readErr != nil {
+        _ = d.Close(false)
+        return
+    }
+    unfold entryBuffer(entries)
+    unfold ownedEntry(&entries[0])
+    name := entries[0].Name
+    _ = d.Close(false)
+    later, err := d.ReadDir(ctx, 1, true)
+    assert err != nil && len(later) == 0
+    assert entries[0].Name == name
+}

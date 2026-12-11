@@ -1,0 +1,76 @@
+package gofs
+
+import (
+	"io/fs"
+	"sync"
+)
+
+// @ ensures view != nil && view.viewState()
+
+// NewMemory returns an independent, empty, volatile filesystem. File reads
+// see completed writes across handles. Directory cursors snapshot names and
+// metadata at open and enumerate by ascending raw name bytes. Modification
+// times and principal identities are unknown.
+//
+// All views act as the same owner. The root directory has permissions 0700
+// and files default to 0600. Explicit permission bits apply to subsequent
+// opens. Explicit principal assignment is unsupported. A creating handle
+// retains its requested access.
+func NewMemory() (view FS) {
+	v := &memoryFS{mu: new(sync.RWMutex), root: &memoryNode{
+		kind: KindDirectory, mode: fs.ModeDir | 0700,
+	}}
+	view = v
+	// @ fold view.viewState()
+	return view
+}
+
+type memoryFS struct {
+	// Views share the namespace lock, which protects roots and child maps.
+	mu   *sync.RWMutex
+	root *memoryNode
+}
+
+type memoryNode struct {
+	kind     Kind
+	mode     Mode
+	children map[Name]*memoryNode
+	// For a file, mu protects data. For a directory, mu serializes snapshot
+	// capture. Path operations acquire the namespace lock before any node lock.
+	mu   sync.RWMutex
+	data []byte
+}
+
+// openExisting applies the occupied-slot rule before inspecting kind or mode.
+// For truncation its caller also holds the file write lock.
+//
+// @ requires acc(&node.kind, 1/2) && acc(&node.mode, 1/2)
+// @ requires opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
+// @ requires ErrExist != nil && ErrIsDir != nil && ErrSymlink != nil
+// @ requires ErrNotSupported != nil && ErrPermission != nil
+// @ ensures acc(&node.kind, 1/2) && acc(&node.mode, 1/2)
+// @ ensures node.kind == old(node.kind) && node.mode == old(node.mode)
+// @ ensures opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
+// @ ensures (err == nil) == (!opts.Exclusive && node.kind == KindFile && (!opts.Read || node.mode & 0400 != 0) && (!opts.Write || node.mode & 0200 != 0))
+// @ ensures err == nil ==> selected == node
+// @ ensures err != nil ==> selected == nil
+// @ ensures err == nil && opts.Truncate ==> len(node.data) == 0
+// @ ensures err != nil && opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> len(node.data) == old(len(node.data))
+func (node *memoryNode) openExisting(opts OpenOptions) (selected *memoryNode, err error) {
+	switch {
+	case opts.Exclusive:
+		return nil, ErrExist
+	case node.kind == KindDirectory:
+		return nil, ErrIsDir
+	case node.kind == KindSymlink:
+		return nil, ErrSymlink
+	case node.kind != KindFile:
+		return nil, ErrNotSupported
+	case opts.Read && node.mode&0400 == 0, opts.Write && node.mode&0200 == 0:
+		return nil, ErrPermission
+	}
+	if opts.Truncate {
+		node.data = nil
+	}
+	return node, nil
+}

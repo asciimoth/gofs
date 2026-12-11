@@ -33,7 +33,7 @@ coverage:
 govulncheck:
     govulncheck ./...
 
-# Verify the value contracts and reject the bounds and overflow negative controls.
+# Verify value and memory contracts and reject the negative controls.
 verify:
     sh verification/check.sh
 

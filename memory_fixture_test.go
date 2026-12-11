@@ -1,0 +1,588 @@
+package gofs
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"math"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+// signalContext lets the test cancel after the operation has consulted the
+// context and before the tree lock is available.
+type signalContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *signalContext) Done() <-chan struct{} {
+	done := c.Context.Done()
+	c.once.Do(func() { close(c.observed) })
+	return done
+}
+
+func (c *signalContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.observed) })
+	return err
+}
+
+func TestMemoryCancelBeforeLockedOpen(t *testing.T) {
+	for _, tt := range []struct {
+		name, path string
+		opts       OpenOptions
+	}{
+		{"create", "/new", OpenOptions{Write: true, Create: true}},
+		{"truncate", "/dir/inner", OpenOptions{Write: true, Truncate: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := memoryFixture()
+			path := MustPath(tt.path)
+			before, beforeErr := v.Lstat(context.Background(), path)
+			if tt.opts.Create && beforeErr != ErrNotExist || tt.opts.Truncate && (beforeErr != nil || before.Size == 0) {
+				t.Fatalf("Lstat(%v) before Open = %v, %v", path, before, beforeErr)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			signal := &signalContext{Context: ctx, observed: make(chan struct{})}
+			var file File
+			result := make(chan error, 1)
+			v.mu.Lock()
+			go func() {
+				var err error
+				file, err = v.Open(signal, path, tt.opts)
+				result <- err
+			}()
+			select {
+			case <-signal.observed:
+				cancel()
+				v.mu.Unlock()
+			case <-time.After(5 * time.Second):
+				cancel()
+				v.mu.Unlock()
+				t.Fatal("Open did not consult its context before waiting for the tree lock")
+			}
+			var err error
+			select {
+			case err = <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Open did not return after releasing the tree lock")
+			}
+			if file != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled Open(%v) = %v, %v", path, file, err)
+			}
+			if code, effect := Classify(err); code != nil || effect != EffectNone {
+				t.Fatalf("canceled Open(%v) = %v, %v", path, code, effect)
+			}
+			after, afterErr := v.Lstat(context.Background(), path)
+			if after != before || afterErr != beforeErr {
+				t.Fatalf("Lstat(%v) after cancellation = %v, %v, want %v, %v", path, after, afterErr, before, beforeErr)
+			}
+		})
+	}
+}
+
+func TestMemoryCanceledCreateAtInsertion(t *testing.T) {
+	v := memoryFixture()
+	path := MustPath("/dir/new")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Exercise the publication check with the namespace lock already held,
+	// as when cancellation follows Open's initial context check.
+	v.mu.Lock()
+	node, err := v.selectFileLocked(path, OpenOptions{Create: true, Write: true}, ctx.Done())
+	v.mu.Unlock()
+	if node != nil || err != context.Canceled {
+		t.Fatalf("canceled file selection = %v, %v", node, err)
+	}
+	if _, err := v.Lstat(context.Background(), path); err != ErrNotExist {
+		t.Fatalf("Lstat after canceled creation = %v, want ErrNotExist", err)
+	}
+}
+
+func TestMemoryCancelWhileTruncateWaitsForFile(t *testing.T) {
+	v := memoryFixture()
+	path := MustPath("/dir/inner")
+	node := v.root.children[MustName("dir")].children[MustName("inner")]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type result struct {
+		file File
+		err  error
+	}
+	out := make(chan result, 1)
+	node.mu.RLock()
+	go func() {
+		f, err := v.Open(ctx, path, OpenOptions{Write: true, Truncate: true})
+		out <- result{f, err}
+	}()
+	// TryRLock fails once Open is waiting for the file write lock, after
+	// passing the namespace cancellation check.
+	deadline := time.Now().Add(5 * time.Second)
+	for node.mu.TryRLock() {
+		node.mu.RUnlock()
+		if time.Now().After(deadline) {
+			node.mu.RUnlock()
+			t.Fatal("Open did not wait for the file lock")
+		}
+		runtime.Gosched()
+	}
+	cancel()
+	node.mu.RUnlock()
+
+	select {
+	case r := <-out:
+		if r.file != nil || !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("canceled truncate = %v, %v", r.file, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Open did not return after releasing the file lock")
+	}
+	if data := string(node.data); data != "old" {
+		t.Fatalf("file after canceled truncate = %q", data)
+	}
+}
+
+// Hold the child lock until the metadata operation has taken the namespace
+// lock. Cancellation then occurs after its initial context check or while
+// that check is in progress.
+func TestMemoryCancelDuringMetadataLookup(t *testing.T) {
+	for _, op := range []string{"Lstat", "OpenDir"} {
+		t.Run(op, func(t *testing.T) {
+			v := memoryFixture()
+			dir := v.root.children[MustName("dir")]
+			child := dir.children[MustName("inner")]
+			ctx, cancel := context.WithCancelCause(context.Background())
+			why := errors.New("stop metadata lookup")
+			defer cancel(why)
+
+			child.mu.Lock()
+			result := make(chan error, 1)
+			go func() {
+				if op == "Lstat" {
+					info, err := v.Lstat(ctx, MustPath("/dir/inner"))
+					if info != (Info{}) {
+						t.Errorf("canceled Lstat returned %+v", info)
+					}
+					result <- err
+					return
+				}
+				cursor, err := v.OpenDir(ctx, MustPath("/dir"))
+				if cursor != nil {
+					t.Error("canceled OpenDir returned a cursor")
+					_ = cursor.Close()
+				}
+				result <- err
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for v.mu.TryLock() {
+				v.mu.Unlock()
+				if time.Now().After(deadline) {
+					child.mu.Unlock()
+					t.Fatal("metadata lookup did not acquire the namespace lock")
+				}
+				runtime.Gosched()
+			}
+			cancel(why)
+			child.mu.Unlock()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || !errors.Is(err, why) {
+					t.Fatalf("error = %v, want cancellation and its cause", err)
+				}
+				if code, effect := Classify(err); code != nil || effect != EffectNone {
+					t.Fatalf("Classify = %v, %v", code, effect)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("metadata lookup did not return")
+			}
+		})
+	}
+}
+
+func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
+	v := memoryFixture()
+	dir := v.root.children[MustName("dir")]
+	child := dir.children[MustName("inner")]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Queue OpenDir behind another snapshot, with a child still busy writing.
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	dir.mu.RLock()
+	result := make(chan error, 1)
+	go func() {
+		d, err := v.OpenDir(ctx, MustPath("/dir"))
+		if d != nil {
+			_ = d.Close()
+			err = errors.New("canceled OpenDir returned a cursor")
+		}
+		result <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for dir.mu.TryRLock() {
+		dir.mu.RUnlock()
+		if time.Now().After(deadline) {
+			dir.mu.RUnlock()
+			t.Fatal("OpenDir did not reach the snapshot lock")
+		}
+		runtime.Gosched()
+	}
+	cancel()
+	dir.mu.RUnlock()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("OpenDir = %v, want context cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled snapshot waited for a child file")
+	}
+}
+
+func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
+	first, busy, last := new(memoryNode), new(memoryNode), new(memoryNode)
+	snapshot := []memoryDirEntry{{node: first}, {node: busy}, {node: last}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	busy.mu.Lock()
+	last.mu.Lock()
+	defer last.mu.Unlock()
+	finished := make(chan struct{})
+	go func() {
+		captureMemoryInfo(snapshot, ctx.Done())
+		close(finished)
+	}()
+
+	// The busy file keeps the first file frozen while we cancel. Keep the
+	// last file locked until the capture returns.
+	deadline := time.Now().Add(5 * time.Second)
+	for first.mu.TryLock() {
+		first.mu.Unlock()
+		if time.Now().After(deadline) {
+			busy.mu.Unlock()
+			t.Fatal("snapshot did not acquire the first file")
+		}
+		runtime.Gosched()
+	}
+	cancel()
+	busy.mu.Unlock()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled snapshot waited for the last file")
+	}
+	for _, child := range []*memoryNode{first, busy} {
+		if !child.mu.TryLock() {
+			t.Fatal("canceled snapshot left a file locked")
+		}
+		child.mu.Unlock()
+	}
+}
+
+// The core has no directory or link creation primitive. Build the fixture
+// before handing out any references, then exercise the normal public methods.
+func memoryFixture() *memoryFS {
+	v := NewMemory().(*memoryFS)
+	v.root.children = make(map[Name]*memoryNode)
+	v.root.children[MustName("dir")] = &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: map[Name]*memoryNode{
+		MustName("inner"): {kind: KindFile, mode: 0600, data: []byte("old")},
+	}}
+	v.root.children[MustName("link")] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
+	v.root.children[MustName("fifo")] = &memoryNode{kind: KindOther, mode: fs.ModeNamedPipe}
+	return v
+}
+
+func TestMemoryDirectoryEntryKinds(t *testing.T) {
+	ctx := context.Background()
+	v := memoryFixture()
+	d, err := v.OpenDir(ctx, Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Entry{
+		{Name: MustName("dir"), Info: Info{Kind: KindDirectory, Mode: fs.ModeDir | 0700, ModeKnown: true}},
+		{Name: MustName("fifo"), Info: Info{Kind: KindOther, Mode: fs.ModeNamedPipe, ModeKnown: true}},
+		{Name: MustName("link"), Info: Info{Kind: KindSymlink, Mode: fs.ModeSymlink, ModeKnown: true}},
+	}
+	entries, err := d.ReadDir(ctx, math.MaxInt)
+	if err != nil || !slices.Equal(entries, want) {
+		t.Fatalf("root entries = %+v, %v, want %+v", entries, err, want)
+	}
+	if d.(*memoryDir).entries != nil {
+		t.Fatal("cursor retained the snapshot after delivering the final batch")
+	}
+	if entries, err := d.ReadDir(ctx, 1); len(entries) != 0 || err != io.EOF {
+		t.Fatalf("read past the last root entry = %+v, %v", entries, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMemoryCanceledCursorReleasesSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := memoryFixture()
+	dir, err := v.OpenDir(ctx, Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := dir.ReadDir(ctx, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatal(first, err)
+	}
+	cancel()
+	if batch, err := dir.ReadDir(ctx, 1); len(batch) != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatal(batch, err)
+	}
+	if dir.(*memoryDir).entries != nil || first[0].Name != MustName("dir") {
+		t.Fatal("canceled cursor retained the snapshot or changed a delivered entry")
+	}
+	if err := dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var lookupPaths = []string{"", "/", "/dir", "/dir/inner", "/link", "/fifo", "/absent", "/dir/inner/x", "/link/x", "/fifo/x", "/absent/x"}
+
+func TestMemoryLookup(t *testing.T) {
+	for _, path := range lookupPaths {
+		checkMemoryLookup(t, path, false)
+		checkMemoryLookup(t, path, true)
+	}
+}
+
+func FuzzMemoryLookup(f *testing.F) {
+	for _, s := range lookupPaths {
+		f.Add(s, false)
+		f.Add(s, true)
+	}
+	f.Fuzz(checkMemoryLookup)
+}
+
+func checkMemoryLookup(t *testing.T, s string, exclusive bool) {
+	ctx := context.Background()
+	v := memoryFixture()
+	p, parseErr := ParsePath(s)
+	var statErr, dirErr, openErr error
+	var kind Kind
+	var exists bool
+	if parseErr != nil {
+		statErr = ErrInvalidPath
+	} else {
+		switch s {
+		case "/", "/dir":
+			kind, exists = KindDirectory, true
+		case "/dir/inner":
+			kind, exists = KindFile, true
+		case "/link":
+			kind, exists = KindSymlink, true
+		case "/fifo":
+			kind, exists = KindOther, true
+		default:
+			statErr = ErrNotExist
+			for _, prefix := range []string{"/link", "/fifo", "/dir/inner"} {
+				if p.HasPrefix(MustPath(prefix)) {
+					statErr = ErrNotDir
+					if prefix == "/link" {
+						statErr = ErrSymlink
+					}
+				}
+			}
+		}
+	}
+	info, err := v.Lstat(ctx, p)
+	if err != statErr || exists && info.Kind != kind {
+		t.Fatal(s, info, err, statErr)
+	}
+	dirErr, openErr = statErr, statErr
+	if exists {
+		switch kind {
+		case KindDirectory:
+			openErr = ErrIsDir
+		case KindFile:
+			dirErr = ErrNotDir
+		case KindSymlink:
+			dirErr, openErr = ErrSymlink, ErrSymlink
+		case KindOther:
+			dirErr, openErr = ErrNotDir, ErrNotSupported
+		}
+		if exclusive {
+			openErr = ErrExist
+		}
+	} else if exclusive && statErr == ErrNotExist && (p.Parent().IsRoot() || p.Parent() == MustPath("/dir")) {
+		openErr = nil
+	}
+	dir, err := v.OpenDir(ctx, p)
+	if err != dirErr || (dir == nil) != (err != nil) {
+		t.Fatal(s, dir, err, dirErr)
+	}
+	if dir != nil {
+		if err = dir.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child, err := v.Sub(ctx, p)
+	if err != dirErr || (child == nil) != (err != nil) {
+		t.Fatal(s, child, err, dirErr)
+	}
+	if child != nil {
+		if err = child.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := v.Open(ctx, p, OpenOptions{Read: true, Exclusive: exclusive, Create: exclusive, RegularOnly: true, Coherent: true})
+	if err != openErr || (h == nil) != (err != nil) {
+		t.Fatal(s, h, err, openErr)
+	}
+	if h != nil {
+		if err = h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMemoryBoundObjects(t *testing.T) {
+	ctx := context.Background()
+	v := memoryFixture()
+	child, err := v.Sub(ctx, MustPath("/dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := child.Open(ctx, MustPath("/inner"), OpenOptions{Read: true, Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rebind both names before exercising the issued handles. A fresh lookup
+	// through the child sees the replacement, while h retains the old bytes.
+	replacement := &memoryNode{kind: KindFile, mode: 0600, data: []byte("replacement")}
+	v.root.children[MustName("dir")].children[MustName("inner")] = replacement
+	v.root.children[MustName("dir")] = &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: make(map[Name]*memoryNode)}
+	if err = v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := child.OpenDir(ctx, Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := child.Open(ctx, MustPath("/inner"), OpenOptions{Read: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := d.ReadDir(ctx, math.MaxInt)
+	if err != nil || len(entries) != 1 || entries[0].Name.String() != "inner" || entries[0].Info.Size != int64(len("replacement")) {
+		t.Fatal(entries, err)
+	}
+	if err = d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(h)
+	if err != nil || string(data) != "old" {
+		t.Fatal(data, err)
+	}
+	if n, err := h.Write([]byte("!")); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	if err = h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(current)
+	if err != nil || string(got) != "replacement" {
+		t.Fatal(string(got), err)
+	}
+	if err = current.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func FuzzMemoryWriteEnd(f *testing.F) {
+	f.Add(math.MaxInt, 1)
+	f.Add(math.MaxInt-2, 2)
+	f.Add(0, 0)
+	f.Fuzz(func(t *testing.T, start, size int) {
+		if start < 0 || size < 0 {
+			return
+		}
+		end, ok := memoryWriteEnd(start, size)
+		sum := uint64(start) + uint64(size)
+		if ok != (sum <= math.MaxInt) || ok && uint64(end) != sum {
+			t.Fatal(start, size, end, ok)
+		}
+		if !ok && size <= 64 {
+			checkMemoryOverflowRefusal(t, start, make([]byte, size))
+		}
+	})
+}
+
+func TestMemoryOverflowRefusal(t *testing.T) {
+	checkMemoryOverflowRefusal(t, math.MaxInt, []byte{7})
+}
+
+func checkMemoryOverflowRefusal(t *testing.T, start int, data []byte) {
+	t.Helper()
+	v := memoryFixture()
+	h, err := v.Open(context.Background(), MustPath("/dir/inner"), OpenOptions{Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := h.(*memoryFile)
+	f.offset = start
+	n, err := h.Write(data)
+	var op *OpError
+	if !errors.As(err, &op) || op.Code != nil || op.Effect != EffectNone || n != 0 || f.offset != start || string(f.node.data) != "old" {
+		t.Fatal(n, err)
+	}
+	if err = h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMemorySubCreate(t *testing.T) {
+	ctx := context.Background()
+	parent := memoryFixture()
+	child, err := parent.Sub(ctx, MustPath("/dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "/link" is occupied in the parent but vacant in the child.
+	name := MustPath("/link")
+	f, err := child.Open(ctx, name, OpenOptions{Write: true, Create: true, Exclusive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original, err := parent.Lstat(ctx, name)
+	if err != nil || original.Kind != KindSymlink {
+		t.Fatal(original, err)
+	}
+	created, err := parent.Lstat(ctx, MustPath("/dir/link"))
+	if err != nil || created.Kind != KindFile {
+		t.Fatal(created, err)
+	}
+	if err = parent.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

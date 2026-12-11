@@ -1,6 +1,5 @@
 package gofs
 
-type Mode uint32
 var ErrInvalidOptions error
 
 ghost
@@ -55,4 +54,12 @@ func policyClient(p CreateSecurity) {
     first := p.Validate()
     second := q.Validate()
     assert (first == nil) == (second == nil)
+}
+
+ghost
+decreases
+pure func validFlags(o OpenOptions) bool {
+    return (o.Read || o.Write) && (o.Exclusive ==> o.Create) &&
+        (o.Truncate ==> o.Write && !o.Append) && (o.Append ==> o.Write) &&
+        (o.Create || samePolicy(o.Security, CreateSecurity{}))
 }
