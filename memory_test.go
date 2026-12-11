@@ -126,6 +126,33 @@ func TestMemoryDeniedReadPreservesWriteCursor(t *testing.T) {
 	}
 }
 
+func TestMemoryWriteOnlyEmptyReads(t *testing.T) {
+	v := gofs.NewMemory()
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	atEOF := openFile(t, v, gofs.OpenOptions{Write: true, Create: true})
+	writeBytes(t, atEOF, []byte("a"))
+	beforeEOF := openFile(t, v, gofs.OpenOptions{Write: true})
+	for _, f := range []gofs.File{atEOF, beforeEOF} {
+		for _, p := range [][]byte{nil, {}} {
+			n, err := f.Read(p)
+			if n != 0 || !errors.Is(err, gofs.ErrPermission) {
+				t.Fatalf("Read(%#v) = (%d, %v), want (0, ErrPermission)", p, n, err)
+			}
+			checkClass(t, err, gofs.ErrPermission, gofs.EffectNone)
+		}
+	}
+	writeBytes(t, beforeEOF, []byte("b"))
+	writeBytes(t, atEOF, []byte("c"))
+	reader := openFile(t, v, gofs.OpenOptions{Read: true})
+	if data, err := io.ReadAll(reader); err != nil || string(data) != "bc" {
+		t.Fatalf("contents after writes at both cursors = (%q, %v), want (bc, nil)", data, err)
+	}
+}
+
 func TestMemoryAcquisitionRaces(t *testing.T) {
 	const workers = 32
 	for _, raceClose := range []bool{false, true} {
@@ -705,6 +732,47 @@ func TestMemorySecurity(t *testing.T) {
 	}
 }
 
+func TestMemoryIgnoresUnsetCreationFields(t *testing.T) {
+	v := gofs.NewMemory()
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Security: gofs.CreateSecurity{
+		Perm:  gofs.OptionalMode{Value: 0400},
+		Owner: gofs.OptionalPrincipal{Value: gofs.PrincipalID{Authority: "local", Scheme: "uid", ID: "1"}},
+		Group: gofs.OptionalPrincipal{Value: gofs.PrincipalID{Authority: "local", Scheme: "gid", ID: "2"}},
+	}})
+	want := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, SizeKnown: true}
+	if got, err := v.Lstat(ctx, filePath); err != nil || got != want {
+		t.Fatalf("Lstat after creation = (%+v, %v), want (%+v, nil)", got, err, want)
+	}
+}
+
+func TestMemoryTruncatePreservesCreationMode(t *testing.T) {
+	v := gofs.NewMemory()
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	writeBytes(t, openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Coherent: true,
+		Security: gofs.CreateSecurity{Perm: gofs.OptionalMode{Set: true, Value: 0640}},
+	}), []byte("original"))
+	reader := openFile(t, v, gofs.OpenOptions{Read: true, Coherent: true})
+	openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Truncate: true, Coherent: true,
+		Security: gofs.CreateSecurity{Perm: gofs.OptionalMode{Set: true, Value: 0400}},
+	})
+	want := gofs.Info{Kind: gofs.KindFile, Mode: 0640, ModeKnown: true, SizeKnown: true}
+	if got, err := v.Lstat(ctx, filePath); err != nil || got != want {
+		t.Fatalf("Lstat after truncation = (%+v, %v), want (%+v, nil)", got, err, want)
+	}
+	if data, err := io.ReadAll(reader); err != nil || len(data) != 0 {
+		t.Fatalf("read after truncation = (%q, %v), want empty contents", data, err)
+	}
+}
+
 func TestMemoryCombinedOpenPermissions(t *testing.T) {
 	for _, mode := range []gofs.Mode{0200, 0400} {
 		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
@@ -905,65 +973,137 @@ func checkMemoryOpen(t *testing.T, opts gofs.OpenOptions, occupied bool) {
 	}
 }
 
-// Replay operations against independent regular and append cursors and a
-// byte-slice oracle. Comparing every read exposes accidental cursor sharing
-// as well as stale reads past truncation.
+// Replay operations against a byte-slice oracle and independent handles with
+// their own access modes, lifetimes, and cursors.
 func FuzzMemoryStreams(f *testing.F) {
 	f.Add([]byte{0x18}) // A write that survives until the final read.
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 7, 1, 6, 3, 2})
 	f.Add([]byte{0xff, 0x40, 0x80, 0x09, 2, 4, 6, 2})
 	f.Add([]byte{0x0e, 0x0f, 0x0d})       // Append, append from the peer, then read the peer's byte.
 	f.Add([]byte{0x0e, 0x0f, 0x06, 0x0d}) // An empty append leaves the read position in place.
+	// Reopen for reading, deny writes, read again, then close and retry I/O.
+	f.Add([]byte{0x18, 0x2c, 0x0a, 0x08, 0x00, 0x0a, 0x0c, 0x02, 0x08, 0x0c, 0x6c, 0x0a})
+	// Reopen for writing, deny reads around truncation, and append from a peer.
+	f.Add([]byte{0x4c, 0x08, 0x0a, 0x04, 0x02, 0x08, 0x0f, 0x85, 0x0b})
+	// Close an appender, retry I/O, then open a reader while its peer appends.
+	f.Add([]byte{0x0e, 0x1c, 0x0e, 0x0d, 0x3c, 0x0d, 0x0e, 0x0f, 0x0d})
 	f.Fuzz(func(t *testing.T, operations []byte) {
 		v := gofs.NewMemory()
-		opts := gofs.OpenOptions{Read: true, Write: true, Create: true, Coherent: true}
-		first := openFile(t, v, opts)
-		second := openFile(t, v, opts)
-		opts.Append = true
-		appender := openFile(t, v, opts)
-		opts.Read = false
-		peer := openFile(t, v, opts)
-		handles := [...]gofs.File{first, second, appender}
-		appenders := [...]gofs.File{appender, peer}
-		const appendCursor = 2
-		var offsets [len(handles)]int
-		var content []byte
-		if len(operations) > 256 {
-			operations = operations[:256]
+		defer func() {
+			if err := v.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		type stream struct {
+			file   gofs.File
+			opts   gofs.OpenOptions
+			offset int
+			closed bool
 		}
-		for _, op := range operations {
+		open := func(slot int, read, write bool) stream {
+			opts := gofs.OpenOptions{Read: read, Write: write, Create: true, Coherent: true, Append: slot >= 2 && write}
+			file, err := v.Open(ctx, filePath, opts)
+			if err != nil || file == nil {
+				t.Fatalf("open slot %d with %+v = (%v, %v)", slot, opts, file, err)
+			}
+			return stream{file: file, opts: opts}
+		}
+		closeStream := func(s *stream) {
+			var want error
+			if s.closed {
+				want = gofs.ErrClosed
+			}
+			if err := s.file.Close(); err != want {
+				t.Fatalf("Close = %v, want %v", err, want)
+			}
+			s.closed = true
+		}
+		handles := [...]stream{open(0, true, true), open(1, true, true), open(2, true, true), open(3, false, true)}
+		defer func() {
+			for _, s := range handles {
+				if !s.closed {
+					if err := s.file.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}()
+		var content []byte
+		for step, op := range operations[:min(len(operations), 256)] {
 			index := int(op & 1)
 			length := int(op >> 3)
 			data := bytes.Repeat([]byte{op}, length)
 			switch action := op & 7; action {
-			case 0, 1:
-				offset := offsets[index]
-				writeBytes(t, handles[index], data)
-				if length > 0 {
-					for len(content) < offset+length {
+			case 0, 1, 6, 7:
+				if action >= 6 {
+					index += 2
+				}
+				s := &handles[index]
+				before := bytes.Clone(data)
+				n, err := s.file.Write(data)
+				var want int
+				var wantErr error
+				switch {
+				case s.closed:
+					wantErr = gofs.ErrClosed
+				case !s.opts.Write:
+					wantErr = gofs.ErrPermission
+				default:
+					want = length
+				}
+				if n != want || err != wantErr || !bytes.Equal(data, before) {
+					t.Fatalf("step %d: write on slot %d = (%d, %v, %x), want (%d, %v, %x)", step, index, n, err, data, want, wantErr, before)
+				}
+				if want > 0 {
+					start := s.offset
+					if s.opts.Append {
+						start = len(content)
+					}
+					end := start + want
+					for len(content) < end {
 						content = append(content, 0)
 					}
-					copy(content[offset:], data)
-					offsets[index] += length
+					copy(content[start:end], before)
+					s.offset = end
 				}
 			case 2, 3, 5:
 				if action == 5 {
-					index = appendCursor
+					index = 2 + int(op>>7)
 				}
-				offset := offsets[index]
+				s := &handles[index]
 				before := bytes.Clone(data)
-				n, err := handles[index].Read(data)
-				available := content[min(offset, len(content)):]
-				want := copy(before, available)
+				n, err := s.file.Read(data)
+				var want int
 				var wantErr error
-				if want == 0 && length != 0 {
+				switch {
+				case s.closed:
+					wantErr = gofs.ErrClosed
+				case !s.opts.Read:
+					wantErr = gofs.ErrPermission
+				case length > 0 && s.offset >= len(content):
 					wantErr = io.EOF
+				case s.offset < len(content):
+					want = copy(before, content[s.offset:])
 				}
 				if n != want || err != wantErr || !bytes.Equal(data, before) {
-					t.Fatalf("read at %d: (%d,%v,%x), want (%d,%v,%x)", offset, n, err, data, want, wantErr, before)
+					t.Fatalf("step %d: read on slot %d at %d = (%d, %v, %x), want (%d, %v, %x)", step, index, s.offset, n, err, data, want, wantErr, before)
 				}
-				offsets[index] += want
+				s.offset += want
 			case 4:
+				if length != 0 {
+					// Use the upper bits to select a slot and either close it
+					// or reopen it with the selected read and write rights.
+					slot := (length - 1) % len(handles)
+					mode := ((length - 1) / len(handles)) % 4
+					s := &handles[slot]
+					if mode == 0 || !s.closed {
+						closeStream(s)
+					}
+					if mode != 0 {
+						*s = open(slot, mode&1 != 0, mode&2 != 0)
+					}
+					continue
+				}
 				trunc, err := v.Open(ctx, filePath, gofs.OpenOptions{Write: true, Truncate: true, Coherent: true})
 				if err != nil {
 					t.Fatal(err)
@@ -972,12 +1112,6 @@ func FuzzMemoryStreams(f *testing.F) {
 					t.Fatal(err)
 				}
 				content = nil
-			case 6, 7:
-				writeBytes(t, appenders[index], data)
-				content = append(content, data...)
-				if index == 0 && length > 0 {
-					offsets[appendCursor] = len(content)
-				}
 			}
 			// Reuse the caller's scratch space. A retained slice would now
 			// change file contents without another write.
@@ -992,46 +1126,116 @@ func FuzzMemoryStreams(f *testing.F) {
 }
 
 func FuzzMemoryCreationMode(f *testing.F) {
+	const (
+		setMode uint8 = 1 << iota
+		setOwner
+		setGroup
+		ownerOnly
+		occupiedSlot
+	)
 	for _, mode := range []uint32{0, 0200, 0400, 0600, 0777, 01000} {
-		f.Add(mode, true)
-		f.Add(mode, false)
+		f.Add(mode, setMode)
+		f.Add(mode, setMode|ownerOnly)
+		f.Add(mode, setMode|occupiedSlot)
 	}
-	f.Fuzz(func(t *testing.T, bits uint32, ownerOnly bool) {
+	f.Add(uint32(0400), uint8(0))
+	f.Add(uint32(01000), occupiedSlot)
+	for _, principals := range []uint8{setOwner, setGroup, setOwner | setGroup} {
+		f.Add(uint32(0400), setMode|principals)
+		f.Add(uint32(0400), setMode|principals|occupiedSlot)
+	}
+	f.Fuzz(func(t *testing.T, bits uint32, flags uint8) {
 		v := gofs.NewMemory()
-		security := gofs.CreateSecurity{Perm: gofs.OptionalMode{Set: true, Value: gofs.Mode(bits)}}
-		if ownerOnly {
+		defer func() {
+			if err := v.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		occupied := flags&occupiedSlot != 0
+		const original = "old"
+		if occupied {
+			writeBytes(t, openFile(t, v, gofs.OpenOptions{Write: true, Create: true}), []byte(original))
+		}
+		security := gofs.CreateSecurity{
+			Perm:  gofs.OptionalMode{Set: flags&setMode != 0, Value: gofs.Mode(bits)},
+			Owner: gofs.OptionalPrincipal{Set: flags&setOwner != 0, Value: gofs.PrincipalID{Authority: "local", Scheme: "uid", ID: "1"}},
+			Group: gofs.OptionalPrincipal{Set: flags&setGroup != 0, Value: gofs.PrincipalID{Authority: "local", Scheme: "gid", ID: "2"}},
+		}
+		if flags&ownerOnly != 0 {
 			security.Access = gofs.OwnerOnly
 		}
-		opts := gofs.OpenOptions{Read: true, Create: true, Security: security}
+		opts := gofs.OpenOptions{Read: true, Write: true, Create: true, Truncate: occupied, Security: security}
+		var wantErr error
+		switch {
+		case security.Perm.Set && (bits > 0777 || flags&ownerOnly != 0 && bits&0077 != 0):
+			wantErr = gofs.ErrInvalidOptions
+		case !occupied && flags&(setOwner|setGroup) != 0:
+			wantErr = gofs.ErrNotSupported
+		}
 		h, err := v.Open(ctx, filePath, opts)
-		if bits > 0777 || ownerOnly && bits&0077 != 0 {
-			if h != nil || err != gofs.ErrInvalidOptions {
-				t.Fatal(h, err)
+		wantInfo := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, SizeKnown: true}
+		if wantErr != nil {
+			if h != nil || !errors.Is(err, wantErr) {
+				t.Fatalf("Open with %+v = (%v, %v), want (nil, %v)", opts, h, err, wantErr)
 			}
-			if _, err := v.Lstat(ctx, filePath); err != gofs.ErrNotExist {
-				t.Fatalf("Lstat after refused creation = %v, want ErrNotExist", err)
+			checkClass(t, err, wantErr, gofs.EffectNone)
+			if !occupied {
+				if _, err := v.Lstat(ctx, filePath); !errors.Is(err, gofs.ErrNotExist) {
+					t.Fatalf("Lstat after refused creation = %v, want ErrNotExist", err)
+				}
+				return
+			}
+			wantInfo.Size = int64(len(original))
+			if info, err := v.Lstat(ctx, filePath); err != nil || info != wantInfo {
+				t.Fatalf("Lstat after refused truncation = (%+v, %v), want (%+v, nil)", info, err, wantInfo)
+			}
+			reader := openFile(t, v, gofs.OpenOptions{Read: true})
+			if data, err := io.ReadAll(reader); err != nil || string(data) != original {
+				t.Fatalf("read after refused truncation = (%q, %v), want (%q, nil)", data, err, original)
 			}
 			return
 		}
-		if err != nil {
+		if err != nil || h == nil {
+			t.Fatalf("Open with %+v = (%v, %v), want a file", opts, h, err)
+		}
+		if n, err := h.Read([]byte{0xff}); n != 0 || err != io.EOF {
+			t.Fatalf("read after creation or truncation = (%d, %v), want (0, EOF)", n, err)
+		}
+		writeBytes(t, h, []byte{0xa5})
+		if err := h.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err = h.Close(); err != nil {
-			t.Fatal(err)
+		wantInfo.Size = 1
+		if !occupied && security.Perm.Set {
+			wantInfo.Mode = gofs.Mode(bits)
 		}
-		meta, err := v.Lstat(ctx, filePath)
-		if err != nil || !meta.ModeKnown || meta.Mode != gofs.Mode(bits) {
-			t.Fatal(meta, err)
+		if info, err := v.Lstat(ctx, filePath); err != nil || info != wantInfo {
+			t.Fatalf("Lstat after successful open and write = (%+v, %v), want (%+v, nil)", info, err, wantInfo)
 		}
-		for _, write := range []bool{false, true} {
-			h, err := v.Open(ctx, filePath, gofs.OpenOptions{Read: !write, Write: write})
-			if write && bits&0200 == 0 || !write && bits&0400 == 0 {
-				if h != nil || err != gofs.ErrPermission {
-					t.Fatal(h, err)
+		for _, access := range []struct {
+			opts gofs.OpenOptions
+			bit  gofs.Mode
+		}{
+			{gofs.OpenOptions{Read: true}, 0400},
+			{gofs.OpenOptions{Write: true}, 0200},
+		} {
+			h, err := v.Open(ctx, filePath, access.opts)
+			if wantInfo.Mode&access.bit == 0 {
+				if h != nil || !errors.Is(err, gofs.ErrPermission) {
+					t.Fatalf("reopen with %+v = (%v, %v), want (nil, ErrPermission)", access.opts, h, err)
 				}
-			} else if err != nil {
-				t.Fatal(err)
-			} else if err = h.Close(); err != nil {
+				checkClass(t, err, gofs.ErrPermission, gofs.EffectNone)
+				continue
+			}
+			if err != nil || h == nil {
+				t.Fatalf("reopen with %+v = (%v, %v), want a file", access.opts, h, err)
+			}
+			if access.opts.Read {
+				if data, err := io.ReadAll(h); err != nil || !bytes.Equal(data, []byte{0xa5}) {
+					t.Fatalf("read after reopening = (%x, %v), want (a5, nil)", data, err)
+				}
+			}
+			if err := h.Close(); err != nil {
 				t.Fatal(err)
 			}
 		}

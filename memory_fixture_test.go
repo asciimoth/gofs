@@ -688,6 +688,117 @@ func TestMemoryBoundObjects(t *testing.T) {
 	}
 }
 
+func TestMemoryCloseChildWithLiveHandles(t *testing.T) {
+	ctx := context.Background()
+	parent := memoryFixture()
+	defer closeNamespaceHandle(t, parent)
+	dirPath := MustPath("/dir")
+	child, err := parent.Sub(ctx, dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := parent.Sub(ctx, dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaceHandle(t, sibling)
+	path := MustPath("/inner")
+	f, err := child.Open(ctx, path, OpenOptions{Write: true, Append: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaceHandle(t, f)
+	dir := openNamespaceDir(t, child, Root())
+	defer closeNamespaceHandle(t, dir)
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if h, err := child.Open(ctx, path, OpenOptions{Read: true}); h != nil || err != ErrClosed {
+		t.Fatalf("Open on closed child = (%v, %v), want (nil, ErrClosed)", h, err)
+	}
+	if info, err := child.Lstat(ctx, path); info != (Info{}) || err != ErrClosed {
+		t.Fatalf("Lstat on closed child = (%+v, %v), want (zero Info, ErrClosed)", info, err)
+	}
+	if d, err := child.OpenDir(ctx, Root()); d != nil || err != ErrClosed {
+		t.Fatalf("OpenDir on closed child = (%v, %v), want (nil, ErrClosed)", d, err)
+	}
+	if sub, err := child.Sub(ctx, Root()); sub != nil || err != ErrClosed {
+		t.Fatalf("Sub on closed child = (%v, %v), want (nil, ErrClosed)", sub, err)
+	}
+
+	if n, err := f.Write([]byte("!")); n != 1 || err != nil {
+		t.Fatalf("Write after closing child = (%d, %v), want (1, nil)", n, err)
+	}
+	want := Info{Kind: KindFile, Size: 4, SizeKnown: true, Mode: 0600, ModeKnown: true}
+	if info, err := parent.Lstat(ctx, MustPath("/dir/inner")); err != nil || info != want {
+		t.Fatalf("parent Lstat = (%+v, %v), want (%+v, nil)", info, err, want)
+	}
+	reader, err := sibling.Open(ctx, path, OpenOptions{Read: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaceHandle(t, reader)
+	if data, err := io.ReadAll(reader); err != nil || string(data) != "old!" {
+		t.Fatalf("read through sibling = (%q, %v), want (old!, nil)", data, err)
+	}
+	want.Size = 3
+	checkNamespaceEntries(t, dir, []Entry{{Name: MustName("inner"), Info: want}}, 1)
+}
+
+func TestMemoryCancellationDiagnosticsInSubview(t *testing.T) {
+	ctx := context.Background()
+	parent := memoryFixture()
+	defer closeNamespaceHandle(t, parent)
+	child, err := parent.Sub(ctx, MustPath("/dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaceHandle(t, child)
+	dir := openNamespaceDir(t, child, Root())
+	defer closeNamespaceHandle(t, dir)
+	cause := errors.New("stop inside subview")
+	canceled, cancel := context.WithCancelCause(ctx)
+	cancel(cause)
+	check := func(err error, op string, path Path) {
+		t.Helper()
+		var detail *OpError
+		if !errors.As(err, &detail) || detail == nil || detail.Op != op || detail.Path != path {
+			t.Fatalf("%s(%q) cancellation = %#v, want OpError for that operation and path", op, path, err)
+		}
+		code, effect := Classify(err)
+		if code != nil || effect != EffectNone || !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
+			t.Fatalf("%s(%q) cancellation = %v (%v, %v), want both causes and nil / EffectNone", op, path, err, code, effect)
+		}
+	}
+	path := MustPath("/inner")
+	if f, err := child.Open(canceled, path, OpenOptions{Read: true}); f != nil {
+		t.Fatalf("canceled Open = (%v, %v), want nil file", f, err)
+	} else {
+		check(err, "Open", path)
+	}
+	if info, err := child.Lstat(canceled, path); info != (Info{}) {
+		t.Fatalf("canceled Lstat = (%+v, %v), want zero Info", info, err)
+	} else {
+		check(err, "Lstat", path)
+	}
+	if d, err := child.OpenDir(canceled, Root()); d != nil {
+		t.Fatalf("canceled OpenDir = (%v, %v), want nil directory", d, err)
+	} else {
+		check(err, "OpenDir", Root())
+	}
+	if sub, err := child.Sub(canceled, Root()); sub != nil {
+		t.Fatalf("canceled Sub = (%v, %v), want nil view", sub, err)
+	} else {
+		check(err, "Sub", Root())
+	}
+	if entries, err := dir.ReadDir(canceled, 1); len(entries) != 0 {
+		t.Fatalf("canceled ReadDir = (%v, %v), want no entries", entries, err)
+	} else {
+		check(err, "ReadDir", Root())
+	}
+}
+
 func FuzzMemoryWriteEnd(f *testing.F) {
 	f.Add(math.MaxInt, 1)
 	f.Add(math.MaxInt-2, 2)
