@@ -450,10 +450,104 @@ func TestMemoryLookup(t *testing.T) {
 
 func FuzzMemoryLookup(f *testing.F) {
 	for _, s := range lookupPaths {
-		f.Add(s, false)
-		f.Add(s, true)
+		f.Add(s, false, uint8(0), uint8(0))
+		f.Add(s, true, uint8(0), uint8(0))
 	}
-	f.Fuzz(checkMemoryLookup)
+	f.Add("nested", true, uint8(1), uint8(0)) // Create /dir/nested/file.
+	f.Add("nested/\xff/leaf", false, uint8(1), uint8(4))
+	f.Add("nested/\xff/leaf", false, uint8(2), uint8(5))
+	f.Fuzz(func(t *testing.T, spelling string, exclusive bool, subview, blocker uint8) {
+		checkMemoryLookup(t, spelling, exclusive)
+		checkMemoryNestedLookup(t, spelling, subview, blocker)
+	})
+}
+
+func checkMemoryNestedLookup(t *testing.T, spelling string, subview, blocker uint8) {
+	t.Helper()
+	ctx := context.Background()
+	v := NewMemory().(*memoryFS)
+	defer closeNamespaceHandle(t, v)
+
+	// Build a valid chain from arbitrary bytes and reserve "blocked" for a
+	// sibling of the chain. Bound fixture size independently of fuzz input.
+	dirs := []string{"dir"}
+	parts := strings.Split(spelling[:min(len(spelling), 256)], "/")
+	for _, part := range parts[:min(len(parts), 15)] {
+		part = strings.ReplaceAll(part, "\x00", "_")
+		switch part {
+		case "", ".", "..", "blocked":
+			part = "_" + part
+		}
+		dirs = append(dirs, part)
+	}
+	subIndex := int(subview) % len(dirs)
+	blockIndex := subIndex + int(blocker/3)%(len(dirs)-subIndex)
+	var blockParent *memoryNode
+	node := v.root
+	node.children = make(map[Name]*memoryNode)
+	for i, part := range dirs {
+		child := &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: make(map[Name]*memoryNode)}
+		node.children[MustName(part)] = child
+		node = child
+		if i == blockIndex {
+			blockParent = node
+		}
+	}
+	blockName := MustName("blocked")
+	wantErr := ErrNotExist
+	switch blocker % 3 {
+	case 1:
+		blockParent.children[blockName] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("keep")}
+		wantErr = ErrNotDir
+	case 2:
+		blockParent.children[blockName] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
+		wantErr = ErrSymlink
+	}
+
+	subPath := MustPath("/" + strings.Join(dirs[:subIndex+1], "/"))
+	child, err := v.Sub(ctx, subPath)
+	if err != nil || child == nil {
+		t.Fatalf("Sub(%q) = (%v, %v)", subPath, child, err)
+	}
+	defer closeNamespaceHandle(t, child)
+
+	fileParts := append(dirs, "file")
+	filePath := MustPath("/" + strings.Join(fileParts, "/"))
+	opts := OpenOptions{Write: true, Create: true, Exclusive: true}
+	h, err := v.Open(ctx, filePath, opts)
+	if err != nil || h == nil {
+		t.Fatalf("Open(%q) for creation = (%v, %v)", filePath, h, err)
+	}
+	defer closeNamespaceHandle(t, h)
+	if n, err := h.Write([]byte("data")); n != 4 || err != nil {
+		t.Fatalf("Write(%q) = (%d, %v), want (4, nil)", filePath, n, err)
+	}
+
+	blockParts := append(slices.Clone(dirs[:blockIndex+1]), blockName.String())
+	wantInfo := Info{Kind: KindFile, Mode: 0600, ModeKnown: true, Size: 4, SizeKnown: true}
+	for _, entry := range []struct {
+		view FS
+		skip int
+	}{{v, 0}, {child, subIndex + 1}} {
+		path := MustPath("/" + strings.Join(fileParts[entry.skip:], "/"))
+		if info, err := entry.view.Lstat(ctx, path); err != nil || info != wantInfo {
+			t.Fatalf("Lstat(%q) = (%+v, %v), want %+v", path, info, err, wantInfo)
+		}
+		blocked := MustPath("/" + strings.Join(blockParts[entry.skip:], "/"))
+		before, beforeErr := entry.view.Lstat(ctx, blocked)
+		path = MustPath(blocked.String() + "/child")
+		file, err := entry.view.Open(ctx, path, opts)
+		if file != nil {
+			defer closeNamespaceHandle(t, file)
+		}
+		code, effect := Classify(err)
+		if file != nil || !errors.Is(err, wantErr) || code != wantErr || effect != EffectNone {
+			t.Fatalf("Open(%q) = (%v, %v), want nil and %v / EffectNone", path, file, err, wantErr)
+		}
+		if info, err := entry.view.Lstat(ctx, blocked); info != before || err != beforeErr {
+			t.Fatalf("Lstat(%q) after refused create = (%+v, %v), want (%+v, %v)", blocked, info, err, before, beforeErr)
+		}
+	}
 }
 
 func checkMemoryLookup(t *testing.T, s string, exclusive bool) {

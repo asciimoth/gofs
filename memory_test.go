@@ -108,6 +108,23 @@ func TestMemoryDeniedWritePreservesCursorAndContents(t *testing.T) {
 	}
 }
 
+func TestMemoryDeniedReadPreservesWriteCursor(t *testing.T) {
+	v := gofs.NewMemory()
+	writer := openFile(t, v, gofs.OpenOptions{Write: true, Create: true})
+	writeBytes(t, writer, []byte("a"))
+	p := []byte("sentinel")
+	n, err := writer.Read(p)
+	if n != 0 || !errors.Is(err, gofs.ErrPermission) || string(p) != "sentinel" {
+		t.Fatalf("denied read = (%d, %v), buffer %q", n, err, p)
+	}
+	checkClass(t, err, gofs.ErrPermission, gofs.EffectNone)
+	writeBytes(t, writer, []byte("b"))
+	reader := openFile(t, v, gofs.OpenOptions{Read: true})
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "ab" {
+		t.Fatalf("contents after denied read and second write = (%q, %v), want (ab, nil)", got, err)
+	}
+}
+
 func TestMemoryAcquisitionRaces(t *testing.T) {
 	const workers = 32
 	for _, raceClose := range []bool{false, true} {
