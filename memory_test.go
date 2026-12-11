@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -193,18 +194,107 @@ func TestMemoryAcquisitionRaces(t *testing.T) {
 	}
 }
 
-func checkDirOrder(t *testing.T, spellings []string, batch int) {
+func TestMemoryDirectoryAcquisitionRaces(t *testing.T) {
+	for _, method := range []struct {
+		name    string
+		acquire func(gofs.FS) (io.Closer, error)
+	}{
+		{"OpenDir", func(v gofs.FS) (io.Closer, error) { return v.OpenDir(ctx, gofs.Root()) }},
+		{"Sub", func(v gofs.FS) (io.Closer, error) { return v.Sub(ctx, gofs.Root()) }},
+	} {
+		t.Run(method.name, func(t *testing.T) {
+			v := gofs.NewMemory()
+			writeBytes(t, openFile(t, v, gofs.OpenOptions{Write: true, Create: true}), []byte("data"))
+			want := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, Size: 4, SizeKnown: true}
+			before, err := method.acquire(v)
+			if err != nil || before == nil {
+				t.Fatalf("acquisition before close = (%v, %v)", before, err)
+			}
+
+			const workers = 16
+			type acquisition struct {
+				handle io.Closer
+				err    error
+			}
+			results := make(chan acquisition, workers)
+			start := make(chan struct{})
+			var ready sync.WaitGroup
+			ready.Add(workers)
+			for range workers {
+				go func() {
+					ready.Done()
+					<-start
+					handle, err := method.acquire(v)
+					results <- acquisition{handle, err}
+				}()
+			}
+			ready.Wait()
+			close(start)
+			if err := v.Close(); err != nil {
+				t.Error(err)
+			}
+
+			check := func(handle io.Closer, err error) {
+				t.Helper()
+				if handle != nil {
+					defer func() {
+						if err := handle.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+				}
+				if err != nil {
+					if handle != nil || !errors.Is(err, gofs.ErrClosed) {
+						t.Errorf("acquisition racing close = (%v, %v), want nil and ErrClosed", handle, err)
+						return
+					}
+					code, effect := gofs.Classify(err)
+					if code != gofs.ErrClosed || effect != gofs.EffectNone {
+						t.Errorf("Classify(%v) = (%v, %v), want ErrClosed / EffectNone", err, code, effect)
+					}
+					return
+				}
+				switch h := handle.(type) {
+				case gofs.Dir:
+					entries, err := h.ReadDir(ctx, 1)
+					if err != nil || len(entries) != 1 || entries[0] != (gofs.Entry{Name: gofs.MustName("file"), Info: want}) {
+						t.Errorf("snapshot after closing the view = (%+v, %v)", entries, err)
+					}
+				case gofs.FS:
+					if info, err := h.Lstat(ctx, filePath); err != nil || info != want {
+						t.Errorf("subview stat after closing the parent = (%+v, %v)", info, err)
+					}
+				default:
+					t.Errorf("successful acquisition returned %T", handle)
+				}
+			}
+			check(before, nil)
+			after, err := method.acquire(v)
+			if err == nil {
+				t.Error("acquisition after closing the view succeeded")
+			}
+			check(after, err)
+			for range workers {
+				r := <-results
+				check(r.handle, r.err)
+			}
+		})
+	}
+}
+
+func openMemoryDirectorySnapshot(t *testing.T, spellings []string) (gofs.Dir, []gofs.Entry) {
 	t.Helper()
 	v := gofs.NewMemory()
 	names := make(map[gofs.Name]bool)
-	var want []string
+	var want []gofs.Entry
+	info := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, Size: 1, SizeKnown: true}
 	for _, spelling := range spellings {
 		name, err := gofs.ParseName(spelling)
 		if err != nil || names[name] {
 			continue
 		}
 		names[name] = true
-		want = append(want, spelling)
+		want = append(want, gofs.Entry{Name: name, Info: info})
 		path, err := gofs.Root().Child(name)
 		if err != nil {
 			t.Fatal(err)
@@ -223,8 +313,8 @@ func checkDirOrder(t *testing.T, spellings []string, batch int) {
 		t.Fatal(err)
 	}
 	// Neither later creation nor truncation may change the snapshot.
-	for _, spelling := range want {
-		path := gofs.MustPath("/" + spelling)
+	for _, entry := range want {
+		path := gofs.MustPath("/" + entry.Name.String())
 		f, err := v.Open(ctx, path, gofs.OpenOptions{Write: true, Truncate: true})
 		if err != nil {
 			t.Fatal(err)
@@ -247,70 +337,146 @@ func checkDirOrder(t *testing.T, spellings []string, batch int) {
 	if err = v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if entries, err := d.ReadDir(ctx, 0); entries != nil || err != gofs.ErrInvalidOptions {
-		t.Fatal(entries, err)
+	slices.SortFunc(want, func(a, b gofs.Entry) int {
+		return strings.Compare(a.Name.String(), b.Name.String())
+	})
+	return d, want
+}
+
+func TestMemoryDirectoryInvalidLimits(t *testing.T) {
+	d, want := openMemoryDirectorySnapshot(t, []string{"b", "a"})
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if batch, err := d.ReadDir(ctx, 1); err != nil || !slices.Equal(batch, want[:1]) {
+		t.Fatalf("first batch = (%+v, %v), want %+v", batch, err, want[:1])
 	}
+	for _, limit := range []int{-1, math.MinInt} {
+		batch, err := d.ReadDir(ctx, limit)
+		if len(batch) != 0 || !errors.Is(err, gofs.ErrInvalidOptions) {
+			t.Fatalf("ReadDir(%d) = (%+v, %v), want no entries and ErrInvalidOptions", limit, batch, err)
+		}
+		checkClass(t, err, gofs.ErrInvalidOptions, gofs.EffectNone)
+	}
+	if batch, err := d.ReadDir(ctx, 1); err != nil || !slices.Equal(batch, want[1:]) {
+		t.Fatalf("batch after invalid limits = (%+v, %v), want %+v", batch, err, want[1:])
+	}
+	if batch, err := d.ReadDir(ctx, 1); len(batch) != 0 || err != io.EOF {
+		t.Fatalf("read past the end = (%+v, %v), want no entries and EOF", batch, err)
+	}
+}
+
+func checkDirOrder(t *testing.T, spellings []string, batch int, operations []byte) {
+	t.Helper()
+	d, want := openMemoryDirectorySnapshot(t, spellings)
+	var closed bool
+	defer func() {
+		if !closed {
+			if err := d.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+
+	why := errors.New("stop directory scan")
+	canceled, cancel := context.WithCancelCause(ctx)
+	cancel(why)
+	var typedNil *pointerContext
+	contexts := [...]context.Context{ctx, nil, typedNil, canceled}
+	var terminal error
+	var offset int
 	var batches [][]gofs.Entry
-	var got []string
-	slices.Sort(want)
-	remaining := len(want)
-	for {
-		entries, err := d.ReadDir(ctx, batch)
-		if err == io.EOF && len(entries) == 0 {
-			break
+	read := func(c context.Context, limit int) {
+		t.Helper()
+		entries, err := d.ReadDir(c, limit)
+		var wantErr error
+		switch {
+		case c == nil || c == typedNil || limit <= 0:
+			wantErr = gofs.ErrInvalidOptions
+		case closed:
+			wantErr = gofs.ErrClosed
+		case terminal != nil:
+			wantErr = terminal
+		case c == canceled:
+			if len(entries) != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, why) {
+				t.Fatalf("canceled ReadDir(%d) = (%+v, %v), want no entries and cancellation with cause", limit, entries, err)
+			}
+			checkClass(t, err, nil, gofs.EffectNone)
+			terminal = err
+			return
+		case offset == len(want):
+			terminal, wantErr = io.EOF, io.EOF
+		default:
+			if err != nil || len(entries) == 0 || len(entries) > min(limit, len(want)-offset) ||
+				!slices.Equal(entries, want[offset:offset+len(entries)]) {
+				t.Fatalf("ReadDir(%d) at entry %d = (%+v, %v), remaining entries %+v", limit, offset, entries, err, want[offset:])
+			}
+			offset += len(entries)
+			batches = append(batches, entries)
+			grown := append(entries, gofs.Entry{})
+			grown[len(entries)].Name = gofs.MustName("replacement")
+			return
 		}
-		if err != nil || len(entries) == 0 || len(entries) > batch {
-			t.Fatal(entries, err)
+		if len(entries) != 0 || err != wantErr {
+			t.Fatalf("ReadDir(%T, %d) at entry %d = (%+v, %v), want no entries and %v", c, limit, offset, entries, err, wantErr)
 		}
-		if len(entries) > remaining {
-			t.Fatalf("ReadDir returned %d entries with only %d remaining in the snapshot", len(entries), remaining)
+	}
+	closeCursor := func() {
+		t.Helper()
+		var wantErr error
+		if closed {
+			wantErr = gofs.ErrClosed
 		}
-		remaining -= len(entries)
-		batches = append(batches, entries)
-		grown := append(entries, gofs.Entry{})
-		grown[len(entries)].Name = gofs.MustName("replacement")
+		if err := d.Close(); err != wantErr {
+			t.Fatalf("Close() = %v, want %v", err, wantErr)
+		}
+		closed = true
 	}
 
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	if entries, err := d.ReadDir(canceled, 1); len(entries) != 0 || err != io.EOF {
-		t.Fatalf("ReadDir after EOF with canceled context = (%v, %v), want no entries and EOF", entries, err)
-	}
-	if entries, err := d.ReadDir(ctx, 1); len(entries) != 0 || err != io.EOF {
-		t.Fatalf("ReadDir after EOF with live context = (%v, %v), want no entries and EOF", entries, err)
-	}
-	if err := d.Close(); err != nil {
-		t.Fatal(err)
-	}
-	// The caller still owns every earlier batch after later reads and close.
-	for _, entries := range batches {
-		for _, e := range entries {
-			if e.Info != (gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, Size: 1, SizeKnown: true}) {
-				t.Fatal(e)
-			}
-			got = append(got, e.Name.String())
+	read(ctx, 0)
+	// Each pair chooses a context or close, followed by a signed batch limit.
+	operations = operations[:min(len(operations), 128)]
+	for i := 0; i+1 < len(operations); i += 2 {
+		action := int(operations[i]) % (len(contexts) + 1)
+		if action == len(contexts) {
+			closeCursor()
+		} else {
+			read(contexts[action], int(int8(operations[i+1])))
 		}
 	}
-	if !slices.Equal(want, got) {
-		t.Fatalf("got %q want %q", got, want)
+	for !closed && terminal == nil {
+		read(ctx, batch)
 	}
-	if _, err := d.ReadDir(ctx, 1); err != gofs.ErrClosed {
-		t.Fatal(err)
+	read(canceled, 1)
+	read(ctx, 1)
+	if !closed {
+		closeCursor()
 	}
-	if err := d.Close(); err != gofs.ErrClosed {
-		t.Fatal(err)
+	read(ctx, 1)
+	closeCursor()
+	// Batches remain caller-owned after subsequent reads and close.
+	for i, entries := range batches {
+		if !slices.Equal(entries, want[:len(entries)]) {
+			t.Fatalf("retained batch %d = %+v, want %+v", i, entries, want[:len(entries)])
+		}
+		want = want[len(entries):]
 	}
 }
 
 func FuzzMemoryDirectory(f *testing.F) {
-	f.Add([]byte{}, uint8(0))
-	f.Add([]byte("b\x00\xff\x00a\x00//."), uint8(0))
-	f.Add([]byte("a\x00a\xff\x00b\x00é\x00e\u0301"), uint8(10))
-	f.Fuzz(func(t *testing.T, names []byte, limit uint8) {
+	f.Add([]byte{}, uint8(0), []byte{})
+	f.Add([]byte("b\x00\xff\x00a\x00//."), uint8(0), []byte{})
+	// Read a batch, reject invalid arguments, resume, and latch cancellation.
+	f.Add([]byte("a\x00a\xff\x00b\x00é\x00e\u0301"), uint8(10), []byte{0, 1, 0, 255, 1, 1, 2, 1, 3, 0, 0, 1, 3, 1, 0, 1})
+	// Close early, then check argument validation and a valid read.
+	f.Add([]byte("a\x00b"), uint8(0), []byte{0, 1, 4, 0, 2, 1, 0, 1})
+	f.Fuzz(func(t *testing.T, names []byte, limit uint8, operations []byte) {
 		if len(names) > 512 {
 			names = names[:512]
 		}
-		checkDirOrder(t, strings.Split(string(names), "\x00"), int(limit)+1)
+		checkDirOrder(t, strings.Split(string(names), "\x00"), int(limit)+1, operations)
 	})
 }
 
@@ -539,6 +705,56 @@ func TestMemorySecurity(t *testing.T) {
 	}
 }
 
+func TestMemoryCombinedOpenPermissions(t *testing.T) {
+	for _, mode := range []gofs.Mode{0200, 0400} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			v := gofs.NewMemory()
+			t.Cleanup(func() {
+				if err := v.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			// The creating handle supplies the direction that subsequent opens
+			// cannot obtain. A second handle supplies the permitted direction.
+			createReader := mode == 0200
+			creator := openFile(t, v, gofs.OpenOptions{
+				Read: createReader, Write: !createReader, Create: true,
+				Security: gofs.CreateSecurity{Perm: gofs.OptionalMode{Set: true, Value: mode}},
+			})
+			reader, writer := creator, creator
+			if createReader {
+				writer = openFile(t, v, gofs.OpenOptions{Write: true})
+			} else {
+				reader = openFile(t, v, gofs.OpenOptions{Read: true})
+			}
+			writeBytes(t, writer, []byte("original"))
+			before, err := v.Lstat(ctx, filePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			file, err := v.Open(ctx, filePath, gofs.OpenOptions{Read: true, Write: true, Truncate: true})
+			if file != nil {
+				if closeErr := file.Close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+				t.Fatalf("combined open returned a file and %v, want nil and ErrPermission", err)
+			}
+			if !errors.Is(err, gofs.ErrPermission) {
+				t.Fatalf("combined open = %v, want ErrPermission", err)
+			}
+			checkClass(t, err, gofs.ErrPermission, gofs.EffectNone)
+			after, err := v.Lstat(ctx, filePath)
+			if err != nil || after != before {
+				t.Fatalf("Lstat after refusal = (%+v, %v), want %+v", after, err, before)
+			}
+			if data, err := io.ReadAll(reader); err != nil || string(data) != "original" {
+				t.Fatalf("read after refusal = (%q, %v), want (original, nil)", data, err)
+			}
+		})
+	}
+}
+
 func TestMemoryOpenFlags(t *testing.T) {
 	for bits := 0; bits < 256; bits++ {
 		opts := gofs.OpenOptions{
@@ -602,14 +818,14 @@ func TestMemoryDirectoryOrder(t *testing.T) {
 	slices.Reverse(reversed)
 	for _, order := range [][]string{ordered, reversed} {
 		for _, limit := range []int{1, 2, 3, 10} {
-			checkDirOrder(t, order, limit)
+			checkDirOrder(t, order, limit, nil)
 		}
 	}
 	var wide []string
 	for i := 31; i >= 0; i-- {
 		wide = append(wide, fmt.Sprintf("file-%d", i))
 	}
-	checkDirOrder(t, wide, 3)
+	checkDirOrder(t, wide, 3, nil)
 }
 
 func checkMemoryOpen(t *testing.T, opts gofs.OpenOptions, occupied bool) {
