@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -150,61 +151,141 @@ func TestMemoryCancelWhileTruncateWaitsForFile(t *testing.T) {
 	}
 }
 
-// Hold the child lock until the metadata operation has taken the namespace
-// lock. Cancellation then occurs after its initial context check or while
-// that check is in progress.
-func TestMemoryCancelDuringMetadataLookup(t *testing.T) {
-	for _, op := range []string{"Lstat", "OpenDir"} {
-		t.Run(op, func(t *testing.T) {
-			v := memoryFixture()
-			dir := v.root.children[MustName("dir")]
-			child := dir.children[MustName("inner")]
-			ctx, cancel := context.WithCancelCause(context.Background())
-			why := errors.New("stop metadata lookup")
-			defer cancel(why)
+func TestMemoryCancelDuringLstat(t *testing.T) {
+	v := memoryFixture()
+	child := v.root.children[MustName("dir")].children[MustName("inner")]
+	ctx, cancel := context.WithCancelCause(context.Background())
+	why := errors.New("stop metadata lookup")
+	defer cancel(why)
 
-			child.mu.Lock()
-			result := make(chan error, 1)
-			go func() {
-				if op == "Lstat" {
-					info, err := v.Lstat(ctx, MustPath("/dir/inner"))
-					if info != (Info{}) {
-						t.Errorf("canceled Lstat returned %+v", info)
-					}
-					result <- err
-					return
-				}
-				cursor, err := v.OpenDir(ctx, MustPath("/dir"))
-				if cursor != nil {
-					t.Error("canceled OpenDir returned a cursor")
-					_ = cursor.Close()
-				}
-				result <- err
-			}()
-			deadline := time.Now().Add(5 * time.Second)
-			for v.mu.TryLock() {
-				v.mu.Unlock()
-				if time.Now().After(deadline) {
-					child.mu.Unlock()
-					t.Fatal("metadata lookup did not acquire the namespace lock")
-				}
-				runtime.Gosched()
-			}
-			cancel(why)
+	child.mu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		info, err := v.Lstat(ctx, MustPath("/dir/inner"))
+		if info != (Info{}) {
+			t.Errorf("canceled Lstat returned %+v", info)
+		}
+		result <- err
+	}()
+	// Hold the file lock until Lstat has acquired the namespace lock.
+	deadline := time.Now().Add(5 * time.Second)
+	for v.mu.TryLock() {
+		v.mu.Unlock()
+		if time.Now().After(deadline) {
 			child.mu.Unlock()
-			select {
-			case err := <-result:
-				if !errors.Is(err, context.Canceled) || !errors.Is(err, why) {
-					t.Fatalf("error = %v, want cancellation and its cause", err)
-				}
-				if code, effect := Classify(err); code != nil || effect != EffectNone {
-					t.Fatalf("Classify = %v, %v", code, effect)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("metadata lookup did not return")
-			}
-		})
+			t.Fatal("Lstat did not acquire the namespace lock")
+		}
+		runtime.Gosched()
 	}
+	cancel(why)
+	child.mu.Unlock()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, why) {
+			t.Fatalf("Lstat = %v, want cancellation and its cause", err)
+		}
+		if code, effect := Classify(err); code != nil || effect != EffectNone {
+			t.Fatalf("Classify = %v, %v", code, effect)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Lstat did not return")
+	}
+}
+
+func TestMemoryCancelDuringSnapshotCapture(t *testing.T) {
+	v := memoryFixture()
+	path := MustPath("/dir")
+	name := MustName("inner")
+	child := v.root.children[MustName("dir")].children[name]
+	ctx, cancel := context.WithCancelCause(context.Background())
+	why := errors.New("stop directory snapshot")
+	defer cancel(why)
+
+	type result struct {
+		cursor Dir
+		err    error
+	}
+	results := make(chan result, 1)
+	open := func(ctx context.Context) {
+		go func() {
+			d, err := v.OpenDir(ctx, path)
+			results <- result{d, err}
+		}()
+	}
+	awaitOpen := func() result {
+		select {
+		case r := <-results:
+			return r
+		case <-time.After(5 * time.Second):
+			t.Fatal("OpenDir did not return")
+			return result{}
+		}
+	}
+
+	child.mu.Lock()
+	open(ctx)
+	// Wait for the file read-lock call to appear in the capture stack. At
+	// this point OpenDir has passed both earlier cancellation checks.
+	deadline := time.Now().Add(5 * time.Second)
+	var stacks []runtime.StackRecord
+	for {
+		n, ok := runtime.GoroutineProfile(stacks)
+		if !ok {
+			stacks = make([]runtime.StackRecord, n)
+		} else if memoryCaptureWaitingForFile(stacks[:n]) {
+			break
+		}
+		if time.Now().After(deadline) {
+			child.mu.Unlock()
+			t.Fatal("OpenDir did not reach the child file lock")
+		}
+		runtime.Gosched()
+	}
+	cancel(why)
+	child.mu.Unlock()
+
+	r := awaitOpen()
+	if r.cursor != nil {
+		closeNamespaceHandle(t, r.cursor)
+		t.Fatalf("canceled OpenDir returned a cursor with %v", r.err)
+	}
+	if !errors.Is(r.err, context.Canceled) || !errors.Is(r.err, why) {
+		t.Fatalf("OpenDir = %v, want cancellation and its cause", r.err)
+	}
+	if code, effect := Classify(r.err); code != nil || effect != EffectNone {
+		t.Fatalf("Classify = %v, %v, want nil / EffectNone", code, effect)
+	}
+	if !v.mu.TryLock() {
+		t.Fatal("canceled OpenDir retained the namespace lock")
+	}
+	v.mu.Unlock()
+
+	open(context.Background())
+	r = awaitOpen()
+	if r.err != nil || r.cursor == nil {
+		t.Fatalf("fresh OpenDir = (%v, %v)", r.cursor, r.err)
+	}
+	defer closeNamespaceHandle(t, v)
+	defer closeNamespaceHandle(t, r.cursor)
+	checkNamespaceEntries(t, r.cursor, namespaceEntries(map[Name]string{name: "old"}), 1)
+}
+
+func memoryCaptureWaitingForFile(stacks []runtime.StackRecord) bool {
+	for _, stack := range stacks {
+		frames := runtime.CallersFrames(stack.Stack())
+		var reading bool
+		for more := true; more; {
+			var frame runtime.Frame
+			frame, more = frames.Next()
+			if frame.Function == "sync.(*RWMutex).RLock" {
+				reading = true
+			}
+			if reading && strings.HasSuffix(frame.Function, ".captureMemoryInfo") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
@@ -584,5 +665,67 @@ func TestMemorySubCreate(t *testing.T) {
 	}
 	if err = parent.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMemoryExclusiveCreateAcrossViews(t *testing.T) {
+	ctx := context.Background()
+	parent := memoryFixture()
+	defer closeNamespaceHandle(t, parent)
+	child, err := parent.Sub(ctx, MustPath("/dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNamespaceHandle(t, child)
+	views := [2]FS{parent, child}
+	paths := [2]Path{MustPath("/dir/new"), MustPath("/new")}
+	opts := OpenOptions{Create: true, Exclusive: true, Write: true}
+
+	const workers = 16
+	type result struct {
+		worker int
+		file   File
+		err    error
+	}
+	ready, start := make(chan struct{}), make(chan struct{})
+	results := make(chan result, workers)
+	for worker := range workers {
+		go func() {
+			view := worker % len(views)
+			ready <- struct{}{}
+			<-start
+			f, err := views[view].Open(ctx, paths[view], opts)
+			results <- result{worker, f, err}
+		}()
+	}
+	for range workers {
+		<-ready
+	}
+	close(start)
+
+	var successes int
+	for range workers {
+		r := <-results
+		if r.file != nil {
+			defer closeNamespaceHandle(t, r.file)
+		}
+		if r.err == nil && r.file != nil {
+			successes++
+			continue
+		}
+		code, effect := Classify(r.err)
+		if r.file != nil || !errors.Is(r.err, ErrExist) || code != ErrExist || effect != EffectNone {
+			t.Errorf("worker %d: Open = (%v, %v), want nil and ErrExist / EffectNone", r.worker, r.file, r.err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("exclusive reservations = %d, want 1", successes)
+	}
+	// No contender has written or closed the new file yet.
+	for i, view := range views {
+		info, err := view.Lstat(ctx, paths[i])
+		if err != nil || info.Kind != KindFile || !info.SizeKnown || info.Size != 0 {
+			t.Errorf("Lstat(%q) = (%+v, %v), want the reserved empty file", paths[i], info, err)
+		}
 	}
 }

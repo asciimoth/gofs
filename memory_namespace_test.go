@@ -16,6 +16,9 @@ func FuzzMemoryNamespace(f *testing.F) {
 	// Capture the same directory through both views before and after creating
 	// files through both views. Then refuse an occupied create and invalid opens.
 	f.Add([]byte{2, 3, 8, 81, 74, 75, 9, 13, 28})
+	// Snapshot before edits, after appends from each view, and after truncation
+	// from each view. Also refuse append and truncate on a vacant name.
+	f.Add([]byte{2, 3, 32, 67, 33, 66, 36, 3, 33, 2, 37, 2, 40, 45})
 	f.Fuzz(func(t *testing.T, operations []byte) {
 		ctx := context.Background()
 		parent := memoryFixture()
@@ -50,16 +53,31 @@ func FuzzMemoryNamespace(f *testing.F) {
 			name := names[(op>>3)&3]
 			paths := [2]Path{MustPath("/dir/" + name.String()), MustPath("/" + name.String())}
 			path, otherPath := paths[view], paths[1-view]
-			_, exists := files[name]
-			// Exclusive without Create is invalid. Truncate makes a wrongly
-			// accepted open observable even if it returns an error afterward.
-			opts := OpenOptions{Write: true, Create: op&4 == 0, Exclusive: true, Truncate: true}
+			previous, exists := files[name]
+			opts := OpenOptions{Write: true}
+			payload := strings.Repeat(string([]byte{op}), batch)
+			updated := payload
 			var wantErr error
-			switch {
-			case !opts.Create:
+			// Bits 2 and 5 select the open mode. Include Truncate on the two
+			// exclusive cases so an erroneous open can expose a change in contents.
+			switch op & 0x24 {
+			case 0:
+				opts.Create, opts.Exclusive, opts.Truncate = true, true, true
+				if exists {
+					wantErr = ErrExist
+				}
+			case 0x04:
+				opts.Exclusive, opts.Truncate = true, true
 				wantErr = ErrInvalidOptions
-			case exists:
-				wantErr = ErrExist
+			case 0x20:
+				opts.Append = true
+				updated = previous + payload
+			case 0x24:
+				opts.Truncate = true
+				payload, updated = "", ""
+			}
+			if wantErr == nil && !exists && !opts.Create {
+				wantErr = ErrNotExist
 			}
 			handle, err := views[view].Open(ctx, path, opts)
 			if wantErr != nil {
@@ -69,23 +87,27 @@ func FuzzMemoryNamespace(f *testing.F) {
 				}
 			} else {
 				if err != nil || handle == nil {
-					t.Fatalf("step %d: create %q = (%v, %v)", step, path, handle, err)
+					t.Fatalf("step %d: Open(%q, %+v) = (%v, %v)", step, path, opts, handle, err)
 				}
-				content := strings.Repeat(string([]byte{op}), batch)
-				n, err := handle.Write([]byte(content))
-				closeNamespaceHandle(t, handle)
-				if n != len(content) || err != nil {
-					t.Fatalf("step %d: write %q = (%d, %v), want (%d, nil)", step, path, n, err, len(content))
+				defer closeNamespaceHandle(t, handle)
+				if payload != "" {
+					if n, err := handle.Write([]byte(payload)); n != len(payload) || err != nil {
+						t.Fatalf("step %d: write %q = (%d, %v), want (%d, nil)", step, path, n, err, len(payload))
+					}
 				}
-				files[name] = content
+				files[name] = updated
 			}
 
-			// The other view must see the exact listing and affected contents
-			// after this call, including when the call was refused.
+			// Check the other view before closing any successful writer. A
+			// refused operation must also leave its listing and file unchanged.
 			cursor := openNamespaceDir(t, views[1-view], dirs[1-view])
 			checkNamespaceEntries(t, cursor, namespaceEntries(files), batch)
 			closeNamespaceHandle(t, cursor)
+			info, statErr := views[1-view].Lstat(ctx, otherPath)
 			if want, present := files[name]; present {
+				if statErr != nil || info.Kind != KindFile || !info.SizeKnown || info.Size != int64(len(want)) {
+					t.Fatalf("step %d: Lstat(%q) = (%+v, %v), want file size %d", step, otherPath, info, statErr, len(want))
+				}
 				reader, err := views[1-view].Open(ctx, otherPath, OpenOptions{Read: true})
 				if err != nil || reader == nil {
 					t.Fatalf("step %d: open %q for read = (%v, %v)", step, otherPath, reader, err)
@@ -95,6 +117,8 @@ func FuzzMemoryNamespace(f *testing.F) {
 				if err != nil || string(data) != want {
 					t.Fatalf("step %d: read %q = (%q, %v), want %q", step, otherPath, data, err, want)
 				}
+			} else if !errors.Is(statErr, ErrNotExist) {
+				t.Fatalf("step %d: Lstat(%q) = (%+v, %v), want ErrNotExist", step, otherPath, info, statErr)
 			}
 		}
 		for _, saved := range snapshots {
