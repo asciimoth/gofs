@@ -148,6 +148,7 @@
               // {
                 packages = [
                   go
+                  pkgs.gopls
                   gobra
                   pkgs.govulncheck
                   pkgs.just
