@@ -905,13 +905,15 @@ func checkMemoryOpen(t *testing.T, opts gofs.OpenOptions, occupied bool) {
 	}
 }
 
-// Replay the same operations against two independent cursors and a byte-slice
-// oracle. Each byte selects a handle and an operation. Comparing every read
-// exposes accidental cursor sharing as well as stale reads past truncation.
+// Replay operations against independent regular and append cursors and a
+// byte-slice oracle. Comparing every read exposes accidental cursor sharing
+// as well as stale reads past truncation.
 func FuzzMemoryStreams(f *testing.F) {
 	f.Add([]byte{0x18}) // A write that survives until the final read.
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 7, 1, 6, 3, 2})
 	f.Add([]byte{0xff, 0x40, 0x80, 0x09, 2, 4, 6, 2})
+	f.Add([]byte{0x0e, 0x0f, 0x0d})       // Append, append from the peer, then read the peer's byte.
+	f.Add([]byte{0x0e, 0x0f, 0x06, 0x0d}) // An empty append leaves the read position in place.
 	f.Fuzz(func(t *testing.T, operations []byte) {
 		v := gofs.NewMemory()
 		opts := gofs.OpenOptions{Read: true, Write: true, Create: true, Coherent: true}
@@ -919,19 +921,23 @@ func FuzzMemoryStreams(f *testing.F) {
 		second := openFile(t, v, opts)
 		opts.Append = true
 		appender := openFile(t, v, opts)
-		handles := [2]gofs.File{first, second}
-		var offsets [2]int
+		opts.Read = false
+		peer := openFile(t, v, opts)
+		handles := [...]gofs.File{first, second, appender}
+		appenders := [...]gofs.File{appender, peer}
+		const appendCursor = 2
+		var offsets [len(handles)]int
 		var content []byte
 		if len(operations) > 256 {
 			operations = operations[:256]
 		}
 		for _, op := range operations {
 			index := int(op & 1)
-			offset := offsets[index]
 			length := int(op >> 3)
 			data := bytes.Repeat([]byte{op}, length)
-			switch (op >> 1) & 3 {
-			case 0:
+			switch action := op & 7; action {
+			case 0, 1:
+				offset := offsets[index]
 				writeBytes(t, handles[index], data)
 				if length > 0 {
 					for len(content) < offset+length {
@@ -940,7 +946,11 @@ func FuzzMemoryStreams(f *testing.F) {
 					copy(content[offset:], data)
 					offsets[index] += length
 				}
-			case 1:
+			case 2, 3, 5:
+				if action == 5 {
+					index = appendCursor
+				}
+				offset := offsets[index]
 				before := bytes.Clone(data)
 				n, err := handles[index].Read(data)
 				available := content[min(offset, len(content)):]
@@ -953,8 +963,8 @@ func FuzzMemoryStreams(f *testing.F) {
 					t.Fatalf("read at %d: (%d,%v,%x), want (%d,%v,%x)", offset, n, err, data, want, wantErr, before)
 				}
 				offsets[index] += want
-			case 2:
-				trunc, err := v.Open(ctx, filePath, gofs.OpenOptions{Write: true, Truncate: true})
+			case 4:
+				trunc, err := v.Open(ctx, filePath, gofs.OpenOptions{Write: true, Truncate: true, Coherent: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -962,9 +972,12 @@ func FuzzMemoryStreams(f *testing.F) {
 					t.Fatal(err)
 				}
 				content = nil
-			case 3:
-				writeBytes(t, appender, data)
+			case 6, 7:
+				writeBytes(t, appenders[index], data)
 				content = append(content, data...)
+				if index == 0 && length > 0 {
+					offsets[appendCursor] = len(content)
+				}
 			}
 			// Reuse the caller's scratch space. A retained slice would now
 			// change file contents without another write.
@@ -1175,6 +1188,58 @@ func TestMemoryConcurrentAppend(t *testing.T) {
 		if count != 8 {
 			t.Fatalf("writer %d contributed %d blocks", i, count)
 		}
+	}
+}
+
+func TestMemoryConcurrentReadAndResize(t *testing.T) {
+	v := gofs.NewMemory()
+	t.Cleanup(func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	writer := openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Append: true, Coherent: true})
+	reader := openFile(t, v, gofs.OpenOptions{Read: true, Coherent: true})
+	writeBytes(t, writer, []byte("x"))
+	var first [1]byte
+	if n, err := reader.Read(first[:]); n != 1 || err != nil || first[0] != 'x' {
+		t.Fatalf("first read = (%d, %v, %q), want (1, nil, x)", n, err, first)
+	}
+
+	const iterations = 256
+	start := make(chan struct{})
+	var reads sync.WaitGroup
+	reads.Add(1)
+	go func() {
+		defer reads.Done()
+		<-start
+		// During resizing the file holds at most one byte. The reader
+		// stays at offset one and every EOF leaves its buffer unchanged.
+		buf := [1]byte{0xff}
+		for range iterations {
+			if n, err := reader.Read(buf[:]); n != 0 || err != io.EOF || buf[0] != 0xff {
+				t.Errorf("read during resize = (%d, %v, %x), want (0, EOF, ff)", n, err, buf)
+				return
+			}
+		}
+	}()
+	close(start)
+	defer reads.Wait()
+	for range iterations {
+		trunc, err := v.Open(ctx, filePath, gofs.OpenOptions{Write: true, Truncate: true, Coherent: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trunc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeBytes(t, writer, []byte("x"))
+	}
+	reads.Wait()
+
+	writeBytes(t, writer, []byte("y"))
+	if data, err := io.ReadAll(reader); err != nil || string(data) != "y" {
+		t.Fatalf("read after append = (%q, %v), want (y, nil)", data, err)
 	}
 }
 

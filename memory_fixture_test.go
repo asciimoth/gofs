@@ -762,6 +762,52 @@ func TestMemorySubCreate(t *testing.T) {
 	}
 }
 
+func TestMemoryExclusiveCreatePrecedesPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode Mode
+	}{
+		{"no access", 0},
+		{"write only", 0200},
+		{"read only", 0400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			v := memoryFixture()
+			defer closeNamespaceHandle(t, v)
+			path := MustPath("/dir/inner")
+			// Keep a reader from fixture setup so even the mode 0000 case
+			// can check the original bytes through File.
+			reader, err := v.Open(ctx, path, OpenOptions{Read: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeNamespaceHandle(t, reader)
+			v.root.children[MustName("dir")].children[MustName("inner")].mode = tc.mode
+			before, err := v.Lstat(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			opts := OpenOptions{Read: true, Write: true, Create: true, Exclusive: true, Truncate: true}
+			file, err := v.Open(ctx, path, opts)
+			if file != nil {
+				defer closeNamespaceHandle(t, file)
+			}
+			code, effect := Classify(err)
+			if file != nil || !errors.Is(err, ErrExist) || code != ErrExist || effect != EffectNone {
+				t.Fatalf("exclusive Open = (%v, %v), want nil and ErrExist / EffectNone", file, err)
+			}
+			if after, err := v.Lstat(ctx, path); err != nil || after != before {
+				t.Fatalf("Lstat after refusal = (%+v, %v), want %+v", after, err, before)
+			}
+			if data, err := io.ReadAll(reader); err != nil || string(data) != "old" {
+				t.Fatalf("read after refusal = (%q, %v), want (old, nil)", data, err)
+			}
+		})
+	}
+}
+
 func TestMemoryExclusiveCreateAcrossViews(t *testing.T) {
 	ctx := context.Background()
 	parent := memoryFixture()
