@@ -1,0 +1,28 @@
+package unix
+
+// Fields consumed by the native metadata converter.
+type StatxTimestamp struct { Sec int64; Nsec uint32 }
+type Statx_t struct {
+    Mask, Uid, Gid uint32
+    Mode uint16
+    Size uint64
+    Mtime StatxTimestamp
+}
+
+const STATX_GID = 0x10
+const STATX_MODE = 0x2
+const STATX_MTIME = 0x40
+const STATX_SIZE = 0x200
+const STATX_TYPE = 0x1
+const STATX_UID = 0x8
+const S_IFBLK = 0x6000
+const S_IFCHR = 0x2000
+const S_IFDIR = 0x4000
+const S_IFIFO = 0x1000
+const S_IFLNK = 0xa000
+const S_IFMT = 0xf000
+const S_IFREG = 0x8000
+const S_IFSOCK = 0xc000
+const S_ISGID = 0x400
+const S_ISUID = 0x800
+const S_ISVTX = 0x200

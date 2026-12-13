@@ -9,10 +9,11 @@ import (
 type Kind uint8
 
 const (
-	KindFile Kind = iota
+	KindUnknown Kind = iota // No entry was observed. Successful lookups report a concrete kind.
+	KindFile
 	KindDirectory
 	KindSymlink
-	KindOther
+	KindOther // A known entry of another type, such as a FIFO.
 )
 
 // Entry pairs a child name with its metadata snapshot.
@@ -22,9 +23,13 @@ type Entry struct {
 }
 
 // Info describes an entry. Each Known flag reports whether its corresponding
-// field was observed, even if that field's value is zero. Mode, when known,
-// includes type and permission bits. Owner and Group have separate presence
-// flags.
+// field was observed, even if that field's value is zero. SizeKnown means
+// the backend reported a size. A generated file can deliver more bytes,
+// even when it reports zero. Read through EOF for the complete contents.
+//
+// Use Kind or the Info methods to check the entry type. Mode, when known,
+// includes type and permission bits. An unknown zero Mode also passes
+// Mode.IsRegular(). Owner and Group have separate presence flags.
 type Info struct {
 	Kind         Kind
 	Size         int64
@@ -35,6 +40,24 @@ type Info struct {
 	ModeKnown    bool
 	Owner, Group OptionalPrincipal
 }
+
+// @ decreases
+// @ pure
+
+// IsRegular reports whether the entry is a regular file.
+func (i Info) IsRegular() bool { return i.Kind == KindFile }
+
+// @ decreases
+// @ pure
+
+// IsDir reports whether the entry is a directory.
+func (i Info) IsDir() bool { return i.Kind == KindDirectory }
+
+// @ decreases
+// @ pure
+
+// IsSymlink reports whether the entry is a symbolic link.
+func (i Info) IsSymlink() bool { return i.Kind == KindSymlink }
 
 // Mode uses the standard filesystem type and permission bits.
 type Mode = fs.FileMode

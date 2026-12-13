@@ -5,26 +5,542 @@
 The root package defines byte-preserving virtual names and paths, metadata,
 open and creation policies, and portable errors. Its core API provides
 rooted filesystem views with independently closable files, directory cursors,
-and subviews. Core lookup never follows symbolic links.
+and subviews. Core lookup never follows symbolic links. Zero metadata has
+`KindUnknown`. Every successfully observed entry has a concrete kind,
+including `KindOther` for special files. `Info.IsRegular`, `IsDir` and
+`IsSymlink` compare the kind directly, even when mode bits are unavailable.
+Only copy a known mode into a creation policy with `WithMode(info.Mode.Perm())`.
+
+`Classify` describes the public operation. A cancellation cause can match
+a filesystem sentinel through `errors.Is` while the operation has a nil code.
+[OpError JSON](op_error_json.go) records available virtual paths with their
+ASCII codec, the numeric effect and diagnostic text for the code and cause.
+It omits zero paths and leaves the original error chain intact.
+The text formatter suppresses repeated code and cause text. JSON retains
+both fields.
+
+[Principal JSON](principal_json.go) preserves the standard field names.
+The decoder uses a temporary copy for partial updates and checks the original
+bytes for invalid UTF-8 and unpaired surrogates before committing the result.
+For both `OptionalMode` and `OptionalPrincipal`, a failed decode preserves
+the presence flag and its payload. Omitted fields keep their prior values.
+Marshaling checks principal strings for valid UTF-8 and writes zero payloads
+for absent mode and principal fields.
+
+`Open` defaults to read access when `Write` is false, including with
+`Create`. When `Write` is true, `Read` requests additional read access.
+`WithMode` and `WithPrincipal` mark creation fields as present, including
+mode `0000`. Validation still runs on the complete policy. Creation
+permissions govern subsequent opens. The creating handle retains
+its requested access. With `Write`, `Truncate` and `Append` together, the
+backend truncates the selected file once at open. Each write still uses
+the current end of the file. All regular-file cursors start at zero.
+An append advances the shared read/write cursor past the appended bytes.
+Truncation preserves peer offsets. A non-append write from an offset
+beyond the shortened file fills the gap with zeros.
+Memory and Linux refuse special-file streams even with `RegularOnly` clear.
+
+For positive limits, `ReadDir` returns a nonempty batch or an error, with
+exact `io.EOF` at exhaustion. A nonpositive limit collects the remaining
+entries and returns the completed prefix with any failure. Exhaustion
+succeeds with a non-nil empty slice in this mode, even on a repeated call.
 
 `NewMemory` creates an independent in-memory filesystem. Handles on the same
 file share its contents and maintain independent offsets. Directory cursors
-enumerate snapshots in raw name byte order.
+enumerate snapshots in raw name byte order. Memory use at `OpenDir` scales
+with the entire listing regardless of batch size. Cancellation of `ReadDir` leaves
+the unread snapshot intact. A single read of the whole snapshot transfers
+its backing array. Once a cursor splits the snapshot, it copies each
+returned batch, including the final remainder. Draining or closing that
+cursor releases its snapshot even when the caller retains a batch.
+
+### Linux core
+
+`OpenLocal` binds a canonical absolute host directory on Linux. It accepts
+a single trailing slash without changing the virtual path grammar. On other
+platforms it returns a nil view and `ErrNotSupported`. Each Linux path call takes
+a close-on-exec reference under the view lock. Scoped lookups pass the full
+relative path to `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+Stream opens check the full relative operand against `PATH_MAX` before
+selecting a parent, including for exclusive creation. A path or component
+length refusal maps to `ErrNameTooLong` and retains `ENAMETOOLONG`.
+Native descriptors use a fixed label so that an `os.PathError` cannot repeat
+raw filename bytes after the quoted virtual path in `OpError`.
+
+#### Directories and metadata
+
+Files, subviews and directory cursors own independent descriptors.
+Cursors cap each positive batch at 128 entries. A nonpositive request
+reserves space in the result slice for each chunk of names and writes
+completed entries directly into that space. A vanished child consumes
+no result slot. Cancellation or failure returns the completed prefix.
+
+The cursor inspects each child relative to the open directory with
+`AT_SYMLINK_NOFOLLOW`. A directory read can return buffered names alongside
+an enumeration error. If growing the result slice or inspecting a child
+also fails, the cursor retains both causes. A positive read delivers
+completed entries before the terminal error. A nonpositive read delivers
+them alongside the error.
+Inspection requires directory search permission even after a successful
+open. On failure, `Component` records the child's virtual path relative
+to the directory's original spelling when possible. A native child name
+length refusal gives `ErrNameTooLong` and preserves `ENAMETOOLONG`.
+Restoring access allows a fresh scan. The failed cursor retains its
+terminal error.
+
+`ReadDir` retains up to 128 names fetched by `Readdirnames` until it can
+inspect them. On cancellation a positive request returns completed entries
+as a short success, or the context error if none are ready. A fresh context
+resumes with the first uninspected name, even with a smaller batch limit.
+Any enumeration error still follows the buffered names. Closing the cursor
+discards the buffer.
+
+Directory listings, `Lstat` and stream type checks share a `statx` adapter.
+It preserves 64-bit modification times on 32-bit Linux. If a syscall
+filter disables `statx`, the backend uses `fstatat` for both directory
+entries and pinned files. This preserves nanoseconds under s390x emulation,
+where `fstat` returned whole seconds.
+If `fstatat` is also unavailable, a pinned file can still use `fstat`.
+On a 32-bit legacy ABI the backend leaves the modification time unknown.
+A file size or timestamp outside its Go field's range is also unknown.
+`SizeKnown` records an available size observation. A pseudo-file can
+report zero bytes and produce data on read. The adapter trusts the report
+and performs no filesystem-specific checks. Numeric
+principals use the current boot and user namespace as their authority when
+procfs supplies both identifiers. Each directory batch samples the authority
+once and inspects its children on the same OS thread. The cursor reuses
+the decimal spellings of the last UID and GID when their numbers match.
+It samples the authority again for each batch, including after cancellation.
+
+#### Opening a stream
+
+The stream backend accepts regular files. It checks whether
+`OPENAT2_REGULAR` produces the documented type mismatch on a directory
+before using it on a caller-selected name. The probe and open run on the
+same OS thread because syscall filters can be thread-specific. Early kernels
+can silently ignore the flag. On Linux 5.6 and newer with baseline scoped
+lookup, the fallback selects the entry with `O_PATH | O_NOFOLLOW`, checks
+its kind and uses a hardened procfs reopen on that live descriptor. The
+reopen obtains a fresh file description with the requested access to the
+selected object, even after rename or unlink. Neither path needs persistent
+device or inode numbers.
+[Descriptor reopen implementation](https://pkg.go.dev/github.com/cyphar/filepath-securejoin/pathrs-lite#Reopen)
+
+A stream or directory open can report a path error after resolution. The
+backend checks those errors with a scoped lookup before assigning a portable
+code. When the two failures conflict, the error retains both causes.
+If the lookup succeeds, the entry may have changed. For example, a directory
+found after an `ENOENT` cannot explain the stream failure. In that case
+`Classify` returns a nil code and `EffectNone`, and the caller can still
+inspect the original errno.
+
+A confirmed unavailable reopen mechanism, such as a missing `/proc`, permits
+one more scoped open of the full name from the bound root. The pin has
+already passed the type check. This open adds `O_NONBLOCK`, `O_NOFOLLOW` and
+`O_NOCTTY`, omits creation and truncation, and can select a replacement.
+Both descriptor checks require an explicit native regular-file type
+(`S_IFREG`). A Go `FileMode` can look regular when Linux returned no type
+bits. After checking the opened descriptor, the backend clears
+`O_NONBLOCK` while preserving append mode. It closes on either failure.
+Only the verified writable descriptor can be truncated. A FIFO or device
+substituted during lookup can briefly open and cause side effects before
+rejection. The backend never performs stream I/O on it.
+
+A denial, I/O failure, missing internal fd entry or combination of independent
+failures stops the open with its native diagnostics. Only an observed absence of
+the requested virtual entry can permit nonexclusive creation. A confirmed
+insertion collision returns to scoped selection within a bounded retry budget.
+If a fallback lookup fails and releasing the pin also fails, the call stops
+before creation or truncation. Both errors remain available with `EffectNone`,
+including when a file or symlink has replaced a parent directory.
+The insertion syscall can publish the name before a stream-open failure.
+If the syscall result leaves publication uncertain, the adapter returns
+`EffectUnknown` and leaves the slot alone.
+
+For nested creation, the backend checks the existing parent to report
+traversal errors before insertion, then closes that descriptor. It passes
+the full relative path to scoped `openat2` with `O_CREAT | O_EXCL` from
+the view root. This avoids creating through a stale parent descriptor.
+A replacement directory can receive the file. A rename during the kernel
+call can still move an ancestor outside the view before insertion. Callers
+that require confinement at insertion must prevent those moves. A subview
+deliberately targets its bound directory even after a move.
+
+#### Linux storage assumptions
+
+The backend trusts the kernel, filesystem and host namespace. It validates
+its operands, selects a supported kernel interface and handles native errors.
+It never chooses behavior by filesystem type or tests a mount for compliance.
+Each requirement applies only to the operations that use it.
+
+- **Lookup and handles.** The host must honor descriptor-relative lookup,
+  no-follow flags, entry kinds, permissions and open handle lifetimes.
+  Directory scans need complete enumeration of an unchanged directory.
+  Bind mounts under the root are traversable. Hard links can expose the same
+  file under names inside and outside the tree. There is no isolation from
+  a host or filesystem that violates these assumptions.
+- **Ordinary streams.** Independent opens need independent offsets and
+  normal regular-file reads and writes. Only pinned reopening uses procfs.
+  Truncation requires `ftruncate` on the selected file.
+- **Creation.** Every new name is claimed with `O_CREAT | O_EXCL`, including
+  the insertion step of nonexclusive creation. The mount must reserve a
+  vacant name atomically, report a collision without changing the occupant
+  and return a descriptor for the new file. It must enforce requested mode
+  restrictions on first exposure, subject to umask or default ACL filtering.
+  Explicit owner or group assignment still gives `ErrNotSupported` on a
+  vacant name.
+- **Append.** Each native `O_APPEND` write must select EOF and write as one
+  operation relative to competing writers. A client that simulates append
+  with separate seeks can lose concurrent writes. See the
+  [Linux open manual](https://man7.org/linux/man-pages/man2/open.2.html).
+- **Coherent I/O.** Participating handles on the same file need live byte
+  and length updates after each completed write or truncation. Visibility
+  only after reopening a file is insufficient. On a layered mount, account
+  for readers that may retain the lower file when a writer triggers
+  [copy-up](https://docs.kernel.org/filesystems/overlayfs.html). For
+  example, open the writer before the readers when this puts the file in
+  the writable layer. Ordinary streams need no cross-handle coherence.
+
+Stream access requires neither durable storage nor a public file identity.
+An operation that the adapter cannot implement retains its documented
+refusal. A mount that silently ignores a flag can break the corresponding
+guarantee without producing an error.
+
+#### Linux test coverage
+
+The Linux core workloads ran on x86-64 Linux 7.3.7 on Btrfs
+(`rw,noatime,compress=zstd:3,ssd,discard=async,space_cache=v2`) and tmpfs
+(`rw,nosuid,nodev`). They cover original-object lifetime across rename and
+name reuse, regular-only FIFO refusal, independent offsets, coherent append,
+nested creation and exclusive creation races. Earlier versions of the suite
+also ran as an unprivileged user on tmpfs with procfs in x86-64 VMs running Linux
+5.6.0-050600-generic and 6.19.11. The 5.6 VM also ran the 32-bit Go 1.22
+test binary. A syscall trace on Linux 7.3.7 confirmed that
+`OPENAT2_REGULAR` opened a regular file and refused a FIFO. Controlled tests
+check that procfs reopen keeps independent offsets and truncates only the
+pinned file after name reuse. Moving a parent after the parent lookup
+leaves the moved directory untouched. Creation succeeds in a replacement
+directory and fails for a replacement symlink.
+
+`just test-mounts` checks direct and nested creation under umask `0027` on
+ext4, XFS, Btrfs, tmpfs, ramfs and OverlayFS in a private mount namespace.
+The [shared tests](core_stream_test.go) exercise all 256 combinations of
+open flags on vacant and occupied names in memory and on a Linux host
+directory. They check the reported code and effect after a refusal and
+verify the original contents or vacancy.
+
+The stream cases also run on each mount fixture. They cover cursor
+independence, overwriting part of a file, truncation and regrowth, denied
+I/O, empty writes in append mode and concurrent append. A directory scan
+resumes after cancellation and parent close, checking raw names and file
+sizes across batches. A separate OverlayFS case forces the procfs fallback
+and writes a lower-layer file through the overlay.
+Another case writes through a bind mount and observes the change through
+a hard link outside the view.
+
+## Proposed macOS and Windows backends
+
+The [native proposals][nested] allow nested paths wherever the underlying
+operation is supported. They prefer a single lookup from the bound root
+and otherwise walk directories using live handles without following links.
+If a concurrent rename moves a directory outside the view during a walk, a
+later lookup or change may occur there. Each new path call starts at the
+bound root.
+
+Both proposals support overwriting existing regular files on shared trees.
+They prefer a native type check or access to the same pinned object, with
+[checks before and after opening][regular] as the fallback. A substituted
+special file may briefly open. Only a verified regular handle can be used
+for a regular-file operation.
+
+[nested]: docs/filesystem-abstraction-design.md#nested-paths-on-macos-and-windows
+[regular]: docs/filesystem-abstraction-design.md#native-regular-file-opens
 
 ## Verification
 
-Gobra checks contracts on the Go source for path handling, policy validation,
-and selected memory operations, including handle ownership and I/O bounds.
-`just verify` checks 32-bit and 64-bit arithmetic and confirms that deliberate
-regressions fail verification. The proofs assume the behavior of synchronized
-operations at their boundaries. Go tests, race tests, and fuzzing exercise
-those operations and the public API.
+`just verify` runs Gobra with Silicon and overflow checking for 64-bit and
+32-bit integers. [verification/check.sh](verification/check.sh) lists the
+source files for each run. The classifier runs separately so its proof can
+require read access to a stable error chain. Declarations without bodies in
+the companion files and stubs are assumptions. The checks cover partial
+correctness, leaving termination and deadlock freedom open.
+
+### Linux and shared diagnostics
+
+Gobra checks the Go source for path handling, policy validation, and selected
+memory backend operations. For Linux it checks the constructor and public handle
+handoffs, root retention and retirement under the mutex, root binding, scoped
+metadata and directory selection, and error handling during intermediate
+descriptor cleanup. The `os.File` stub requires a non-nil receiver for
+`Close`. Descriptor lifetime and exactly-once native release remain outside
+the model. Gobra checks the bounded stream-open retry loop, creation policy,
+existing-file selection, reopen and truncation paths. The native callback
+may return any combination of descriptor and error. Gobra checks that
+`checkedLocalFD` succeeds exactly when it receives a non-nil descriptor and
+no error, returns that descriptor on success and returns nil on failure.
+
+The Linux proof allows arbitrary native read and write counts. The stream
+methods return a bounded count even on failure, so callers can slice the
+buffer before inspecting the error. An impossible write count carries
+`EffectUnknown`. Directory enumeration checks the native batch size before
+allocating entries. Gobra checks the syscall operand length including room
+for the terminating NUL on open and stat. It also checks directory batch
+ownership and the closed state after a failed handle close. The proof
+uses Go's guarantee that `make([]Entry, 0)` is non-nil through the small
+trusted `emptyEntries` constructor. Both backends test this case.
+
+For metadata, Gobra checks that `localInfo` rejects a statx record with no
+type and returns zero `Info` on failure. It checks how `localMode` maps type
+bits to file kinds and when the converter reports mode, owner and group.
+Reported principals carry the sampled authority and the UID or GID scheme.
+`SizeKnown` requires a regular file, the size mask and a size that fits in
+`int64`. Whenever those conditions hold, the converter reports the exact
+size, including zero and `MaxInt64`. Reported modification times require
+the time mask and a valid nanosecond field. The proof uses the Go language
+guarantee that bitwise AND and OR of two unsigned 32-bit values fit in 32 bits.
+
+The shared cancellation path checks dynamic error comparability before
+comparing causes. Gobra checks each field write in `OpError.Error`,
+including when all seven fields are present. The formatter checks that their
+combined length, including separators, fits in a Go string. If the length
+overflows or the runtime rejects the allocation, the formatter returns a
+short diagnostic. Gobra also checks the size guard for quoting operands in
+parser and operation errors, using the byte lengths of the standard library's
+UTF-8 decoding and Go quoting operations. An unrepresentable operand uses a
+short diagnostic marker. A rejected allocation in the final parser error
+formatter also yields that marker and preserves the wrapped sentinel.
+
+Gobra checks the source of `Classify` and its single-cause traversal on a
+stable error chain. The loop checks the child count before indexing a join.
+The classifier handles a typed-nil `*OpError` before reading its fields.
+Every returned non-nil code is comparable and every returned effect is in
+range. For a direct `*OpError`, a nil pointer or invalid effect gives
+`(nil, EffectUnknown)`. A valid boundary with a nil code retains its effect.
+For a non-nil code, the reflection contract allows conservative rejection.
+An accepted code preserves its dynamic type and the boundary's effect.
+The type switch that detects the two forms of `Unwrap`, their external
+method bodies and the reflection check are trusted. The proof allows
+arbitrary children, including empty joins. Linux operations use the
+classifier's comparability and effect bounds for native error chains.
+
+### Proof assumptions and the memory backend
+
+The proof relies on the runtime, standard library and OS contracts. The raw
+syscall adapters, flag construction, procfs reopen dependency, metadata
+sampling, reflection (including typed-nil context detection), and external
+error formatting remain outside the source proof. Gobra checks Linux diagnostic
+construction, including the pointer check after a successful `errors.As`,
+and the nil-receiver paths in `OpError.Is` and `OpError.Unwrap`. It assumes
+sufficient resources for representable allocations and contract-compliant
+external methods. File and directory callers serialize operations on each handle.
+
+Memory namespace selection and snapshot construction rely on helper contracts.
+The interface client in [verification/memory.gobra](verification/memory.gobra)
+opens the same path twice. When both opens succeed, it reads and closes the
+first handle, closes the view, then reads and closes the second handle. The
+client checks ownership across these calls, including on read errors.
+
+Selection supplies access to the selected node's RWMutex. Gobra checks the
+read and write critical sections in `memory_data.go`. Concurrent readers
+borrow a fraction of the protected slice, and a writer holds it exclusively
+while choosing the append offset and reserving space. Gobra checks that the
+deferred unlock returns the protected slice on every exit. Reads and writes
+preserve the handle's node and append mode. A memory read leaves the bytes
+in `p[n:]` unchanged. Reads and non-append writes advance the cursor by the
+returned count. Before releasing the lock after a nonempty successful write,
+`writeAt` checks the shared node's length and payload. In append mode it
+also checks that the cursor equals the new EOF. A refused extension
+preserves the previous length, contents and cursor position.
+
+For a successful `writeMemory`, Gobra checks the exact resulting length and
+the payload at the selected offset. Old bytes outside the write stay intact
+and any gap past EOF contains zeros. The loop clears the gap in reused storage.
+For new storage the proof relies on `growMemory` to zero the extension or
+`appendMemory` to copy the prefix and payload directly. The Go allocation
+adapters translate rejected backing sizes into operation errors for writes and
+directory snapshots. The Linux adapter that grows the result for an unbounded
+read also handles rejected growth outside the proof. It keeps the accumulated
+prefix and makes the allocation error terminal. The assumed contracts are recorded
+in [verification/local.gobra](verification/local.gobra),
+[verification/memory.gobra](verification/memory.gobra),
+[verification/classify.gobra](verification/classify.gobra), and the verification
+stubs. Go tests and race tests exercise these paths.
+
+### Paths and allocation limits
+
+The runtime's maximum single allocation can be smaller than the largest
+positive `int`. Reusing a name many times in `Path.Join` can exceed that
+allocation limit while the input occupies little memory. After checking the
+arithmetic, both `Join` and `Child` translate a refused builder reservation
+into `ErrInvalidPath`. Gobra checks that the writes consume exactly the
+reserved byte count, including every separator. A successful `Join` preserves
+each name's bytes in caller order, with a single initial slash at root.
+Joining no names to a valid path returns that path.
+
+The allocation limit also applies to `[]Name`. Only the root has a successful empty
+`Components` result. The zero-value path gives `ErrInvalidPath` in
+`Components` and on either side of `RelativeTo`. A valid prefix mismatch
+returns a false match with no error.
+
+On 32-bit Go a 1 GiB path of repeated `/a`
+components needs 4 GiB for its component slice. `Components` and `RelativeTo`
+return a nil slice and an error matching `ErrInvalidPath` when the runtime
+rejects that allocation. `RelativeTo` preserves the successful prefix match.
+Go tests exercise the allocation boundaries. Gobra models both outcomes of
+component allocation and checks the public methods' error propagation and
+slice accesses. The [component model](verification/components.gobra) assumes
+the slash count and first separator supplied by the Go string helpers.
+The [diagnostic model](verification/diagnostics.gobra) assumes the byte
+escape table, rendering adapters, and initialized error sentinels.
+
+The exact-output methods `Display` and `ASCII` reject zero values and return
+an error when a valid operand expands beyond the target string limit.
+`ASCII` returns the input directly when every byte can be copied unchanged.
+Otherwise it reserves a string builder and writes the unchanged spans and
+percent escapes into it. Gobra checks that `asciiSize` succeeds exactly
+when the encoded length fits the limit, including an exact fit. A suffix
+that exceeds the limit proves the entire spelling is too long. After a
+successful reservation the writes consume exactly the reserved byte count.
+The escape table uses Go's URL path-segment spelling and preserves slashes.
+The proof models both builder reservation and standard-library quoting as
+fallible.
+
+The codecs in [path_text.go](path_text.go) and [link_target.go](link_target.go)
+share the ASCII size check and byte spellings with the string encoder.
+They write directly into an owned byte slice. Decoding checks literal bytes
+and uppercase escapes against the same table without re-encoding the result,
+then applies the grammar for a name or path before updating the receiver.
+`LinkTarget` preserves arbitrary bytes without path validation. Its distinct
+struct field prevents direct conversion to `Path` or `Name` and the struct
+representation enables text encoding of JSON map keys. JSON strings without
+backslashes can go straight to the ASCII decoder because the canonical
+alphabet excludes literal quotes and control bytes. JSON escapes still go
+through `encoding/json`. All three values reject JSON `null`. Go tests and
+fuzzing cover this codec boundary.
+
+### Negative controls
+
+`just verify` groups independent changes to function bodies in a single run and
+tests a weakened public read contract separately. The runner checks that
+each source marker identifies one line before starting Gobra. Each negative
+control must produce exactly one diagnostic at the expected file and line
+with the expected reason. The runner also checks the verifier's exit status
+and final error count.
+
+The controls cover several kinds of mistakes.
+
+- **Paths** — swapping a name with its separator while preserving the total
+  length, refusing an exact fit, or discarding a rendering or suffix
+  allocation error.
+- **Memory** — corrupting a payload or the tail of a read buffer, storing
+  an empty slice after a successful write, leaving a nonzero gap after
+  truncation, or mishandling the cursor on a read or refused write.
+- **Linux** — accepting a nil descriptor as success, passing an absolute
+  operand for virtual root, admitting a full `PATH_MAX` operand, overrunning
+  a directory batch, dropping a `MaxInt64` size, or returning an impossible
+  native read count.
+- **Errors** — comparing unchecked errors, following the first child of an
+  empty join, dereferencing a typed-nil operation error or nil `errors.As`
+  match, replacing a boundary's effect, undersizing the field array, or
+  omitting separator bytes.
+
+## Planned v1 interfaces
+
+The [roadmap](docs/filesystem-abstraction-design.md#implementation-sequence)
+completes the [core interfaces](docs/filesystem-abstraction-design.md#core-interfaces)
+after the shared conformance suite. Memory and Linux will implement
+`FS.Mkdir`, `FS.Remove` and `FS.Rename` first. The same milestone adds
+`Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, plus
+`Size` and `Truncate` to `File`.
+
+Every backend will expose these methods. An unavailable operation gives
+`ErrNotSupported` and a policy denial gives `ErrPermission`. Extensions cover
+atomic publication, stable identity, durability, locking and Go's optional
+seeking and positioned I/O interfaces. A writable append handle can
+support `Truncate` while preserving its offset and append placement.
+It continues to omit `io.WriterAt`.
+
+The [Linux namespace proposal](docs/filesystem-abstraction-design.md#linux-namespace-mutations)
+allows nested mutations using scoped parent handles. A concurrent move can
+take either parent outside the view before the change. The
+[Windows proposal](docs/filesystem-abstraction-design.md#windows-removal-rename-and-publication)
+also permits removal and rename when a move guard is unavailable. A change
+can then affect a selected source after it moves. Windows link creation
+defaults to a file symlink. `SymlinkOptions.Directory` requests a directory
+link without inspecting the target. `CopyOptions.DestinationLinkDirectory`
+passes the same hint when copying a link with `PreserveSourceLink`.
+Absolute link expansion still begins at the root of the receiving view.
+
+The [remote proposals](docs/filesystem-abstraction-design.md#remote-adapters)
+allow nested operations from a bound root. Prefer server-side scope or
+guards against moves. A selected parent can otherwise move outside the
+tree during a call, including between a 9P walk and create. Start fresh
+calls at the bound root. Literal lookup and operation-specific guarantees
+such as atomic vacancy checks still apply.
+
+[Composite mounts](docs/filesystem-abstraction-design.md#6-mounts-and-composite-namespaces)
+check mutable ancestors before dispatch and guard moves where possible.
+An ancestor change can hide the route while an operation finishes in the
+bound child. `Info.MountProtected` marks configured mounts and protected
+ancestors. By default `RemoveAll` refuses before descending there.
+`CrossMounts` permits deleting writable children. The mount remains protected.
+Native bind mounts remain part of the host layout.
+
+The planned sorted `gofs.ReadDir` returns collected entries with any read
+or close failure. Whole-file reads request regular files and discard
+the bytes on any failure, including late validation errors. `Walk` accepts
+`fs.SkipDir` and `fs.SkipAll` from its visitor. Directory helpers accept
+a single trailing slash. For metadata lookups, resolution and stored link
+targets a trailing slash requires a directory, like a final `/.`.
+With explicit following, `MkdirAll` can create
+missing directories in the target.
+`MkdirAll` processes dot components in order, so `/a/../b` can create
+both directories. It applies the requested permissions at each creation.
+If those permissions prevent descent, the earlier directories remain.
+The proposed `CreateTempFileIn` defaults to owner-only
+access when no policy is supplied. If creation may have occurred before
+an error, it returns the attempted name for reconciliation and a nil file.
+`OpenPreferCoherent` can retry an ordinary open only when the caller left
+`Coherent` false and the first open definitively refused without effects.
+
+`MeasureFile` prefers a single handle. If a refused seek leaves the
+position uncertain and a reset is unavailable, a fresh open for the
+bounded scan can select a replacement. `SizeWithPrivateCursor` stays
+on the borrowed handle. A failed initial position query can leave that
+cursor uncertain. After a successful query the helper always attempts
+restoration. `SymlinkOrCopyFile` allows dangling links by
+default. Its proposed `RequireRegularTarget` option checks the target
+before creating a link. The target can change after the check.
+`SymlinkOrCopyFile` and `RemoveOrRenameAside` report confirmed link creation
+or rename even when cleanup fails. Check the error to distinguish a
+fallback success from an unknown outcome. The sequential `WriteFileAt`
+fallback needs read access to reach a positive offset and refuses a start
+past EOF.
+
+After validation, renaming an entry to its identical path succeeds without
+changing it. The `RenameNoReplaceSingleWriter` fallback uses the same
+backend validation on identical paths and checks vacancy for distinct
+paths. `RenameAtomic` guarantees an atomic switch at the destination.
+Both names can briefly refer to the source. `WriteAtomic` can publish a
+vacant name independently of support for preserving ownership and access
+restrictions during replacement. In-place `Copy` still requires proof that
+an existing destination is distinct from the source before truncating it.
+`WriteFilePreferAtomic`, `WriteStreamPreferAtomic` and `CopyFilePreferAtomic`
+return a flag for confirmed atomic publication. An ordinary fallback can
+update hard-link aliases. Check the error and effect even when the flag is true.
+With explicit symlink following, both `Copy` and `WriteFile` can create a
+dangling destination's missing target under an existing parent. Set
+`CopyOptions.DestinationLink` to `FollowExistingTarget` to require an
+existing link target. The proposed `Move` allows replacement on rename
+while keeping opt-in copy/delete restricted to a vacant destination.
 
 ## Where to start
 
 - Core API and usage contracts in [core.go](core.go).
 - Memory backend entry point in [memory_tree.go](memory_tree.go) and usage
   examples in [memory_test.go](memory_test.go).
+- Linux backend entry point in [local_constructor_linux.go](local_constructor_linux.go)
+  and scoped syscall helpers in [local_sys_linux.go](local_sys_linux.go).
 - Gobra models, proof clients, and verification script in
   [verification/](verification/).
 - Development commands in the [README](README.md#development).

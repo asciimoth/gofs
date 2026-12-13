@@ -1,11 +1,80 @@
 package gofs
 
-// Go uses fmt.Errorf to wrap the corresponding path or name sentinel.
-ensures err != nil
-func invalidName(s string) (err error)
+import "strconv"
 
+// Package initialization supplies the portable error sentinels.
+var ErrInvalidPath error
+var ErrInvalidName error
+var ErrNameTooLong error
+var ErrInvalidLink error
+var ErrInvalidOptions error
+var ErrNotExist error
+var ErrExist error
+var ErrNotDir error
+var ErrIsDir error
+var ErrNotEmpty error
+var ErrNotSymlink error
+var ErrSameFile error
+var ErrSymlink error
+var ErrSymlinkLoop error
+var ErrEscape error
+var ErrPermission error
+var ErrNotSupported error
+var ErrCrossDevice error
+var ErrConflict error
+var ErrLocked error
+var ErrClosed error
+
+// fmt.Errorf writes the sentinel text, ": " and the quoted operand.
+// Both parser sentinels have the same byte length. A refused buffer growth
+// uses the short operand marker in the Go adapter.
+requires len(quoted) + len(invalidNameText) + len(diagnosticSeparator) <= maxPathLen
+requires len(quoted) + len(invalidPathText) + len(diagnosticSeparator) <= maxPathLen
 ensures err != nil
-func invalidPath(s string) (err error)
+func wrapInvalidOperand(code error, quoted string) (err error)
 
 ensures err != nil
 func pathTooLong() (err error)
+
+// comparableError checks type comparability at each dynamic interface value.
+ensures ok ==> isComparable(err)
+decreases
+func comparableError(err error) (ok bool)
+pred (e *OpError) ErrorMem() { e != nil ==> acc(e, 1/2) }
+
+ghost
+requires e.ErrorMem()
+decreases
+pure func (e *OpError) IsDuplicableMem() bool { return false }
+
+ghost
+preserves e.ErrorMem()
+decreases
+func (e *OpError) Duplicate() {}
+
+(*OpError) implements error {}
+
+ghost
+requires 0 <= n && n <= len(parts) && acc(parts, 1/2)
+decreases n
+pure func diagnosticBytes(parts []string, n int) integer {
+    return n == 0 ? 0 : diagnosticBytes(parts, n-1) + len(parts[n-1])
+}
+
+// The table contains url.PathEscape of each byte, with slash preserved.
+ensures len(text) == 1 || len(text) == 3
+decreases
+pure func asciiByte(c byte) (text string)
+
+// Runtime allocation boundaries in path_format.go.
+requires strconv.ContentLen(s)+2 <= maxPathLen
+ensures ok ==> len(text) == strconv.ContentLen(s)+2
+ensures !ok ==> text == ""
+decreases
+func renderQuote(s string) (text string, ok bool)
+
+requires 0 < len(parts) && len(parts) <= 7 && acc(parts, 1/2)
+requires diagnosticBytes(parts, len(parts)) + (len(parts)-1)*len(diagnosticSeparator) <= maxPathLen
+ensures acc(parts, 1/2)
+decreases
+func renderDiagnosticFields(parts []string) string

@@ -3,46 +3,30 @@ package gofs
 import "context"
 import "io"
 
-var ErrExist error
-var ErrIsDir error
-var ErrSymlink error
-var ErrNotSupported error
-var ErrClosed error
-var ErrPermission error
-
 pred buffer(p []byte) {
     forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
 }
 
 pred (v *memoryFS) viewState() { acc(&v.mu) && v.mu != nil }
 
+pred fileBytes(node *memoryNode) {
+    acc(&node.data) && len(node.data) <= maxMemoryLen && buffer(node.data)
+}
+
 pred (f *memoryFile) fileState(read, write bool) {
     acc(f) && 0 <= f.offset && f.offset <= maxMemoryLen &&
     read == (f.node != nil && f.readable) && write == (f.node != nil && f.writable) &&
     (f.node != nil) == (read || write) &&
+    (f.node != nil ==> acc(f.node.mu.LockP(fileBytes{f.node}), _) && isComparable(io.EOF)) &&
     ErrClosed != nil && ErrPermission != nil
 }
 
-// The namespace lock and synchronized data helpers are the trust boundary.
+// Namespace selection hands each opened handle a share of its node lock.
 requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures err == nil ==> node != nil && (opts.Read || opts.Write) && ErrClosed != nil && ErrPermission != nil
+ensures err == nil ==> node != nil && ErrClosed != nil && ErrPermission != nil
+ensures err == nil ==> acc(node.mu.LockP(fileBytes{node}), _) && isComparable(io.EOF)
 ensures acc(v.viewState(), q)
 func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions, ghost q perm) (node *memoryNode, err error)
-
-requires acc(f) && f.node != nil && f.readable && f.offset >= 0 && buffer(p)
-ensures acc(f) && buffer(p) && *f == old(*f)
-ensures 0 <= n && n <= len(p) && f.offset + n <= maxMemoryLen
-func (f *memoryFile) readAt(p []byte) (n int, err error)
-
-requires acc(f) && f.node != nil && f.writable && f.offset >= 0
-requires 0 < q && q < 1
-requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
-ensures acc(f) && f.offset >= 0 && f.offset <= maxMemoryLen
-ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
-ensures f.node == old(f.node)
-ensures f.writable == old(f.writable) && f.readable == old(f.readable) && f.appendMode == old(f.appendMode)
-ensures 0 <= n && n <= len(p) && (n < len(p) ==> err != nil)
-func (f *memoryFile) writeAt(p []byte, ghost q perm) (n int, err error)
 
 requires 0 < q && q <= 1 && acc(v.viewState(), q)
 ensures acc(v.viewState(), q)
@@ -74,10 +58,18 @@ func memoryClient(ctx context.Context, s string, p []byte) {
     path, parseErr := ParsePath(s)
     if parseErr != nil { return }
     view := NewMemory()
-    f, openErr := view.Open(ctx, path, OpenOptions{Read:true, Create:true}, 1/4)
-    _ = view.Close(1/4)
-    if openErr != nil { return }
+    f, openErr := view.Open(ctx, path, OpenOptions{Create:true}, 1/4)
+    if openErr != nil {
+        _ = view.Close(1/4)
+        return
+    }
+    // Reading and closing one handle leaves the other usable after view close.
+    second, secondErr := view.Open(ctx, path, OpenOptions{}, 1/4)
     consumeMemoryFile(f, p)
+    _ = view.Close(1/4)
+    if secondErr == nil {
+        consumeMemoryFile(second, p)
+    }
 }
 
 requires f != nil && f.fileState(true, false) && buffer(p)
@@ -104,9 +96,6 @@ func consumeMemoryFile(f File, p []byte) {
 
 ensures !isNil ==> ctx != nil
 func nilContext(ctx context.Context) (isNil bool)
-requires err != nil
-ensures failure != nil && isComparable(failure)
-func contextError(ctx context.Context, op string, path Path, err error) (failure error)
 
 // Keep each record folded while slicing. The cursor transfers whole entries
 // and does not need permission to inspect their individual metadata fields.
@@ -123,9 +112,9 @@ pred entryBuffer(entries []Entry) {
 }
 pred (d *memoryDir) dirState(closed bool) {
     acc(d) && entryBuffer(d.entries) && len(d.entries) <= maxMemoryLen &&
-        closed == d.closed && (closed ==> len(d.entries) == 0 && d.terminal == nil) &&
+        closed == d.closed && (d.eof ==> len(d.entries) == 0) && (closed ==> len(d.entries) == 0 && !d.eof) &&
         ErrInvalidOptions != nil && ErrClosed != nil && io.EOF != nil &&
-        isComparable(ErrInvalidOptions) && isComparable(io.EOF) && isComparable(d.terminal)
+        isComparable(ErrInvalidOptions) && isComparable(io.EOF)
 }
 
 (*memoryDir) implements Dir {
@@ -167,3 +156,28 @@ func consumeMemoryDir(d Dir, ctx context.Context) {
     assert err != nil && len(later) == 0
     assert entries[0].Name == name
 }
+
+// Growth past capacity appends zero bytes. Within capacity a reslice
+// exposes the existing backing bytes, so the caller must clear any gap.
+requires len(data) < end && end <= maxMemoryLen && acc(data)
+ensures acc(grown)
+ensures ok ==> len(grown) == end
+ensures ok && end > cap(data) ==> forall i int :: len(data) <= i && i < end ==> grown[i] == 0
+ensures !ok ==> len(grown) == len(data)
+ensures !ok ==> forall i int :: { &grown[i] } 0 <= i && i < len(data) ==> &grown[i] == &data[i]
+ensures forall i int :: 0 <= i && i < len(data) ==> grown[i] == old(data[i])
+func growMemory(data []byte, end int) (grown []byte, ok bool)
+
+// A growing append needs a fresh backing array. Its allocation can fail
+// before either the existing prefix or the payload is copied.
+requires 0 <= start && start <= len(data)
+requires cap(data) < start + len(p) && start + len(p) <= maxMemoryLen
+requires acc(data) && 0 < q && q < 1 && acc(p, q)
+ensures acc(grown) && acc(p, q)
+ensures ok ==> len(grown) == start + len(p)
+ensures ok ==> forall i int :: 0 <= i && i < start ==> grown[i] == old(data[i])
+ensures ok ==> forall i int :: 0 <= i && i < len(p) ==> grown[start+i] == old(p[i])
+ensures !ok ==> len(grown) == len(data)
+ensures !ok ==> forall i int :: { &grown[i] } 0 <= i && i < len(data) ==> &grown[i] == &data[i]
+ensures !ok ==> forall i int :: 0 <= i && i < len(grown) ==> grown[i] == old(data[i])
+func appendMemory(data, p []byte, start int, ghost q perm) (grown []byte, ok bool)

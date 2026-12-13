@@ -20,6 +20,24 @@ type OptionalMode struct {
 	Value Mode
 }
 
+// @ ensures m.Set && m.Value == mode
+
+// WithMode marks mode as present, including mode 0000.
+// To copy permission bits when info.ModeKnown is true, use
+// WithMode(info.Mode.Perm()). Creation policies reject type and special bits.
+// [CreateSecurity.Validate] checks which bits the policy permits.
+func WithMode(mode Mode) (m OptionalMode) {
+	return OptionalMode{Set: true, Value: mode}
+}
+
+// @ ensures p.Set && p.Value == id
+
+// WithPrincipal marks id as a present owner or group.
+// [CreateSecurity.Validate] checks that all three fields are nonempty.
+func WithPrincipal(id PrincipalID) (p OptionalPrincipal) {
+	return OptionalPrincipal{Set: true, Value: id}
+}
+
 // CreateAccess selects the access policy at initial publication of an entry.
 type CreateAccess uint8
 

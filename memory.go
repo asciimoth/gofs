@@ -37,13 +37,6 @@ func nilContext(ctx context.Context) bool {
 	}
 }
 
-func contextError(ctx context.Context, op string, path Path, err error) error {
-	if cause := context.Cause(ctx); cause != nil && cause != err {
-		err = errors.Join(err, cause)
-	}
-	return &OpError{Op: op, Path: path, Stage: "context", Effect: EffectNone, Err: err}
-}
-
 // lockPath validates the operands and returns Done with lock held on success.
 // Context methods can run caller code. Capture Done before taking the lock
 // and retrieve the cancellation cause after releasing it.
@@ -255,6 +248,41 @@ capture:
 	}
 }
 
+// Reusing the backing array can expose stale bytes. When a write past
+// EOF needs new storage, append zeros once and copy only the live prefix.
+func growMemory(data []byte, end int) (grown []byte, ok bool) {
+	if end <= cap(data) {
+		return data[:end], true
+	}
+	return reserveMemory(data, end)
+}
+
+// Keep the recovery boundary off the common in-capacity append path.
+func reserveMemory(data []byte, end int) (grown []byte, ok bool) {
+	defer func() {
+		if recover() != nil {
+			grown, ok = data, false
+		}
+	}()
+	return append(data, make([]byte, end-len(data))...), true
+}
+
+// When the payload extends beyond capacity, append can allocate and copy
+// directly without first zeroing the bytes that the write will replace.
+// The old backing array remains untouched if allocation fails.
+func appendMemory(data, p []byte, start int) (grown []byte, ok bool) {
+	defer func() {
+		if recover() != nil {
+			grown, ok = data, false
+		}
+	}()
+	return append(data[:start], p...), true
+}
+
+func snapshotTooLarge(path Path) error {
+	return &OpError{Op: "OpenDir", Path: path, Effect: EffectNone, Err: errors.New("directory snapshot exceeds addressable memory")}
+}
+
 func (v *memoryFS) directorySnapshot(ctx context.Context, path Path) ([]Entry, error) {
 	done, err := v.lockPath(ctx, "OpenDir", path, v.mu.RLocker())
 	if err != nil {
@@ -278,7 +306,13 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path) ([]Entry, e
 	var scratch [16]memoryDirEntry
 	snapshot := scratch[:0]
 	if count := len(n.children); count > len(scratch) {
-		snapshot = make([]memoryDirEntry, 0, count)
+		records, ok := allocateSlice[memoryDirEntry](count)
+		if !ok {
+			n.mu.Unlock()
+			v.mu.RUnlock()
+			return nil, snapshotTooLarge(path)
+		}
+		snapshot = records[:0]
 	}
 	for name, child := range n.children {
 		snapshot = append(snapshot, memoryDirEntry{name: name, node: child})
@@ -297,7 +331,10 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path) ([]Entry, e
 	slices.SortFunc(snapshot, func(a, b memoryDirEntry) int {
 		return strings.Compare(a.name.String(), b.name.String())
 	})
-	entries := make([]Entry, len(snapshot))
+	entries, ok := allocateSlice[Entry](len(snapshot))
+	if !ok {
+		return nil, snapshotTooLarge(path)
+	}
 	for i, child := range snapshot {
 		entries[i] = Entry{Name: child.name, Info: child.info.publicInfo()}
 	}

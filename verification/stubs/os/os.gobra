@@ -1,0 +1,47 @@
+package os
+
+import "math"
+
+// The kernel owns the descriptor state. Read buffers and directory names
+// use the ownership guarantees of the os.File methods. Counts are unconstrained.
+type File struct { state int }
+
+requires f != nil
+requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+func (f *File) Read(p []byte) (n int, err error)
+
+requires f != nil && 0 < q && q < 1
+requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+func (f *File) Write(p []byte, ghost q perm) (n int, err error)
+
+requires f != nil
+func (f *File) Close() error
+
+requires f != nil && limit > 0
+ensures acc(names)
+ensures forall i int :: 0 <= i && i < len(names) ==> len(names[i]) <= math.MaxInt
+func (f *File) Readdirnames(limit int) (names []string, err error)
+
+// The sole OpenFile call passes an untyped Linux flag constant representable as int.
+ensures err == nil ==> fd != nil
+func OpenFile(name string, flags uint64, mode uint32) (fd *File, err error)
+
+requires f != nil
+func (f *File) Truncate(size int64) error
+
+type PathError struct { Op, Path string; Err error }
+var ErrPermission error
+var ErrNotExist error
+
+const ModeDir = 1 << 31
+const ModeSymlink = 1 << 27
+const ModeDevice = 1 << 26
+const ModeNamedPipe = 1 << 25
+const ModeSocket = 1 << 24
+const ModeSetuid = 1 << 23
+const ModeSetgid = 1 << 22
+const ModeCharDevice = 1 << 21
+const ModeSticky = 1 << 20
+const ModeIrregular = 1 << 19

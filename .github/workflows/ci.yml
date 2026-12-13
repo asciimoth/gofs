@@ -50,6 +50,13 @@ jobs:
       - name: Test with race detection
         run: go test -race -count=1 ./...
 
+      - name: Test OpenLocal on Linux mounts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs xfsprogs btrfs-progs
+          sh scripts/test-mounts.sh
+
       # Exercise path length overflow with 32-bit Go integers.
       - name: Test on Linux 386
         if: runner.os == 'Linux'

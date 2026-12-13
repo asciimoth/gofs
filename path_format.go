@@ -7,47 +7,52 @@ import (
 	"strings"
 )
 
-func invalidName(s string) error { return fmt.Errorf("%w: %q", ErrInvalidName, s) }
-
-func invalidPath(s string) error { return fmt.Errorf("%w: %q", ErrInvalidPath, s) }
+// fmt builds its own byte buffer after quoting succeeds. Its growth can
+// exceed the runtime allocation limit even when the message fits in int.
+// Both callers pass fixed, short sentinels.
+func wrapInvalidOperand(code error, quoted string) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("%w: %s", code, longOperandDiagnostic)
+		}
+	}()
+	return fmt.Errorf("%w: %s", code, quoted)
+}
 
 func pathTooLong() error {
 	return fmt.Errorf("%w: joined path exceeds maximum string length", ErrInvalidPath)
 }
 
-// Display quotes the exact name bytes as valid UTF-8 for diagnostics.
-// Use [strconv.Unquote] to recover the original bytes.
-func (n Name) Display() string { return strconv.Quote(n.component) }
+// Build the byte spellings from the standard library. Slashes separate path
+// components and cannot occur inside a valid Name.
+var asciiBytes = func() (table [256]string) {
+	for i := range table {
+		table[i] = url.PathEscape(string([]byte{byte(i)}))
+	}
+	table['/'] = "/"
+	return table
+}()
 
-// Display quotes the exact path bytes as valid UTF-8 for diagnostics.
-// Use [strconv.Unquote] to recover the original bytes.
-func (p Path) Display() string { return strconv.Quote(p.value) }
+func asciiByte(c byte) string { return asciiBytes[c] }
 
-// ASCII returns the name as printable ASCII using URL path-segment escaping.
-// Use [url.PathUnescape] to recover the original bytes, including invalid UTF-8.
-// The zero name returns an empty string.
-func (n Name) ASCII() string { return url.PathEscape(n.component) }
-
-// ASCII returns the path as printable ASCII by URL-escaping each component
-// and preserving slash separators. Use [url.PathUnescape] to recover the
-// original bytes. The zero path returns an empty string.
-func (p Path) ASCII() string {
-	var out strings.Builder
-	copied := 0
-	for rest := p.value; rest != ""; {
-		component, tail, _ := strings.Cut(rest, "/")
-		escaped := url.PathEscape(component)
-		if escaped != component {
-			start := len(p.value) - len(rest)
-			out.WriteString(p.value[copied:start])
-			out.WriteString(escaped)
-			copied = start + len(component)
+func renderQuote(s string) (text string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			text, ok = "", false
 		}
-		rest = tail
-	}
-	if copied == 0 {
-		return p.value
-	}
-	out.WriteString(p.value[copied:])
-	return out.String()
+	}()
+	// Short operands need only the final string allocation.
+	var scratch [128]byte
+	return string(strconv.AppendQuote(scratch[:0], s)), true
+}
+
+// Even a joined length that fits in int can exceed the runtime's maximum
+// single allocation. Error must still produce a printable diagnostic.
+func renderDiagnosticFields(parts []string) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = longDiagnostic
+		}
+	}()
+	return strings.Join(parts, diagnosticSeparator)
 }

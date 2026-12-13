@@ -22,6 +22,15 @@ func validComponent(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\x00")
 }
 
+func formatText(t *testing.T, format func() (string, error)) string {
+	t.Helper()
+	text, err := format()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
+}
+
 func checkDisplay(t *testing.T, raw, display string) {
 	t.Helper()
 	decoded, err := strconv.Unquote(display)
@@ -75,14 +84,15 @@ func checkSpelling(t *testing.T, s string) {
 		if err != nil || n.String() != s {
 			t.Fatalf("ParseName(%q) = %q, %v", s, n.String(), err)
 		}
+		checkDisplay(t, n.String(), formatText(t, n.Display))
+		checkASCII(t, n.String(), formatText(t, n.ASCII))
+		checkText(t, n)
 	} else {
 		checkRejection(t, err, gofs.ErrInvalidName, s)
 		if n != (gofs.Name{}) {
 			t.Fatal("rejected name must be zero")
 		}
 	}
-	checkDisplay(t, n.String(), n.Display())
-	checkASCII(t, n.String(), n.ASCII())
 
 	parts := strings.Split(s, "/")
 	valid := strings.HasPrefix(s, "/")
@@ -92,8 +102,6 @@ func checkSpelling(t *testing.T, s string) {
 		}
 	}
 	p, err := gofs.ParsePath(s)
-	checkDisplay(t, p.String(), p.Display())
-	checkASCII(t, p.String(), p.ASCII())
 	if !valid {
 		checkRejection(t, err, gofs.ErrInvalidPath, s)
 		checkMustPanic(t, s)
@@ -106,6 +114,9 @@ func checkSpelling(t *testing.T, s string) {
 	if err != nil || p.String() != s || p != gofs.MustPath(s) {
 		t.Fatalf("ParsePath(%q) = %q, %v", s, p.String(), err)
 	}
+	checkDisplay(t, p.String(), formatText(t, p.Display))
+	checkASCII(t, p.String(), formatText(t, p.ASCII))
+	checkText(t, p)
 	// Navigate using the independently split components as the oracle.
 	if s != "/" {
 		end := len(s)
@@ -136,6 +147,10 @@ func TestSpellings(t *testing.T) {
 
 func TestPathAndNameRejectDirectConversion(t *testing.T) {
 	path, name := reflect.TypeFor[gofs.Path](), reflect.TypeFor[gofs.Name]()
+	target := reflect.TypeFor[gofs.LinkTarget]()
+	if target.ConvertibleTo(path) || target.ConvertibleTo(name) {
+		t.Fatal("direct conversion from LinkTarget bypasses parsing")
+	}
 	if path.ConvertibleTo(name) || name.ConvertibleTo(path) {
 		t.Fatal("direct conversion between Path and Name bypasses their distinct grammars")
 	}
@@ -165,15 +180,15 @@ func TestASCII(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := name.ASCII(); got != tc.want {
+		if got := formatText(t, name.ASCII); got != tc.want {
 			t.Errorf("Name.ASCII(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 		path := gofs.MustPath("/dir/" + tc.raw)
-		if got, want := path.ASCII(), "/dir/"+tc.want; got != want {
+		if got, want := formatText(t, path.ASCII), "/dir/"+tc.want; got != want {
 			t.Errorf("Path.ASCII(%q) = %q, want %q", path.String(), got, want)
 		}
 	}
-	if got := gofs.Root().ASCII(); got != "/" {
+	if got := formatText(t, gofs.Root().ASCII); got != "/" {
 		t.Errorf("Root().ASCII() = %q, want /", got)
 	}
 }
@@ -185,5 +200,6 @@ func FuzzSpellings(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		checkSpelling(t, s)
 		checkSpelling(t, "/"+s)
+		checkText(t, gofs.NewLinkTarget(s))
 	})
 }

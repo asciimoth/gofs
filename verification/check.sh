@@ -5,30 +5,72 @@ set -eu
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-expect_failure() {
-    location=$1
-    diagnostic=$2
-    shift 2
-    if gobra "$@" > "$scratch/log" 2>&1; then
-        printf 'FAIL [%s-bit] Gobra accepted the deliberately broken variant at %s\n' \
-            "$width" "${location%:}" >&2
-        cat "$scratch/log" >&2
-        exit 1
-    fi
-    if ! awk -v location="$location" -v diagnostic="$diagnostic" '
-        /Error at:/ {
-            errors++
-            if (index($0, location) && index($0, diagnostic)) expected++
+# Gobra selects members by source line. Fail before starting the verifier
+# if an edit removed a marker or made it ambiguous.
+line_of() {
+    awk -v marker="$2" -v exact="${3:-}" '
+        exact ? $0 == marker : index($0, marker) { line = NR; count++ }
+        END {
+            if (count != 1) {
+                printf "Expected one occurrence of %s in %s, found %d\n", marker, FILENAME, count > "/dev/stderr"
+                exit 1
+            }
+            print line
         }
-        END { exit !(errors == 1 && expected == 1) }
-    ' "$scratch/log"; then
-        printf 'FAIL [%s-bit] Negative control at %s produced unexpected diagnostics\n' \
-            "$width" "${location%:}" >&2
-        printf 'Expected one error at that location containing "%s"\n' "$diagnostic" >&2
+    ' "$1"
+}
+
+# Check independent mutations in one Gobra run. Each selected function
+# must fail exactly once, at its expected source line, for the stated reason.
+check_variants() {
+    cat > "$scratch/expected"
+    if gobra "$@" > "$scratch/log" 2>&1; then
+        printf 'FAIL [%s-bit] Gobra accepted deliberately broken variants\n' "$width" >&2
+        cat "$scratch/expected" "$scratch/log" >&2
+        exit 1
+    else
+        status=$?
+    fi
+    if [ "$status" -ne 1 ]; then
+        printf 'FAIL [%s-bit] Gobra exited with status %s\n' "$width" "$status" >&2
         cat "$scratch/log" >&2
+        exit "$status"
+    fi
+    if ! awk -F: '
+        FILENAME == ARGV[1] {
+            location = $1 ":" $2
+            if (NF != 3 || $2 !~ /^[0-9]+$/ || $3 == "" || location in expected) bad = 1
+            expected[location] = $3
+            total++
+            next
+        }
+        /Error at:/ {
+            # Gobra prints <path/to/file:line:column> before the diagnostic.
+            file = $2
+            sub(/^.*[<\/]/, "", file)
+            location = file ":" $3
+            reason = $4
+            sub(/^[0-9]+> /, "", reason)
+            if (!(location in expected) || index(reason, expected[location]) != 1) {
+                bad = 1
+                next
+            }
+            delete expected[location]
+            matched++
+        }
+        # A partial log from an interrupted verifier is not a passing run.
+        /Gobra found [0-9]+ errors?\./ {
+            if (!index($0, "Gobra found " total (total == 1 ? " error." : " errors."))) bad = 1
+            summaries++
+        }
+        END { exit (bad || !total || matched != total || summaries != 1) }
+    ' "$scratch/expected" "$scratch/log"; then
+        printf 'FAIL [%s-bit] Expected exactly these diagnostics\n' "$width" >&2
+        cat "$scratch/expected" "$scratch/log" >&2
         exit 1
     fi
-    negative_controls_passed=$((negative_controls_passed + 1))
+    count=$(wc -l < "$scratch/expected")
+    negative_controls_passed=$((negative_controls_passed + count))
 }
 
 # Removing the lower bound lets the Name scanner read s[-1].
@@ -37,7 +79,12 @@ if cmp -s grammar.go "$scratch/grammar.go"; then
     echo "Could not weaken the Name scanner loop guard" >&2
     exit 1
 fi
-bounds_line=$(awk '/if s\[i-1\] == 0/ {print NR}' grammar.go)
+bounds_line=$(line_of grammar.go 'if s[i-1] == 0')
+
+# A matching relative path must propagate failure to allocate the suffix.
+sed 's/^	return names, true, err$/	return names, true, nil/' path.go > "$scratch/path.go"
+suffix_line=$(line_of "$scratch/path.go" 'return names, true, nil')
+suffix_bound=$(line_of path.go '// @ ensures (names == nil) == (!ok')
 
 # Adding the lengths in the guard can overflow before the comparison.
 sed 's/prefix >= maxPathLen-name/prefix + 1 + name > maxPathLen/' path_length.go > "$scratch/path_length.go"
@@ -45,87 +92,280 @@ if cmp -s path_length.go "$scratch/path_length.go"; then
     echo "Could not replace the path length guard" >&2
     exit 1
 fi
-overflow_line=$(awk '/prefix >= maxPathLen-name/ {print NR}' path_length.go)
+overflow_line=$(line_of path_length.go 'prefix >= maxPathLen-name')
 
 # Adding the write size before checking the limit can overflow the offset.
 sed 's/size > maxMemoryLen-start/start + size > maxMemoryLen/' memory_range.go > "$scratch/memory_range.go"
-write_end_line=$(awk '/if size > maxMemoryLen-start/ {print NR}' memory_range.go)
+write_end_line=$(line_of memory_range.go 'if size > maxMemoryLen-start')
 
-# Corrupting the payload with the correct count must still fail the read proof.
+# A correct count cannot excuse a corrupted read or write payload.
 mkdir "$scratch/payload"
 sed '/n = copy(p, remaining)/a\
     if n > 0 { p[0] = 0 }
+/copy(dest, p)/a\
+    if len(dest) > 0 { dest[0] = 0 }
 ' memory_range.go > "$scratch/payload/memory_range.go"
-read_payload_line=$(awk '/assert forall i int :: 0 <= i .*p\[i\] == data\[off\+i\]/ {print NR}' \
-    "$scratch/payload/memory_range.go")
+read_payload_line=$(line_of "$scratch/payload/memory_range.go" 'assert forall i int :: 0 <= i && i < n ==> p[i] == data[off+i]')
+write_payload_line=$(line_of "$scratch/payload/memory_range.go" 'dest[i] == p[i]')
 
-# Confusing read access with write access must fail at the synchronized write.
-sed 's/if !f.writable {/if !f.readable {/' memory_stream.go > "$scratch/memory_stream.go"
-write_line=$(awk '/n, err = f.writeAt/ {print NR}' memory_stream.go)
+# A short memory read leaves the unfilled part of the destination alone.
+mkdir "$scratch/tail"
+sed '/n = copy(p, remaining)/a\
+    if n < len(p) { p[n] = 0 }
+' memory_range.go > "$scratch/tail/memory_range.go"
+tail_line=$(line_of "$scratch/tail/memory_range.go" 'p[n] = 0')
+tail_bound=$(line_of memory_range.go 'ensures unfolding buffer(p) in forall')
+
+# A write past EOF must clear every byte exposed by reslicing.
+mkdir "$scratch/gap"
+sed 's/gap\[i\] = 0/gap[i] = 1/' memory_range.go > "$scratch/gap/memory_range.go"
+gap_line=$(line_of "$scratch/gap/memory_range.go" 'gap[i] = 1')
+gap_bound=$(line_of memory_range.go 'j < cleared ==> gap[j] == 0')
+
+# Refusing an extension cannot reset a nonzero cursor left past EOF by truncation.
+sed '/^func (f \*memoryFile) writeAt(/,/^}/ { /if !ok {/a\
+    f.offset = 0
+}' memory_data.go > "$scratch/memory_data.go"
+write_refusal_bound=$(line_of memory_data.go 'ensures err != nil ==> n == 0 && f.offset')
+write_refusal_line=$(line_of "$scratch/memory_data.go" '    f.offset = 0')
+
+# The updated slice must reach the shared node before the writer unlocks.
+mkdir "$scratch/publish"
+sed 's/node.data = data$/node.data = data[:0]/' memory_data.go > "$scratch/publish/memory_data.go"
+publish_line=$(line_of "$scratch/publish/memory_data.go" 'node.data = data[:0]')
+publish_bound=$(line_of memory_data.go 'assert len(node.data) == (end')
+
+# A read must advance by its count. A write needs write access.
+sed 's/f.offset += n/f.offset += 0/
+     s/if !f.writable {/if !f.readable {/' memory_stream.go > "$scratch/memory_stream.go"
+cursor_line=$(line_of "$scratch/memory_stream.go" 'f.offset += 0')
+cursor_bound=$(line_of memory_stream.go 'ensures (unfolding f.fileState(read, write) in f.offset)')
+write_line=$(line_of memory_stream.go 'n, err = f.writeAt')
 
 # The client needs the public read-count bound to form the payload slice.
 sed 's/ensures 0 <= n \&\& n <= len(p)$/ensures 0 <= n/' core.go > "$scratch/core.go"
-payload_line=$(awk '/assert n <= len\(p\)/ {print NR}' verification/memory.gobra)
+payload_line=$(line_of verification/memory.gobra 'assert n <= len(p)')
 
 # Returning after a read error must still discharge the close obligation.
 sed 's/_ = f.Close(true, false)/if readErr != nil { return }; _ = f.Close(true, false)/' \
     verification/memory.gobra > "$scratch/memory.gobra"
-close_line=$(awk '/^ensures f.fileState\(false, false\)/ {print NR}' verification/memory.gobra)
-close_call_line=$(awk '/_ = f.Close\(true, false\)/ {print NR}' verification/memory.gobra)
+close_line=$(line_of verification/memory.gobra 'ensures f.fileState(false, false)')
+close_call_line=$(line_of verification/memory.gobra '_ = f.Close(true, false)')
 
 # Directory acquisition must hand off a cursor on success.
 mkdir "$scratch/handoff"
 sed '/^func (v \*memoryFS) OpenDir(/,/^}/s/return d, nil/return nil, nil/' \
     memory_dir.go > "$scratch/handoff/memory_dir.go"
-handoff_bound_line=$(awk '/^\/\/ @ ensures err == nil ==> d != nil/ {print NR}' memory_dir.go)
-handoff_line=$(awk '/return d, nil/ {print NR}' memory_dir.go)
+handoff_bound_line=$(line_of memory_dir.go '// @ ensures err == nil ==> d != nil')
+handoff_line=$(line_of memory_dir.go 'return d, nil')
 
-# A two-index slice allows the caller to overwrite entries in the next batch.
+# A two-index slice can transfer unused capacity with a whole snapshot.
 sed 's/d.entries\[:n:n\]/d.entries[:n]/' memory_dir.go > "$scratch/memory_dir.go"
-batch_bound_line=$(awk '/^\/\/ @ ensures cap\(entries\) == len\(entries\)/ {print NR}' memory_dir.go)
-batch_line=$(awk '/batch := d.entries/ {print NR}' memory_dir.go)
+batch_bound_line=$(line_of memory_dir.go '// @ ensures cap(entries) == len(entries)')
+batch_line=$(line_of memory_dir.go 'batch := d.entries')
 
 # A batch can preserve every name while corrupting snapshot metadata.
 mkdir "$scratch/entry"
 sed '/batch := d.entries/a\
-    // @ unfold ownedEntry(\&batch[0])\
-    batch[0].Info.ModeKnown = false\
-    // @ fold ownedEntry(\&batch[0])
+    if len(batch) > 0 {\
+        // @ unfold ownedEntry(\&batch[0])\
+        batch[0].Info.ModeKnown = false\
+        // @ fold ownedEntry(\&batch[0])\
+    }
 ' memory_dir.go > "$scratch/entry/memory_dir.go"
-entry_bound_line=$(awk '/^\/\/ @ ensures unfolding entryBuffer\(entries\)/ {print NR}' memory_dir.go)
-entry_line=$(awk '/batch\[0\]\.Info\.ModeKnown = false/ {print NR}' "$scratch/entry/memory_dir.go")
+entry_bound_line=$(line_of memory_dir.go '// @ ensures unfolding entryBuffer(entries)')
+entry_line=$(line_of "$scratch/entry/memory_dir.go" 'batch[0].Info.ModeKnown = false')
 
-verify_memory_and_values() {
+# A scoped root lookup needs the relative operand ".", even for virtual "/".
+sed 's@return "\."@return "/"@' local_policy_linux.go > "$scratch/local_policy_linux.go"
+local_root_bound_line=$(line_of local_policy_linux.go '// @ ensures p.value ==')
+local_root_line=$(line_of local_policy_linux.go 'return "."')
+
+# An accepted chunk can fill the entire entries slice. Writing one slot
+# beyond it must fail even when the caller supplies a large directory limit.
+sed 's/entries\[n\] = entry/entries[len(entries)] = entry/' local_handles_linux.go > "$scratch/local_handles_linux.go"
+local_index_line=$(line_of local_handles_linux.go 'entries[n] = entry')
+
+# Interface equality can panic for two errors of the same uncomparable type.
+sed 's/return comparableError(a) \&\& comparableError(b) \&\& a == b/return a == b/' op_error.go > "$scratch/op_error.go"
+comparison_line=$(line_of "$scratch/op_error.go" 'return a == b')
+
+# Omitting a field slot must fail for an OpError with all seven fields present.
+mkdir "$scratch/fields"
+sed 's/make(\[\]string, 7)/make([]string, 6)/' op_error.go > "$scratch/fields/op_error.go"
+field_line=$(line_of op_error.go 'parts[n] = fmt.Sprint(e.Err)')
+
+# A custom As method can report success and leave its target nil.
+sed 's/errors.As(err, \&pe) \&\& pe != nil/errors.As(err, \&pe)/' local_errors_linux.go > "$scratch/local_errors_linux.go"
+as_line=$(line_of local_errors_linux.go 'if errors.As')
+
+# Ignoring separator bytes can overflow the final Join even when all fields fit.
+mkdir "$scratch/diagnostic"
+sed 's/separators := (len(parts) - 1) \* len(diagnosticSeparator)/separators := 0/' op_error.go > "$scratch/diagnostic/op_error.go"
+join_line=$(line_of op_error.go 'assert diagnosticBytes(parts, len(parts))')
+
+# The native open callback is allowed to return a missing descriptor.
+sed 's/cause == nil \&\& fd == nil/false/' native_linux.go > "$scratch/native_linux.go"
+missing_fd_line=$(line_of native_linux.go 'if cause == nil && fd == nil')
+missing_fd_contract=$(line_of native_linux.go 'ensures (err == nil) == (result != nil)')
+
+# A PATH_MAX-byte operand leaves no room for the terminating NUL.
+mkdir "$scratch/operand"
+sed 's/len(name) >= syscall.PathMax/len(name) > syscall.PathMax/' native_linux.go > "$scratch/operand/native_linux.go"
+operand_line=$(line_of native_linux.go 'return rawLinuxOpenat2')
+
+# A failed Read must also supply a count the caller can safely slice with.
+sed '/^func (f \*localFile) Read(/,/^}/s/return 0, failure/return n, failure/' local_stream_linux.go > "$scratch/local_stream_linux.go"
+read_count_line=$(line_of local_stream_linux.go 'func (f *localFile) Read(')
+read_count_bound=$(line_of local_stream_linux.go '// @ ensures 0 <= n && n <= len(p)' exact)
+
+# A failed exact rendering must reach the caller even for a valid Name.
+sed '/^func (n Name) Display(/,/^}/ { /if !ok {/ { n; s/return "", ErrInvalidName/return "", nil/; }; }' \
+    path_encoding.go > "$scratch/path_encoding.go"
+display_bound=$(line_of path_encoding.go 'ensures err == nil ==> len(text) == strconv.ContentLen(n.component)')
+display_line=$(line_of path_encoding.go 'func (n Name) Display(')
+
+# An escape that exactly consumes the remaining budget still fits.
+mkdir "$scratch/size"
+sed 's/if width > limit-size/if width >= limit-size/' path_encoding.go > "$scratch/size/path_encoding.go"
+ascii_line=$(line_of "$scratch/size/path_encoding.go" 'if width >= limit-size')
+ascii_bound=$(line_of path_encoding.go 'ensures ok == (asciiSuffixLen')
+
+# Metadata selection also needs one byte for the syscall's terminating NUL.
+sed 's/len(name) >= syscall.PathMax/len(name) > syscall.PathMax/' \
+    local_metadata_linux.go > "$scratch/local_metadata_linux.go"
+stat_line=$(line_of local_metadata_linux.go 'st, err := localStat(')
+
+# A reported regular-file size of MaxInt64 is still representable.
+sed 's/st.Size <= math.MaxInt64 {/st.Size < math.MaxInt64 {/' local_metadata_linux.go > "$scratch/size/local_metadata_linux.go"
+size_line=$(line_of "$scratch/size/local_metadata_linux.go" 'st.Size < math.MaxInt64 {')
+size_bound=$(line_of local_metadata_linux.go 'ensures info.SizeKnown == (')
+
+# The reservation is exhausted after writing the last name.
+sed '/return Path{path.String()}, nil/i\
+    path.WriteString("/")
+' path_join.go > "$scratch/path_join.go"
+extra_byte_line=$(line_of "$scratch/path_join.go" '    path.WriteString')
+
+# Swapping a name and its separator uses exactly the reserved byte count.
+mkdir "$scratch/spelling"
+sed '/path.WriteByte/i\
+    path.WriteString(name.component)
+/path.WriteString(name.component)/d' path_join.go > "$scratch/spelling/path_join.go"
+spelling_line=$(line_of "$scratch/spelling/path_join.go" 'path.WriteByte')
+spelling_bound=$(line_of path_join.go 'invariant path.text ==')
+
+# Classification must handle empty joins and typed-nil operation boundaries.
+# Returning an in-range effect still fails if the boundary supplied a different one.
+mkdir "$scratch/classify" "$scratch/unwrap"
+sed 's/if len(causes) != 1/if len(causes) > 1/
+     s/return e.Code, e.Effect/return e.Code, EffectNone/' classify.go > "$scratch/unwrap/classify.go"
+effect_line=$(line_of "$scratch/unwrap/classify.go" 'return e.Code, EffectNone')
+effect_bound=$(line_of classify.go 'ensures typeOf(err) == type[*OpError] ==> (unfolding')
+unwrap_line=$(line_of classify.go 'err = causes[0]')
+sed 's/if e == nil || e.Effect/if e.Effect/' classify.go > "$scratch/classify/classify.go"
+nil_boundary_line=$(line_of classify.go 'if e == nil || e.Effect')
+
+verify_classifier() {
+    set -- "$@" --include verification/stubs -i grammar.go path_length.go path.go op_error.go \
+        verification/components.gobra verification/diagnostics.gobra verification/classify.gobra
+    printf 'Checking error classification (%s-bit)\n' "$width"
+    gobra "$@" classify.go
+    check_variants "$@" "$scratch/unwrap/classify.go@$unwrap_line,$effect_line" <<EOF
+classify.go:$effect_bound:Postcondition might not hold
+classify.go:$unwrap_line:Assignment might fail
+EOF
+    check_variants "$@" "$scratch/classify/classify.go@$nil_boundary_line" <<EOF
+classify.go:$nil_boundary_line:Assignment might fail
+EOF
+}
+
+verify_sources() {
     set -- "$@" --include verification/stubs -i memory_tree.go \
         open_options.go metadata.go security.go verification/security_types.gobra \
-        grammar.go path.go path_length.go verification/diagnostics.gobra \
+        grammar.go path_length.go verification/diagnostics.gobra \
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
-    gobra "$@" core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra || {
+    gobra "$@" memory_data.go path_join.go path_encoding.go path.go op_error.go \
+        core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
+        local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
+        native_linux.go local_constructor_linux.go local_view_linux.go local_handles_linux.go \
+        local_policy_linux.go local_stream_linux.go verification/local.gobra || {
         status=$?
         printf 'FAIL [%s-bit] Source proof verification failed\n' "$width" >&2
         exit "$status"
     }
     printf 'PASS [%s-bit] Source proofs verified\n' "$width"
     printf 'Checking deliberately broken variants (%s-bit)\n' "$width"
-    expect_failure "memory_dir.go:$handoff_bound_line:" "Postcondition might not hold" \
-        "$@" core.go memory_range.go memory_stream.go verification/memory.gobra "$scratch/handoff/memory_dir.go@$handoff_line"
-    expect_failure "memory_dir.go:$batch_bound_line:" "Postcondition might not hold" \
-        "$@" core.go memory_range.go memory_stream.go verification/memory.gobra "$scratch/memory_dir.go@$batch_line"
-    expect_failure "memory_dir.go:$entry_bound_line:" "Postcondition might not hold" \
-        "$@" core.go memory_range.go memory_stream.go verification/memory.gobra "$scratch/entry/memory_dir.go@$entry_line"
-    set -- "$@" memory_dir.go
-    expect_failure "memory_range.go:$write_end_line:" "Expression may cause integer overflow." \
-        "$@" core.go memory_stream.go verification/memory.gobra "$scratch/memory_range.go@$write_end_line"
-    expect_failure "memory_range.go:$read_payload_line:" "Assert might fail" \
-        "$@" core.go memory_stream.go verification/memory.gobra "$scratch/payload/memory_range.go@$read_payload_line"
-    set -- "$@" memory_range.go
-    expect_failure "memory_stream.go:$write_line:" "Precondition of call f.writeAt" \
-        "$@" core.go verification/memory.gobra "$scratch/memory_stream.go@$write_line"
-    expect_failure "memory.gobra:$payload_line:" "Assert might fail" \
-        "$@" "$scratch/core.go" memory_stream.go "verification/memory.gobra@$payload_line"
-    expect_failure "memory.gobra:$close_line:" "Postcondition might not hold" \
-        "$@" core.go memory_stream.go "$scratch/memory.gobra@$close_call_line"
+
+    # Group body-only changes by file. Each function still relies on the
+    # original contracts of the other functions, even in a shared run.
+    check_variants "$@" core.go verification/memory.gobra \
+        "$scratch/memory_data.go@$write_refusal_line" "$scratch/path_join.go@$extra_byte_line" \
+        "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
+        "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
+        "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
+memory_data.go:$write_refusal_bound:Postcondition might not hold
+path_join.go:$extra_byte_line:Precondition of call path.WriteString
+path_encoding.go:$display_bound:Postcondition might not hold
+path.go:$suffix_bound:Postcondition might not hold
+op_error.go:$comparison_line:Comparison might panic
+memory_dir.go:$handoff_bound_line:Postcondition might not hold
+memory_range.go:$write_end_line:Expression may cause integer overflow.
+memory_stream.go:$cursor_bound:Postcondition might not hold
+memory_stream.go:$write_line:Precondition of call f.writeAt
+EOF
+
+    set -- "$@" path.go memory_stream.go
+    check_variants "$@" core.go "$scratch/diagnostic/op_error.go@$join_line" \
+        "$scratch/memory_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
+        "$scratch/publish/memory_data.go@$publish_line" "$scratch/size/path_encoding.go@$ascii_line" \
+        "$scratch/memory.gobra@$close_call_line" <<EOF
+memory_data.go:$publish_bound:Assert might fail
+path_encoding.go:$ascii_bound:Postcondition might not hold
+op_error.go:$join_line:Assert might fail
+memory_dir.go:$batch_bound_line:Postcondition might not hold
+memory_range.go:$read_payload_line:Assert might fail
+memory_range.go:$write_payload_line:Assert might fail
+memory.gobra:$close_line:Postcondition might not hold
+EOF
+
+    set -- "$@" memory_data.go path_encoding.go
+    check_variants "$@" core.go verification/memory.gobra \
+        "$scratch/gap/memory_range.go@$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
+        "$scratch/fields/op_error.go@$field_line" "$scratch/entry/memory_dir.go@$entry_line" <<EOF
+memory_range.go:$gap_bound:Loop invariant might not be preserved
+path_join.go:$spelling_bound:Loop invariant might not be preserved
+op_error.go:$field_line:Assignment might fail
+memory_dir.go:$entry_bound_line:Postcondition might not hold
+EOF
+
+    # The weakened public read contract affects clients. Test it in isolation.
+    set -- "$@" op_error.go memory_dir.go
+    check_variants "$@" memory_range.go "$scratch/core.go" "verification/memory.gobra@$payload_line" <<EOF
+memory.gobra:$payload_line:Assert might fail
+EOF
+
+    set -- "$@" core.go verification/memory.gobra local.go local_open_linux.go \
+        local_constructor_linux.go local_view_linux.go verification/local.gobra
+    check_variants "$@" "$scratch/tail/memory_range.go@$tail_line" "$scratch/local_metadata_linux.go@$stat_line" \
+        "$scratch/local_errors_linux.go@$as_line" "$scratch/native_linux.go@$missing_fd_line" \
+        "$scratch/local_stream_linux.go@$read_count_line" "$scratch/local_policy_linux.go@$local_root_line" \
+        "$scratch/local_handles_linux.go@$local_index_line" <<EOF
+memory_range.go:$tail_bound:Postcondition might not hold
+local_metadata_linux.go:$stat_line:Precondition of call localStat
+local_errors_linux.go:$as_line:Assignment might fail
+native_linux.go:$missing_fd_contract:Postcondition might not hold
+local_stream_linux.go:$read_count_bound:Postcondition might not hold
+local_policy_linux.go:$local_root_bound_line:Postcondition might not hold
+local_handles_linux.go:$local_index_line:Assignment might fail.
+EOF
+    check_variants "$@" memory_range.go local_errors_linux.go local_handles_linux.go \
+        "$scratch/size/local_metadata_linux.go@$size_line" \
+        local_policy_linux.go local_stream_linux.go "$scratch/operand/native_linux.go@$operand_line" <<EOF
+local_metadata_linux.go:$size_bound:Postcondition might not hold
+native_linux.go:$operand_line:Precondition of call rawLinuxOpenat2
+EOF
 }
 
 mkdir "$scratch/math"
@@ -137,13 +377,14 @@ for width in 64 32; do
         max_int=2147483647
     fi
     # Gobra has no bundled specification for the standard math package.
-    printf 'package math\nconst MaxInt = %s\n' "$max_int" > "$scratch/math/math.gobra"
+    printf 'package math\nconst MaxInt = %s\nconst MaxInt64 = 9223372036854775807\n' "$max_int" > "$scratch/math/math.gobra"
     negative_controls_passed=0
-    verify_memory_and_values "$@"
-    expect_failure "grammar.go:$bounds_line:" "Precondition of call might not hold." \
-        "$@" -i "$scratch/grammar.go" path_length.go
-    expect_failure "path_length.go:$overflow_line:" "Expression may cause integer overflow." \
-        "$@" -i "$scratch/path_length.go"
+    verify_classifier "$@"
+    verify_sources "$@"
+    check_variants "$@" -i "$scratch/grammar.go" "$scratch/path_length.go" <<EOF
+grammar.go:$bounds_line:Precondition of call might not hold.
+path_length.go:$overflow_line:Expression may cause integer overflow.
+EOF
     printf 'PASS [%s-bit] All %s negative controls rejected as expected\n' \
         "$width" "$negative_controls_passed"
 done

@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -330,7 +331,9 @@ func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
 }
 
 func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
-	first, busy, last := new(memoryNode), new(memoryNode), new(memoryNode)
+	first := &memoryNode{kind: KindFile}
+	busy := &memoryNode{kind: KindFile}
+	last := &memoryNode{kind: KindFile}
 	snapshot := []memoryDirEntry{{node: first}, {node: busy}, {node: last}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -385,6 +388,9 @@ func memoryFixture() *memoryFS {
 func TestMemoryDirectoryEntryKinds(t *testing.T) {
 	ctx := context.Background()
 	v := memoryFixture()
+	if f, err := v.Open(ctx, MustPath("/fifo"), OpenOptions{}); f != nil || err != ErrNotSupported {
+		t.Fatalf("ordinary FIFO open = %v, %v", f, err)
+	}
 	d, err := v.OpenDir(ctx, Root())
 	if err != nil {
 		t.Fatal(err)
@@ -412,7 +418,32 @@ func TestMemoryDirectoryEntryKinds(t *testing.T) {
 	}
 }
 
-func TestMemoryCanceledCursorReleasesSnapshot(t *testing.T) {
+func TestMemoryDirectoryBatchStorage(t *testing.T) {
+	ctx := context.Background()
+	for _, limits := range [][]int{{1, 1, 1}, {1, 0}, {0}, {3}, {4}} {
+		snapshot := []Entry{{Name: MustName("a")}, {Name: MustName("b")}, {Name: MustName("c")}}
+		d := &memoryDir{entries: snapshot}
+		offset := 0
+		for _, limit := range limits {
+			got, err := d.ReadDir(ctx, limit)
+			if err != nil || len(got) == 0 || cap(got) != len(got) {
+				t.Fatalf("ReadDir(%d) = %v, %v (cap %d)", limit, got, err, cap(got))
+			}
+			if shared := &got[0] == &snapshot[offset]; shared != (len(limits) == 1) {
+				t.Fatalf("limits %v, offset %d, shared snapshot storage = %v", limits, offset, shared)
+			}
+			offset += len(got)
+		}
+		if offset != len(snapshot) || d.entries != nil {
+			t.Fatalf("limits %v left %v after %d entries", limits, d.entries, offset)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMemoryCanceledCursorKeepsSnapshotUntilClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	v := memoryFixture()
@@ -428,11 +459,14 @@ func TestMemoryCanceledCursorReleasesSnapshot(t *testing.T) {
 	if batch, err := dir.ReadDir(ctx, 1); len(batch) != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatal(batch, err)
 	}
-	if dir.(*memoryDir).entries != nil || first[0].Name != MustName("dir") {
-		t.Fatal("canceled cursor retained the snapshot or changed a delivered entry")
+	if len(dir.(*memoryDir).entries) == 0 || first[0].Name != MustName("dir") {
+		t.Fatal("canceled cursor lost the snapshot or changed a delivered entry")
 	}
 	if err := dir.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if dir.(*memoryDir).entries != nil {
+		t.Fatal("closed cursor retained the snapshot")
 	}
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
@@ -582,7 +616,7 @@ func checkMemoryLookup(t *testing.T, s string, exclusive bool) {
 		}
 	}
 	info, err := v.Lstat(ctx, p)
-	if err != statErr || exists && info.Kind != kind {
+	if err != statErr || info.Kind != kind {
 		t.Fatal(s, info, err, statErr)
 	}
 	dirErr, openErr = statErr, statErr
@@ -818,8 +852,43 @@ func FuzzMemoryWriteEnd(f *testing.F) {
 	})
 }
 
+func TestMemoryWriteGrowth(t *testing.T) {
+	for _, tc := range []struct {
+		capacity, start int
+		want            string
+	}{
+		{3, 1, "axyz"},           // Replace a suffix while growing.
+		{3, 3, "abcxyz"},         // Append into new storage.
+		{8, 3, "abcxyz"},         // Append within capacity.
+		{8, 5, "abc\x00\x00xyz"}, // Clear a gap in reused storage.
+		{4, 5, "abc\x00\x00xyz"}, // Clear a gap after reallocation.
+	} {
+		backing := []byte("abcdefgh")
+		data := backing[:3:tc.capacity]
+		payload := []byte("xyz")
+		got, end, ok := writeMemory(data, payload, tc.start)
+		if !ok || end != len(tc.want) || string(got) != tc.want {
+			t.Fatalf("capacity %d, start %d: got %q, %d, %t, want %q", tc.capacity, tc.start, got, end, ok, tc.want)
+		}
+		payload[0] = '!'
+		if string(got) != tc.want {
+			t.Fatal("write retained the caller's buffer")
+		}
+	}
+}
+
+func TestUnrepresentableMemorySnapshot(t *testing.T) {
+	if entries, ok := allocateSlice[Entry](math.MaxInt); ok || entries != nil {
+		t.Fatal("unexpectedly allocated an unrepresentable snapshot")
+	}
+}
+
 func TestMemoryOverflowRefusal(t *testing.T) {
 	checkMemoryOverflowRefusal(t, math.MaxInt, []byte{7})
+	if strconv.IntSize == 64 {
+		// The sum fits in int but the backing allocation exceeds maxAlloc.
+		checkMemoryOverflowRefusal(t, math.MaxInt-1, []byte{7})
+	}
 }
 
 func checkMemoryOverflowRefusal(t *testing.T, start int, data []byte) {

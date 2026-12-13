@@ -44,6 +44,10 @@ func navigationClient() {
     rootBase, rootHasBase := root.Base()
     assert !zeroHasBase && !rootHasBase
     assert zeroBase == Name{} && rootBase == Name{}
+    suffix, ok, err := root.RelativeTo(zero)
+    assert suffix == nil && !ok && err != nil
+    suffix, ok, err = zero.RelativeTo(root)
+    assert suffix == nil && !ok && err != nil
 }
 
 // Compose the public parse, append and navigation contracts.
@@ -56,12 +60,12 @@ func childClient(s string) {
 
     root := Root()
     child, appendErr := root.Child(name)
-    assert appendErr == nil
+    if appendErr != nil { assert child == Path{}; return }
     spelling := child.String()
     assert spelling == "/" + s
 
-    relative, ok := child.RelativeTo(root)
-    assert ok && relative != nil
+    relative, ok, err := child.RelativeTo(root)
+    assert ok && ((err == nil) == (relative != nil))
 }
 
 requires 1 < len(s) && len(s) <= maxPathLen
@@ -70,7 +74,8 @@ requires separatorCount(s[1:], 0) == 0
 func singleComponentClient(s string) {
     p := MustPath(s)
     root := Root()
-    names, ok := p.RelativeTo(root)
+    names, ok, err := p.RelativeTo(root)
+    if err != nil { assert ok && names == nil; return }
     assert ok && len(names) == 1
     spelling := names[0].String()
     assert spelling == s[1:]
@@ -84,7 +89,8 @@ requires separatorCount(s[len(baseSpelling)+1:], 0) == 1
 func twoComponentClient(s string, baseSpelling string) {
     p := MustPath(s)
     base := MustPath(baseSpelling)
-    names, ok := p.RelativeTo(base)
+    names, ok, err := p.RelativeTo(base)
+    if err != nil { assert ok && names == nil; return }
     assert ok && len(names) == 2
 
     ghost suffix := s[len(baseSpelling)+1:]
@@ -100,8 +106,8 @@ func twoComponentClient(s string, baseSpelling string) {
 // Callers can keep and edit a component slice after another call.
 requires len(p.value) <= maxPathLen
 func componentClient(p Path) {
-    first := p.Components()
-    second := p.Components()
+    first, _ := p.Components()
+    second, _ := p.Components()
     if first != nil && second != nil {
         assert len(first) == len(second)
         saved := second[0]

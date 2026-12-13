@@ -21,19 +21,54 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      # Go 1.27 includes the fuzztime deadline fix (golang/go#75804).
-      goCurrent = system: nixpkgs.legacyPackages.${system}.go_1_27;
+      # Drop this override once the pinned nixpkgs includes Go 1.27.5.
+      goCurrent =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          go = pkgs.go_1_27;
+          version = "1.27.5";
+        in
+        if pkgs.lib.versionAtLeast go.version version then
+          go
+        else
+          go.overrideAttrs {
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://go.dev/dl/go${version}.src.tar.gz";
+              hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+            };
+          };
       go122 = system: nixpkgs-go122.legacyPackages.${system}.go_1_22;
-      goEnv = {
+      # A pinned module proxy lets both toolchains build offline in the sandbox.
+      moduleProxy =
+        system:
+        (nixpkgs.legacyPackages.${system}.buildGoModule {
+          name = "gofs-dependencies";
+          src = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.unions [
+              ./go.mod
+              ./go.sum
+            ];
+          };
+          proxyVendor = true;
+          # Include the full graph for module commands in the offline shell.
+          modPostBuild = "go mod download all";
+          vendorHash = "sha256-eTXhre4CgYdCnq8x2EsBIaXrG2jhn551fhSY3ct9HcA=";
+        }).goModules;
+      goEnv = system: {
         GOTOOLCHAIN = "local";
-        GOPROXY = "off";
+        GOPROXY = "file://${moduleProxy system}";
         GOSUMDB = "off";
         GOFLAGS = "-mod=readonly";
         GOWORK = "off";
       };
-      goEnvArgs = nixpkgs.lib.escapeShellArgs (
-        nixpkgs.lib.mapAttrsToList (key: value: "${key}=${value}") goEnv
-      );
+      goEnvArgs =
+        system:
+        nixpkgs.lib.escapeShellArgs (
+          nixpkgs.lib.mapAttrsToList (key: value: "${key}=${value}") (goEnv system)
+        );
     in
     {
       checks = eachSystem (
@@ -44,10 +79,11 @@
             go:
             pkgs.runCommand "gofs-go-${go.version}-check"
               (
-                goEnv
+                goEnv system
                 // {
                   nativeBuildInputs = [
                     go
+                    pkgs.acl
                     pkgs.stdenv.cc
                   ];
                   src = pkgs.lib.cleanSource ./.;
@@ -65,7 +101,7 @@
           goHook = name: command: {
             inherit name;
             enable = true;
-            entry = "${pkgs.coreutils}/bin/env ${goEnvArgs} ${goCurrent system}/bin/go ${command} ./...";
+            entry = "${pkgs.coreutils}/bin/env ${goEnvArgs system} ${goCurrent system}/bin/go ${command} ./...";
             files = "(\\.go$|^go\\.(mod|sum)$)";
             pass_filenames = false;
             require_serial = true;
@@ -144,10 +180,14 @@
           shellFor =
             go:
             pkgs.mkShell (
-              goEnv
+              goEnv system
               // {
                 packages = [
                   go
+                  pkgs.acl
+                  pkgs.btrfs-progs
+                  pkgs.e2fsprogs
+                  pkgs.xfsprogs
                   pkgs.gopls
                   gobra
                   pkgs.govulncheck

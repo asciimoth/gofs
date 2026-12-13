@@ -1,0 +1,101 @@
+package gofs
+
+import "os"
+import "context"
+import "io"
+import "math"
+import "syscall"
+import "golang.org/x/sys/unix"
+
+pred (f *localFile) fileState(read, write bool) {
+    acc(f) && read == (f.file != nil && f.read) && write == (f.file != nil && f.write) &&
+        (f.file != nil) == (read || write) && ErrClosed != nil && ErrPermission != nil && isComparable(io.EOF)
+}
+
+(*localFile) implements File {}
+
+// The separate classifier proof checks these bodies on stable error chains.
+ensures code == nil || isComparable(code)
+ensures effect <= EffectApplied
+func Classify(err error) (code error, effect Effect)
+func singleCause(err error) error
+
+// Lookup flags are opaque. Each Go build checks the constant fits the syscall argument.
+var linuxSubFlags uint64
+var linuxProbeFlags uint64
+var linuxReadDirFlags uint64
+var linuxLstatFlags uint64
+requires dir != nil && 0 < len(name) && len(name) < syscall.PathMax
+func rawLinuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error)
+
+ghost
+decreases
+pure func localSentinels() bool {
+    return isComparable(os.ErrPermission) && isComparable(os.ErrNotExist) &&
+        ErrInvalidPath != nil && ErrClosed != nil && ErrPermission != nil &&
+        ErrInvalidOptions != nil && isComparable(ErrInvalidOptions) &&
+        io.EOF != nil && isComparable(io.EOF) && ErrIsDir != nil && ErrExist != nil &&
+        isComparable(ErrClosed) && ErrClosed != io.EOF && ErrInvalidOptions != io.EOF && isComparable(ErrConflict) && ErrNotSupported != nil && isComparable(ErrNotSupported)
+}
+
+pred rootSlot(v *localFS) { acc(&v.root) }
+pred (v *localFS) viewState() { v != nil && v.mu.LockP(rootSlot{v}) && localSentinels() }
+pred (d *localDir) dirState(closed bool) {
+    acc(d) && acc(d.pending) && len(d.pending) <= localDirBatchLimit &&
+        closed == (d.file == nil) && (closed ==> d.pending == nil) && localSentinels()
+}
+
+(*localFS) implements FS {}
+(*localDir) implements Dir {}
+
+// The Go package and standard library initialize these sentinels before use.
+ghost
+ensures localSentinels()
+decreases
+func establishLocalSentinels()
+
+requires entryBuffer(prefix) && 0 < chunk && chunk <= localDirBatchLimit
+ensures err == nil ==> len(entries) == len(prefix) + chunk && len(entries) <= math.MaxInt
+ensures err == nil ==> forall i int :: { &entries[i] } 0 <= i && i < len(prefix) ==> ownedEntry(&entries[i])
+ensures err == nil ==> forall i int :: { &entries[i] } len(prefix) <= i && i < len(entries) ==> acc(&entries[i])
+ensures err != nil ==> entryBuffer(entries) && len(entries) == len(prefix)
+func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) (entries []Entry, err error)
+
+func doneReady(done context.Signal) bool
+requires dir != nil
+func linuxDup(dir *os.File) (fd *os.File, err error)
+
+func streamFlags(o OpenOptions) localStreamFlags
+
+requires f != nil
+func linuxSetBlocking(f *os.File) error
+
+func linuxWrongType() syscall.Errno
+
+// A Go string length fits in int on the target architecture.
+ghost
+ensures len(s) <= maxPathLen
+decreases
+func goStringLength(s string)
+
+// fs.FileMode is a defined uint32 type.
+ghost
+ensures 0 <= mode && mode <= 0xffffffff
+decreases
+func goFileModeBounds(mode Mode)
+
+// The raw statx/fstat adapters return the kernel record, including an
+// unsigned size. An empty operand selects the descriptor.
+requires fd != nil && len(name) < syscall.PathMax
+ensures 0 <= st.Size
+func localStat(fd *os.File, name string) (st unix.Statx_t, err error)
+
+func localAuthority() string
+
+// Gobra models bitwise operators as uninterpreted functions. Go's bitwise
+// AND and OR on two uint32 operands always produce another uint32.
+ghost
+ensures forall a, b uint32 :: { a & b } 0 <= a && a <= 0xffffffff && 0 <= b && b <= 0xffffffff ==> 0 <= (a & b) && (a & b) <= 0xffffffff
+ensures forall a, b Mode :: { a | b } 0 <= a && a <= 0xffffffff && 0 <= b && b <= 0xffffffff ==> 0 <= (a | b) && (a | b) <= 0xffffffff
+decreases
+func uint32BitBounds()

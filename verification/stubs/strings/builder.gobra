@@ -1,0 +1,17 @@
+package strings
+
+// Track exact contents and the unused bytes from a fresh builder's reservation.
+type Builder struct { ghost text string; ghost remaining integer }
+
+requires acc(b) && len(s) <= b.remaining
+ensures acc(b) && b.remaining == old(b.remaining) - len(s) && b.text == (old(b.text) == "" ? s : old(b.text) + s)
+func (b *Builder) WriteString(s string) (int, error)
+
+// Join and Child use WriteByte only for the path separator.
+requires acc(b) && c == '/' && 1 <= b.remaining
+ensures acc(b) && b.remaining == old(b.remaining) - 1 && b.text == (old(b.text) == "" ? "/" : old(b.text) + "/")
+func (b *Builder) WriteByte(c byte) error
+
+requires acc(b) && b.remaining == 0
+ensures s == old(b.text)
+func (b *Builder) String() (s string)

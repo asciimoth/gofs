@@ -1,0 +1,50 @@
+package gofs
+
+// @ requires len(root) <= maxPathLen
+// @ ensures err == nil ==> canonicalPath(root) || (len(root) > 2 && byteIs(root, len(root)-1, '/') && canonicalPath(root[:len(root)-1]))
+// @ ensures err != nil ==> view == nil
+// @ ensures err == nil ==> view != nil && view.viewState()
+
+// OpenLocal binds an absolute Linux directory. It accepts one trailing slash
+// on an otherwise canonical path. It rejects symlinks in the host path and
+// returns a view that owns a directory descriptor.
+// Linux 5.6 or newer with scoped openat2 is required.
+//
+// The view restricts path traversal and trusts the host filesystem. A
+// mount beneath root is reachable, and a hard link can name a file that
+// also has names outside root. A faulty filesystem can defeat confinement.
+//
+// The filesystem must honor the Linux operations used by each call.
+// Streams require regular files and independent open descriptions. Linux
+// prefers OPENAT2_REGULAR, then reopening a pinned file through procfs.
+// When both are unavailable, it checks the type before and after a scoped
+// nonblocking open. A replacement regular file can be selected. A substituted
+// FIFO or device can briefly open and cause side effects before rejection.
+// Prevent such substitutions if even opening a special file is unacceptable.
+//
+// Creating a file requires atomic O_CREAT|O_EXCL and any requested access
+// restrictions at insertion. Append needs O_APPEND placement at EOF.
+// Coherent needs live visibility of completed writes and truncations across
+// participating handles. OpenLocal does not test these properties or filter
+// mount types.
+//
+// Create accepts nested paths under existing directories. It resolves the
+// full path from the view root at creation. A concurrent rename during the
+// syscall can move a parent outside the view before the file is created.
+// Prevent such moves when confinement at creation is required. Use [FS.Sub]
+// to target a particular directory even if it moves.
+func OpenLocal(root string, opts LocalOptions) (view FS, err error) {
+	// Keep "/" intact and reject "//" as a repeated separator.
+	name := root
+	if len(root) > 2 {
+		last := len(root) - 1
+		if root[last] == '/' {
+			name = root[:last]
+		}
+	}
+	p, err := ParsePath(name)
+	if err != nil {
+		return nil, err
+	}
+	return openLocalPath(p)
+}

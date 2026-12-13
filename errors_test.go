@@ -2,10 +2,13 @@ package gofs_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"go/scanner"
 	"io"
 	"io/fs"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,7 +16,7 @@ import (
 )
 
 var coreCodes = []error{
-	gofs.ErrInvalidPath, gofs.ErrInvalidName, gofs.ErrInvalidLink, gofs.ErrInvalidOptions,
+	gofs.ErrInvalidPath, gofs.ErrInvalidName, gofs.ErrNameTooLong, gofs.ErrInvalidLink, gofs.ErrInvalidOptions,
 	gofs.ErrNotExist, gofs.ErrExist, gofs.ErrNotDir, gofs.ErrIsDir, gofs.ErrNotEmpty,
 	gofs.ErrNotSymlink, gofs.ErrSameFile, gofs.ErrSymlink, gofs.ErrSymlinkLoop, gofs.ErrEscape,
 	gofs.ErrPermission, gofs.ErrNotSupported, gofs.ErrCrossDevice, gofs.ErrConflict,
@@ -28,6 +31,59 @@ func (lookalike) Is(error) bool { return true }
 type extensionError struct{ payload any }
 
 func (extensionError) Error() string { return "extension error" }
+
+func TestNonComparableCause(t *testing.T) {
+	cause := scanner.ErrorList{&scanner.Error{Msg: "invalid token"}}
+	err := &gofs.OpError{Code: gofs.ErrInvalidOptions, Effect: gofs.EffectNone, Err: cause}
+	checkClass(t, err, gofs.ErrInvalidOptions, gofs.EffectNone)
+	if !errors.Is(err, gofs.ErrInvalidOptions) || !strings.Contains(err.Error(), cause.Error()) {
+		t.Fatal("lost code or scanner diagnostic", err)
+	}
+	checkCause := func(err error) {
+		t.Helper()
+		var got scanner.ErrorList
+		if !errors.As(err, &got) || len(got) != 1 || got[0] != cause[0] {
+			t.Fatalf("lost original scanner error in %v", err)
+		}
+	}
+	checkCause(err.Unwrap())
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(cause)
+	view := gofs.NewMemory()
+	defer view.Close()
+	_, canceled := view.Lstat(ctx, gofs.Root())
+	if !errors.Is(canceled, context.Canceled) {
+		t.Fatalf("Lstat returned %v, want cancellation", canceled)
+	}
+	checkClass(t, canceled, nil, gofs.EffectNone)
+	checkCause(canceled)
+}
+
+type emptyArrayError [0]struct{ Bytes []byte }
+
+func (emptyArrayError) Error() string { return "empty array" }
+
+// The value occupies no storage, regardless of its element count.
+type zeroSizeArrayError [1 << 30]struct{}
+
+func (zeroSizeArrayError) Error() string { return "zero-size array" }
+
+func TestZeroSizeArrayErrorComparability(t *testing.T) {
+	code := zeroSizeArrayError{}
+	e := &gofs.OpError{Code: code, Effect: gofs.EffectNone}
+	checkClass(t, e, code, gofs.EffectNone)
+}
+
+func TestEmptyArrayErrorComparability(t *testing.T) {
+	for _, code := range []error{emptyArrayError{}, extensionError{[1]any{emptyArrayError{}}}} {
+		e := &gofs.OpError{Code: code, Err: code, Effect: gofs.EffectNone}
+		checkClass(t, e, nil, gofs.EffectUnknown)
+		if e.Is(code) || e.Error() == "" {
+			t.Fatal("invalid diagnostic for non-comparable code")
+		}
+	}
+}
 
 type joined []error
 
@@ -87,7 +143,7 @@ func TestOpError(t *testing.T) {
 		Code: adapter, Effect: gofs.EffectPartial, Err: errors.Join(io.EOF, gofs.ErrNotExist),
 	}
 	msg := e.Error()
-	for _, part := range []string{e.Op, e.Path.Display(), e.NewPath.Display(), e.Component.Display(),
+	for _, part := range []string{e.Op, formatText(t, e.Path.Display), formatText(t, e.NewPath.Display), formatText(t, e.Component.Display),
 		e.Stage, adapter.Error(), e.Err.Error()} {
 		_, after, ok := strings.Cut(msg, part)
 		if !ok {
@@ -122,6 +178,23 @@ func TestOpError(t *testing.T) {
 	}
 }
 
+type formattingCause struct{ op *gofs.OpError }
+
+func (c formattingCause) Error() string {
+	c.op.Code = gofs.ErrPermission
+	return "cause"
+}
+
+func TestOpErrorCodeDuringFormatting(t *testing.T) {
+	// A cause can run caller code. Only compare it with a code that
+	// was actually printed before formatting the cause.
+	e := &gofs.OpError{}
+	e.Err = formattingCause{op: e}
+	if got := e.Error(); got != "cause" {
+		t.Fatalf("Error() = %q", got)
+	}
+}
+
 func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
 	code := gofs.ErrNotExist
 	e := &gofs.OpError{Op: "open", Path: gofs.MustPath("/a"), Code: code, Err: code}
@@ -129,11 +202,75 @@ func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
 	if got := e.Error(); got != want {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
+	distinct := errors.New(code.Error())
+	e.Err = distinct
+	if e.Error() != want || !errors.Is(e, distinct) || !errors.Is(e, code) {
+		t.Fatalf("repeated text or lost error identity: %v", e)
+	}
+	checkDiagnosticJSON(t, e, map[string]any{
+		"Op": "open", "Path": "/a", "Code": code.Error(), "Err": code.Error(), "Effect": float64(0),
+	})
 	// Distinct causes still carry their own context, even when they match the code.
 	e.Err = fmt.Errorf("lookup: %w", code)
 	if !strings.Contains(e.Error(), e.Err.Error()) || e.Unwrap() != e.Err {
 		t.Fatalf("lost wrapped cause in %q", e.Error())
 	}
+}
+
+func checkDiagnosticJSON(t *testing.T, value any, want map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("diagnostic = %s, %v, want %v", data, err, want)
+	}
+}
+
+func TestOpErrorJSON(t *testing.T) {
+	checkDiagnosticJSON(t, gofs.OpError{}, map[string]any{"Effect": float64(gofs.EffectUnknown)})
+	cause := errors.Join(errors.New("first"), errors.New("second"))
+	e := &gofs.OpError{
+		Op: "Rename", Stage: "publish", Path: gofs.MustPath("/\xff"),
+		NewPath: gofs.MustPath("/%FF"), Component: gofs.Root(),
+		Code: gofs.ErrPermission, Effect: gofs.EffectPartial, Err: cause,
+	}
+	want := map[string]any{
+		"Op": "Rename", "Stage": "publish", "Path": "/%FF", "NewPath": "/%25FF", "Component": "/",
+		"Code": gofs.ErrPermission.Error(), "Effect": float64(gofs.EffectPartial), "Err": cause.Error(),
+	}
+	checkDiagnosticJSON(t, e, want)
+	checkDiagnosticJSON(t, *e, want)
+	checkClass(t, e, gofs.ErrPermission, gofs.EffectPartial)
+	if e.Unwrap() != cause {
+		t.Fatal("encoding changed the cause")
+	}
+}
+
+func checkCanceledLookup(t *testing.T, v gofs.FS) {
+	t.Helper()
+	c, cancel := context.WithCancelCause(ctx)
+	cancel(gofs.ErrNotExist)
+	info, err := v.Lstat(c, gofs.Root())
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, gofs.ErrNotExist) || info.IsDir() || info.IsRegular() || info.IsSymlink() {
+		t.Fatalf("canceled root lookup = %+v, %v", info, err)
+	}
+	checkClass(t, err, nil, gofs.EffectNone)
+	checkDiagnosticJSON(t, err, map[string]any{
+		"Op": "Lstat", "Path": "/", "Stage": "context", "Effect": float64(gofs.EffectNone),
+		"Err": errors.Join(context.Canceled, gofs.ErrNotExist).Error(),
+	})
+	if info, err := v.Lstat(ctx, gofs.Root()); err != nil || !info.IsDir() {
+		t.Fatalf("live root lookup = %+v, %v", info, err)
+	}
+}
+
+func TestMemoryCanceledLookup(t *testing.T) {
+	v := gofs.NewMemory()
+	defer v.Close()
+	checkCanceledLookup(t, v)
 }
 
 func FuzzOpError(f *testing.F) {
@@ -170,7 +307,7 @@ func FuzzOpError(f *testing.F) {
 				p := gofs.MustPath(fmt.Sprintf("/%x", step))
 				e := &gofs.OpError{Op: "move", Stage: "publish", Path: p, NewPath: gofs.Root(), Component: p,
 					Code: want, Effect: effect, Err: err}
-				if !strings.Contains(e.Error(), p.Display()) {
+				if !strings.Contains(e.Error(), formatText(t, p.Display)) {
 					t.Fatal("missing quoted operand")
 				}
 				if e.Is(code) != (want == code) || e.Unwrap() != err {
@@ -204,6 +341,11 @@ func FuzzOpError(f *testing.F) {
 				want, effect = nil, gofs.EffectUnknown
 			}
 			checkClass(t, err, want, effect)
+		}
+		if e, ok := err.(*gofs.OpError); ok {
+			if _, err := json.Marshal(e); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }

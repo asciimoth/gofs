@@ -1,0 +1,27 @@
+package strconv
+
+import "math"
+import "unicode/utf8"
+
+// Byte length inside the quotes. An invalid UTF-8 byte takes four bytes.
+ghost
+ensures len(s) <= n && n <= 4 * len(s)
+decreases
+pure func ContentLen(s string) (n integer)
+
+ghost
+requires len(s) > 0 && w == utf8.FirstWidth(s)
+ensures ContentLen(s) == ContentLen(s[:w]) + ContentLen(s[w:])
+decreases
+func SplitFirstRune(s string, w int)
+
+// Appending to an empty buffer needs room for two quotes and the escaped
+// bytes. A nil destination gives the caller ownership of a fresh result.
+requires len(dst) == 0 && acc(dst[:cap(dst)]) && ContentLen(s) + 2 <= math.MaxInt
+ensures acc(dst[:cap(dst)]) && len(result) == ContentLen(s) + 2
+ensures dst == nil ==> acc(result)
+decreases
+func AppendQuote(dst []byte, s string) (result []byte)
+
+requires 2 <= base && base <= 36
+func FormatUint(i uint64, base int) string

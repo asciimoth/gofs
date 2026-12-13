@@ -15,8 +15,8 @@ define caller and implementer obligations. The
 acceptance criteria. The [verification plan](#verification-plan) identifies the
 first proofs and their assumptions. Each platform support claim requires
 evidence for the operation and configuration named. The
-[package overview](../ARCHITECTURE.md) lists the values and errors available
-today.
+[package overview](../ARCHITECTURE.md) describes the current API, the
+memory and Linux backends, and the checks that cover them.
 
 ## 1. Design in brief
 
@@ -31,7 +31,7 @@ what happens if another process renames a directory or replaces a file.
 
 | A caller needs to… | API and guarantee |
 | --- | --- |
-| Read a particular file or keep working in a particular directory | Pass a canonical absolute `Path` to `FS.Open` or `FS.Sub`. Each returned handle has its own lifetime. A new lookup stays within the receiving view at selection. A name change requires its parent to be within the view at the instant of change. |
+| Read a particular file or keep working in a particular directory | Pass a canonical absolute `Path` to `FS.Open` or `FS.Sub`. Each returned handle has its own lifetime. Each new path call starts from the receiving root. See the [host assumptions](#scope-of-confinement) and [concurrent rename limits](#subview-lifetime-and-confinement). |
 | Use a relative path or follow a link | Pass the helper an explicit working directory and traversal policy. Core lookup and the default helper reject traversal through links. If `/current` points at `/releases/v2`, following `/current/app` requires `FollowSymlinks`. Removing `/current` removes the link itself. |
 | Publish a complete file or make a change durable | Request the guarantee on the view or open file that owns it. Strict atomic publication can refuse. A durable manifest also requires a file barrier and a directory barrier. [Publication and durability](#syncing-file-contents-and-directory-entries) |
 
@@ -114,10 +114,11 @@ Start with a caller and the result it needs. Put traversal, sorting, streaming,
 cleanup and retry policy in the helper. If the helper cannot deliver a
 guarantee, identify the step that requires backend authority. Exclusive
 creation, for example, needs the backend to test and claim a vacant name in one
-operation. Prefer an optional primitive unless every conforming backend needs
-the behavior. A proposal to widen a backend or handle interface must include the
-observable failure of the helper-only approach and a conformance case that
-distinguishes the two.
+operation. Put ordinary operations on the view or handle that owns them.
+A backend can decline a valid request it cannot perform. Reserve extensions
+for specialized guarantees and Go interfaces whose presence guides callers
+before they try an operation. Document the use case, refusal behavior and
+conformance tests for each new method.
 
 For each new optional feature, add a row to the
 [fallback coverage table](#fallback-coverage-by-feature). Name the public
@@ -136,11 +137,17 @@ leaves the target unchanged by the call. Wrappers and canonical-path dispatch in
 `gofs` follow the same contract. Permission denial, invalid input, and
 operational failures retain their own errors.
 
+These contracts assume that the underlying system honors the operations
+it accepts. A backend validates its own requests, selects primitives with
+the required semantics and reports failures. It does not audit the
+filesystem for incorrect behavior. See [scope of confinement](#scope-of-confinement).
+
 ### Paths and names
 
 ```go
 type Path struct{ value string }
 type Name struct{ component string }
+type LinkTarget struct{ raw string }
 
 func ParsePath(s string) (Path, error)
 func MustPath(s string) Path // Caller must establish canonical spelling.
@@ -148,25 +155,39 @@ func Root() Path
 
 func (p Path) IsValid() bool
 func (p Path) String() string  // exact bytes
-func (p Path) Display() string // quoted UTF-8 for diagnostics
-func (p Path) ASCII() string   // printable ASCII with slash separators
+func (p Path) Display() (string, error) // quoted UTF-8 for diagnostics
+func (p Path) ASCII() (string, error)   // printable ASCII with slash separators
 func (p Path) IsRoot() bool
 func (p Path) Base() (Name, bool)
 func (p Path) Parent() Path
 func (p Path) Child(name Name) (Path, error)
 func (p Path) Join(names ...Name) (Path, error)
-func (p Path) Components() []Name
+func (p Path) Components() ([]Name, error)
 func (p Path) HasPrefix(prefix Path) bool
-func (p Path) RelativeTo(base Path) ([]Name, bool)
+func (p Path) RelativeTo(base Path) ([]Name, bool, error)
 
 func ParseName(s string) (Name, error)
 func MustName(s string) Name // Caller must establish a valid component.
 func (n Name) IsValid() bool
 func (n Name) String() string  // exact bytes
-func (n Name) Display() string // quoted UTF-8 for diagnostics
-func (n Name) ASCII() string   // printable ASCII
+func (n Name) Display() (string, error) // quoted UTF-8 for diagnostics
+func (n Name) ASCII() (string, error)   // printable ASCII
 func (n Name) SplitExt() (stem, ext string)
 func (n Name) Ext() string
+
+func (p Path) MarshalText() ([]byte, error)
+func (p *Path) UnmarshalText(text []byte) error
+func (n Name) MarshalText() ([]byte, error)
+func (n *Name) UnmarshalText(text []byte) error
+func (p *Path) UnmarshalJSON(data []byte) error
+func (n *Name) UnmarshalJSON(data []byte) error
+
+func NewLinkTarget(raw string) LinkTarget
+func (t LinkTarget) String() string
+func (t LinkTarget) ASCII() (string, error)
+func (t LinkTarget) MarshalText() ([]byte, error)
+func (t *LinkTarget) UnmarshalText(text []byte) error
+func (t *LinkTarget) UnmarshalJSON(data []byte) error
 ```
 
 A `Name` is one nonempty component. It may contain neither slash nor NUL and
@@ -197,22 +218,64 @@ and Go value equality use the original bytes. Two distinct path values can still
 name the same entry on a backend with case-insensitive lookup. Preserve invalid
 UTF-8 and distinct Unicode spellings exactly. An adapter that cannot represent a
 name losslessly returns `ErrInvalidName`, including during enumeration.
+A confirmed backend length limit on a path or component gives
+`ErrNameTooLong`. The virtual parser imposes no native length limit.
 Substituting a replacement character can turn two different names into one.
 [Go strings and bytes](https://go.dev/blog/strings)
 
 `String()` returns the original bytes for lookup, equality, and round trips
 through the matching parser. For a log, diagnostic, or text label, use
-`Display()`, defined as `strconv.Quote(value)`. It produces valid UTF-8 with the
-surrounding quotes, preserves printable Unicode, and escapes invalid bytes,
-control characters, and literal backslashes. A name containing byte `FF`
-displays as `"\xff"`. The four literal characters backslash, x, f, f display as
+`Display()`. On success it returns `strconv.Quote(value)`, including the
+surrounding quotes. The result is valid UTF-8. It preserves printable Unicode
+and escapes invalid bytes, control characters, and backslashes. A name
+containing byte `FF` displays as `"\xff"`. The four literal characters
+backslash, x, f, f display as
 `"\\xff"`. To recover the bytes from display text use `strconv.Unquote` before
 parsing. [Go string quoting](https://pkg.go.dev/strconv#Quote)
 
-`ASCII()` uses `url.PathEscape` on each name or path component and keeps the
+`ASCII()` encodes each component the same way as `url.PathEscape` and keeps the
 path's slash separators. It returns printable ASCII, including when the input
 contains control characters or invalid UTF-8. Use `url.PathUnescape` to
 recover the original bytes before parsing.
+
+`MarshalText` emits the same bytes as `ASCII` in a caller-owned slice.
+[Go JSON](https://pkg.go.dev/encoding/json#Marshal) uses the text methods
+for values and map keys. Byte FF encodes as `%FF` and the literal name
+`%FF` encodes as `%25FF`. `UnmarshalText` decodes once and checks the
+grammar and canonical spelling. Only literal slashes delimit components.
+Reject `/a%2Fb`, malformed escapes, unescaped non-ASCII bytes, lowercase
+escapes and unnecessary escapes. On failure leave the receiver unchanged
+and report `ErrInvalidName` or `ErrInvalidPath` as appropriate. For raw
+filesystem bytes use the parsers directly.
+
+On a zero value, `Display` and `ASCII` return an empty string and
+`MarshalText` returns nil, each with the corresponding invalid-value error.
+If the exact encoding exceeds the target string or allocation limit,
+`Display` and `ASCII` return an empty string and `ErrInvalidPath` or `ErrInvalidName`
+according to the receiver. `MarshalText` propagates the error with a nil
+slice. Each invalid UTF-8 byte expands to four bytes
+inside the quotes in `Display()`. Parser errors still return the appropriate
+wrapped sentinel when its message and the quoted operand would exceed the
+maximum string length. In that case the diagnostic uses a short marker.
+
+A `LinkTarget` holds opaque bytes. `NewLinkTarget` accepts any string,
+including empty text (the zero value), without parsing or cleaning.
+`String` returns the exact bytes. Storage and traversal impose separate
+requirements when [creating](#creating-links-for-use-in-subviews) and
+[following](#resolution-order) links. The text codec applies the same
+canonical ASCII escaping as `Path` but preserves every slash and dot
+component. For example, `.././%FF/` with a literal percent sign encodes
+as `.././%25FF/`. Invalid encodings and oversized renderings give
+`ErrInvalidLink`. Using a comparable struct allows [Go JSON map
+keys](https://pkg.go.dev/encoding/json#Marshal) to use the text codec
+even for targets containing invalid UTF-8.
+
+All three values require a JSON string. Decode the JSON string first, then
+apply the corresponding canonical text rules. In particular, decoding
+`null` into a value returns `ErrInvalidName`, `ErrInvalidPath` or
+`ErrInvalidLink` and preserves the previous value. Use a pointer field for
+an optional value. [Go JSON decoding](https://pkg.go.dev/encoding/json#Unmarshal)
+sets that field to nil on `null`.
 
 The two `IsValid` methods distinguish zero values from successfully parsed or
 constructed values.
@@ -228,16 +291,21 @@ an empty stem and extension. The stem is a string because it can be `.` or
 Both preserve the original bytes. They return a zero path and an error
 wrapping `ErrInvalidPath` for a zero receiver or `ErrInvalidName` for a zero
 name on a valid receiver. If all operands are valid but the result exceeds
-the maximum Go string length, both return a zero path and an error wrapping
-`ErrInvalidPath`.
+the maximum Go string length or the runtime rejects its reservation, both
+return a zero path and an error wrapping `ErrInvalidPath`.
 
-`Components` returns an independent slice in root-to-leaf order. Root and
-the zero path return nil. `HasPrefix` checks
+`Components` returns an independent slice in root-to-leaf order. Root returns
+`nil, nil`. A zero path returns a nil slice and an error matching
+`ErrInvalidPath`. `HasPrefix` checks
 lexical ancestry, including equality, using whole components. `RelativeTo`
 returns an independent slice of names to pass to `base.Join` to reconstruct
-the path. Equal valid paths yield a nil slice and true. A zero operand or a
-mismatched prefix yields false for both checks and a nil slice from
-`RelativeTo`. These operations compare byte spellings without filesystem I/O.
+the path. Equal valid paths yield `nil, true, nil`. A zero operand yields
+`nil, false` and an error matching `ErrInvalidPath`. A valid prefix
+mismatch yields `nil, false, nil`. If the component count requires
+more backing storage than the runtime allows in one slice, both methods return
+a nil slice and an error matching `ErrInvalidPath`. The match result from
+`RelativeTo` is still true in that case. These operations compare byte
+spellings without filesystem I/O.
 
 ### Public proof contracts
 
@@ -271,10 +339,11 @@ or error implementation behaves correctly.
 | Operation | What the caller provides | What the implementation owes |
 | --- | --- | --- |
 | `ParsePath`, `ParseName`, `MustPath`, `MustName`, `Base`, `Parent` | The parsers accept every Go byte string. `MustPath` and `MustName` require input accepted by the corresponding parser. Navigation accepts the zero value. | Success preserves the exact bytes, including invalid UTF-8. Invalid input returns the parser’s documented error. Root and zero navigation have the distinct results specified above. |
+| `MarshalText`, `UnmarshalText`, `UnmarshalJSON` | Unmarshaling borrows the text and requires exclusive access to the destination. | Return independent bytes on successful encoding. Decode exactly the canonical spelling and retain no input slice. Failure preserves the destination. |
 | `Open`, `Sub`, `OpenDir`, constructors | Borrow the input view or source under its method contract. Invalid path values and flag combinations are inputs the implementation must handle. | Success transfers one usable, independently closable object of the promised kind and rights. Failure transfers none and returns a genuine nil interface. Account for earlier effects and cleanup. `NewMemory` always supplies a live, fresh root. |
 | `File.Read(p)`, `ReadAt(file,p,off)` | Exclusive access to the elements of `p` during the call. Nil and empty slices qualify. Honor the handle’s concurrency rules. | Give back access to every element, even on error. Always return `0 <= n && n <= len(p)`. Only `p[:n]` is payload. A stream reader may use the rest of the buffer as scratch. Never retain the slice. |
 | `File.Write(p)`, `WriteAt(file,p,off)` | Read access to every element of `p` for the call. An alias may read those bytes concurrently if the handle’s own concurrency rules allow the operations. | Give back the borrow, preserve all input bytes and retain no slice. Return a bounded count on every exit and a non-nil error on a short write. Buffered implementations copy any data needed later. |
-| `Dir.ReadDir(ctx,n)` | Serial use of the cursor. Any integer is admissible at the public boundary. | `n <= 0` fails before advancing. Success returns a caller-owned snapshot of 1 through `n` entries. EOF and terminal failures return an empty batch. Previously returned batches survive later reads and close. |
+| `Dir.ReadDir(ctx,n)` | Serial use of the cursor. Any integer is admissible. | For positive limits, success transfers 1 through `n` entries and errors return none. Otherwise collect the remainder, return a non-nil slice on success and return any completed prefix on failure. Preserve the next position across cancellation whenever possible. Returned entries survive later reads and close. |
 | `Walk`, `WriteAtomic`, `WriteStreamPreferAtomic` | A visitor or source satisfying its method contract. For replay, successful opens of this source agree on the byte sequence. | Restore the caller’s permission to use its visitor/source on each exit. Release internal locks before external calls. Strict atomic write borrows its reader. The replay helper owns and closes each stream it acquires, including on early refusal. |
 | `ReadOnly`, `NewMountFS`, `NewView` | Read access to the input values and mount-table elements during construction. An input view can occur more than once. | Owning constructors acquire independent references and unwind partial acquisition. `NewView` stores a borrowed view and never takes its close responsibility. A successful mount constructor retains a private table. |
 | Single-writer and private-cursor helpers | Actual authority over the names, aliases and bytes, or exclusive use of the cursor, for the interval each helper specifies. | Use the authority only for that interval. A path check cannot manufacture it. A proof for the memory backend can model this authority explicitly. An application sharing a native tree must establish it externally. |
@@ -343,6 +412,14 @@ type FS interface {
     Open(ctx context.Context, path Path, opts OpenOptions) (File, error)
     Lstat(ctx context.Context, path Path) (Info, error)
     OpenDir(ctx context.Context, path Path) (Dir, error)
+    Mkdir(ctx context.Context, path Path, security CreateSecurity) error
+    Remove(ctx context.Context, path Path) error
+    Rename(ctx context.Context, oldPath, newPath Path, opts RenameOptions) error
+    Readlink(ctx context.Context, path Path) (LinkTarget, error)
+    CreateSymlink(ctx context.Context, path Path, target LinkTarget, opts SymlinkOptions) error
+    Chmod(ctx context.Context, path Path, mode Mode) error
+    Chown(ctx context.Context, path Path, owner, group OptionalPrincipal) error
+    SetModTime(ctx context.Context, path Path, modTime time.Time) error
     Sub(ctx context.Context, path Path) (FS, error)
     Close() error
 }
@@ -355,6 +432,8 @@ type Dir interface {
 type File interface {
     Read(p []byte) (n int, err error)
     Write(p []byte) (n int, err error)
+    Size(ctx context.Context) (int64, error)
+    Truncate(ctx context.Context, size int64) error
     Close() error
 }
 
@@ -365,8 +444,13 @@ type OpenOptions struct {
     Security CreateSecurity // An explicit creation policy requires Create.
 }
 
+type SymlinkOptions struct {
+    Security  CreateSecurity
+    Directory bool // Request a directory link on backends that distinguish link kinds.
+}
+
 type RenameOptions struct {
-    Replace bool // The zero value requires a vacant destination.
+    Replace bool // Require vacancy for a different path unless set.
 }
 
 type Entry struct {
@@ -383,17 +467,38 @@ type Info struct {
     Mode         Mode // When known, includes type bits and reported permission bits.
     ModeKnown    bool
     Owner, Group OptionalPrincipal // Each field has its own presence bit.
+    MountProtected bool // Configured mount point or protected ancestor.
 }
 
 type Kind uint8
 
 const (
-    KindFile Kind = iota
+    KindUnknown Kind = iota
+    KindFile
     KindDirectory
     KindSymlink
     KindOther
 )
+
+func (i Info) IsRegular() bool { return i.Kind == KindFile }
+func (i Info) IsDir() bool     { return i.Kind == KindDirectory }
+func (i Info) IsSymlink() bool { return i.Kind == KindSymlink }
 ```
+
+`Info{}.Kind` is `KindUnknown`. A failed `Lstat` returns zero metadata.
+Successful lookups and directory entries always identify a concrete kind.
+Use `KindOther` for a known entry outside the three named types, such as a
+FIFO. Check the error or presence result before interpreting metadata.
+The three type checks use only `Kind`. They all return false for zero
+metadata and for `KindOther`. A zero `Mode` passes `Mode.IsRegular()`
+even when `ModeKnown` is false.
+
+`SizeKnown` records whether the backend supplied a size. A generated
+file such as Linux `/proc/version` can report zero and still produce data.
+Even a regular file with an accurate size can change after observation.
+Read through EOF for complete contents. Never use `Info.Size` alone to
+skip a read, decide that copying is complete or enforce a byte limit.
+The proposed `File.Size` has a separate exact length contract.
 
 **Acquisition and ownership.** `Open`, `OpenDir`, `Sub` and constructors that
 return an error transfer a usable, independently owned object on success. On
@@ -403,34 +508,14 @@ invalid result. A caller receiving an error has nothing to close. If an open
 created a file before handle setup failed, the error must account for the
 creation. See [failure effects](#choosing-a-code-and-effect).
 
-The required methods cover stream access, metadata, directory cursors, subviews
-and lifetime. A path prefix cannot preserve the directory selected by `Sub`
-after a rename. Each supported namespace mutation has its own optional
-interface.
-
-```go
-type DirectoryMaker interface {
-    Mkdir(ctx context.Context, path Path, security CreateSecurity) error
-}
-type EntryRemover interface {
-    Remove(ctx context.Context, path Path) error
-}
-type EntryRenamer interface {
-    Rename(ctx context.Context, oldPath, newPath Path, opts RenameOptions) error
-}
-
-// Canonical-path dispatch in package gofs.
-func Mkdir(ctx context.Context, view FS, path Path, security CreateSecurity) error
-func Remove(ctx context.Context, view FS, path Path) error
-func Rename(ctx context.Context, view FS, oldPath, newPath Path, opts RenameOptions) error
-```
-
-Canonical-path functions validate their arguments and dispatch on the receiving
-view. An implemented method receives one invocation per dispatch and enforces
-the same contract when called directly. A read-only wrapper implements denied
-mutations and returns `ErrPermission`. The
-[dispatch rules](#dispatch-and-error-precedence) specify which error a caller
-sees when an interface is absent.
+Every backend implements all the methods above. Call them directly, even
+when support depends on the backend, path or open mode. For example,
+`view.Mkdir(ctx, path, security)` can succeed on a Windows view whose
+`Remove` returns `ErrNotSupported`. A read-only view denies both mutations
+with `ErrPermission`. Valid calls on a closed receiver give `ErrClosed`.
+The [error precedence rules](#dispatch-and-error-precedence) apply to
+each method. Callers need no type assertion or package dispatcher for
+ordinary operations.
 
 Quoted paths in backend examples stand for parsed `Path` values. Every core path
 operand uses the no-follow rule, including both operands of a rename. In the
@@ -448,6 +533,9 @@ in an existing directory, whether vacant or occupied.
 | `OpenDir`, `Sub` | `ErrSymlink` | `ErrNotExist` |
 | `Mkdir` | `ErrExist` | Create one directory |
 | `Remove` | Remove the link entry | `ErrNotExist` |
+| `Readlink` | Return the stored target bytes | `ErrNotExist` |
+| `CreateSymlink` | `ErrExist` | Create the link |
+| `Chmod`, `Chown`, `SetModTime` | Update the link itself or give `ErrNotSupported` | `ErrNotExist` |
 | `Rename` | Move a source link as an entry. At the destination apply `Replace`. | Missing source gives `ErrNotExist`. A missing destination is a valid slot. |
 
 `Remove` removes one entry and returns `ErrNotEmpty` for a nonempty directory.
@@ -462,8 +550,9 @@ requests on a live view, apply these root rules.
 | `Readlink`, `WriteAtomic` | `ErrNotSymlink` for reading link text. `ErrIsDir` for publishing file contents. The atomic writer consumes no input for this root refusal. |
 | `Remove`, either operand of `Rename` or `RenameAtomic` | `ErrPermission`. The root has no movable or removable parent slot. |
 
-These root refusals also apply in canonical dispatch when the optional method is
-absent and the required root probe succeeds.
+Core methods enforce these rules directly. For an absent `WriteAtomic` or
+`RenameAtomic` extension, the dispatcher applies the root refusal after a
+successful root probe.
 
 ### Creation permissions and ownership
 
@@ -504,6 +593,14 @@ type CreateSecurity struct {
     Owner, Group OptionalPrincipal
 }
 
+func WithMode(mode Mode) OptionalMode
+func WithPrincipal(id PrincipalID) OptionalPrincipal
+func (p PrincipalID) MarshalJSON() ([]byte, error)
+func (p *PrincipalID) UnmarshalJSON(data []byte) error
+func (m OptionalMode) MarshalJSON() ([]byte, error)
+func (m *OptionalMode) UnmarshalJSON(data []byte) error
+func (p OptionalPrincipal) MarshalJSON() ([]byte, error)
+func (p *OptionalPrincipal) UnmarshalJSON(data []byte) error
 func (s CreateSecurity) Validate() error
 func (s CreateSecurity) Equal(other CreateSecurity) bool
 ```
@@ -519,6 +616,38 @@ explicit `0000`. Bits outside `0777`, an unknown `Access`, or a principal ID
 with an empty authority, scheme, or ID give `ErrInvalidOptions`. Compare the
 full principal triple. IDs from another authority require an explicit mapping by
 the caller.
+
+A `PrincipalID` can contain arbitrary bytes in memory. Its JSON object
+keeps the standard `Authority`, `Scheme` and `ID` string fields. Marshaling
+fails with an error wrapping `ErrInvalidOptions` if any field contains
+invalid UTF-8, including when nested in metadata or a policy. Replacement
+characters could change the principal. This encoding check leaves the
+creation policy's validation rules unchanged.
+
+The decoder rejects invalid UTF-8 and unpaired Unicode surrogates
+in principal strings with an error matching `ErrInvalidOptions`. A valid
+surrogate pair and an explicitly encoded U+FFFD are accepted. Decode into a
+temporary value and update the destination only on success. Keep the existing
+JSON field names and Go's update rules for omitted fields. Decoding an
+`OptionalMode` or `OptionalPrincipal` updates `Set` and `Value` together
+only on success. Mode bit validation remains part of `CreateSecurity.Validate`.
+
+The serializers for `OptionalMode` and `OptionalPrincipal` retain
+the `Set` and `Value` fields. With `Set: false`, emit the zero value of the
+payload type, ignoring the stored payload even if it contains invalid
+UTF-8. A present mode `0000` still emits `Set: true`. A present principal
+uses the principal codec and its UTF-8 checks.
+
+Use `CreateSecurity{Perm: WithMode(0400)}` to request owner read access.
+`WithMode(0)` explicitly sets mode `0000`. `WithPrincipal(id)` marks an owner
+or group as present. These constructors set `Set: true` and copy the
+supplied value. A literal `OptionalMode{Value: 0400}` leaves `Set` false
+and requests no mode. The same rule applies to principal literals.
+
+To copy the ordinary permission bits, first check `info.ModeKnown`, then
+use `WithMode(info.Mode.Perm())`. The full mode of a directory includes
+type bits. Passing it directly fails validation. An unknown mode must
+remain absent unless the caller chooses an explicit policy.
 
 `CreateSecurity.Validate` checks the syntax of the request, including the
 `OwnerOnly` permission mask. `CreateSecurity.Equal` compares access and present
@@ -598,10 +727,24 @@ already-open directory handle usable under its original rights.
 | Call or condition | Contract |
 | --- | --- |
 | `dir.ReadDir(ctx, n)`, with `n > 0` | Return 1 through `n` immediate children with nil error, or zero entries with an error. A short batch can be followed by more entries. Returned entries remain valid after the next call and after close. |
-| End of directory | Return zero entries and `io.EOF`, including on subsequent valid reads. An empty directory yields EOF on its first read. |
-| Invalid limit | Return `ErrInvalidOptions` for `n <= 0` without advancing the position. |
-| Backend failure or cancellation | Report a terminal error on the read that encounters it, or immediately after delivering entries already decoded. Previously delivered batches remain usable. Further valid reads return the terminal error until close. |
+| End of directory | With a positive limit return zero entries and exact `io.EOF`. With a nonpositive limit return a non-nil empty slice and nil error. This applies to empty directories and repeated reads after exhaustion. |
+| `dir.ReadDir(ctx, n)`, with `n <= 0` | Collect every remaining child in cursor order. Clean exhaustion returns nil error. A failure returns the completed prefix and the error together. Like [Go’s directory cursor](https://pkg.go.dev/io/fs#ReadDirFile), this can use memory proportional to the remaining listing. |
+| Cancellation or deadline expiry | Before progress return the context error without advancing. With progress, return the completed entries. For a positive limit this is a short success. When collecting the remainder report the cancellation alongside the entries. Resume with a fresh context at the next undelivered entry whenever possible. |
+| Backend failure or lost position | Report a terminal error alongside the collected prefix, or on the next read after a successful positive-size batch. With no completed entries return the error immediately. Further valid reads repeat the error until close. |
 | Early exit or close | The caller closes once to release descriptors, response bodies, or buffered pages. Report close errors. Valid reads after close return `ErrClosed`, including after prior EOF or a latched failure. A caller serializes reads and close on the same handle. |
+
+Cancellation applies to one read. Keep unprocessed names, records or a
+recoverable page position on the same cursor. A successful short batch
+consumes only the entries it delivers. A cancellation error matches
+`ctx.Err()` and preserves any custom cause. Both memory and Linux allow
+resumption after cancellation, including with a different batch limit.
+
+Cancellation is terminal only if the backend cannot safely recover the next
+position. For example, a server might advance a directory cursor and lose the
+reply. Document such cases. Repeat the error on the next valid read even with
+a fresh context. Never silently skip a batch or restart the listing by path.
+EOF and previously reported terminal errors take precedence over a new
+cancellation.
 
 Core enumeration has **no ordering guarantee**. For an unchanged directory, a
 scan to EOF returns each immediate child exactly once and omits `.` and `..`.
@@ -613,9 +756,15 @@ no cross-batch snapshot.
 A shared cursor can buffer unused native or remote entries, enforce batch
 limits, remember terminal errors and release the backing cursor on close. For a
 reproducible listing, `gofs.ReadDir` drains and closes the handle, then sorts by
-original name bytes in ascending Go string order. A read or close failure
-returns a nil slice and the error. Raw scans from the in-memory implementation
-also guarantee this order. [Directory API precedents](#directory-api-precedents)
+original name bytes in ascending Go string order. On cancellation or read
+failure return the collected entries in sorted order with the error. A close
+failure alone returns the full sorted listing with the cleanup error. Preserve
+both causes if both steps fail. An acquisition failure returns a nil slice.
+Both this helper and a nonpositive cursor read return a non-nil slice
+on empty success. It encodes as `[]` in JSON.
+Treat results with an error as incomplete for decisions such as recursive
+deletion. Raw scans from the in-memory implementation also guarantee this
+order. [Directory API precedents](#directory-api-precedents)
 
 ### Opening, writing, and closing
 
@@ -623,8 +772,16 @@ Callers that can accept an alternative opening or writing procedure can use the
 [portable helpers](#copying-opening-and-overwriting-regular-files) or the
 [single-writer operations](#operations-with-a-single-writer).
 
-- Set at least one of `Read` or `Write`. `Exclusive` requires `Create`.
-  `Truncate` and `Append` each require `Write` and are mutually exclusive.
+- Default to reading when `Write` is false. `OpenOptions{}` reads an existing
+  file. `Create` alone can create a file and returns a read-only handle.
+  `Write` alone grants write-only access. Set both flags for read/write.
+  `Exclusive` requires `Create`.
+  `Truncate` and `Append` each require `Write`. Together they empty an existing
+  file once at open and place each later write at the then-current end,
+  including after writes through other handles. This gives no exclusivity
+  between opening and writing. A backend unable to combine these guarantees
+  returns `ErrNotSupported` before creation or truncation. Later
+  `File.Truncate` calls have their own support check.
   Invalid combinations return `ErrInvalidOptions`.
 - `Create` can create only the final file. With `Exclusive`, the check and
   creation are indivisible and reserve the slot before `Open` returns, even when
@@ -633,22 +790,35 @@ Callers that can accept an alternative opening or writing procedure can use the
   atomically returns `ErrNotSupported`.
 - Opening a directory as a stream gives `ErrIsDir`, except that exclusive
   creation reports the occupied slot as `ErrExist`. Truncation applies to
-  regular files. In append mode each write appends at the end. Optional handle
+  regular files. In append mode each write appends at the end. All handle
   methods must preserve that mode. A read-only view rejects `Write` or `Create`
   at open time with `ErrPermission`, including `Read + Create`.
-- With `RegularOnly`, check the kind of the object actually selected by the
-  open. A directory gives `ErrIsDir` and a special file gives `ErrNotSupported`,
+- Clearing `RegularOnly` permits a backend to offer special-file streams.
+  Memory and Linux accept only regular files. With `RegularOnly`, check
+  the kind of the object actually selected by the open. A directory gives
+  `ErrIsDir` and a special file gives `ErrNotSupported`,
   subject to the occupied-slot rule for exclusive creation. A prior `Lstat` can
-  see a different object and cannot implement this flag. Backends unable to
-  enforce it return `ErrNotSupported` before mutation.
-- Each successful non-append regular-file open starts its own stream cursor at
-  byte zero, including a read-only open and an open with truncation. Reading or
-  seeking on one independent open leaves the other cursor in place. An existing
-  file opened for writing without truncation keeps its contents until a write or
-  resize. A close with neither preserves those contents. In append mode the
-  portable positioning guarantee applies to writes. A caller needing a
-  particular initial read position uses a separate read handle or a successful
-  explicit seek.
+  see a different object and cannot implement this flag alone. The same
+  kind check applies to `Truncate` and `Coherent`. A backend unable to verify
+  the selected object returns `ErrNotSupported` before creation or truncation.
+  A [native open](#native-regular-file-opens) can briefly acquire a special
+  file substituted by another actor. The backend must never return it or use
+  it for reads, writes or truncation.
+- Each regular-file open starts its own cursor at byte zero. With
+  `Read + Write + Append`, an immediate read starts at the beginning, and
+  each write goes to the current end regardless of earlier reads or seeks.
+  Sequential reads and writes share one cursor. After a successful nonempty
+  append it points just past the appended bytes. On an unchanged file the
+  next read with a nonempty buffer gives `io.EOF`. If another coherent
+  handle then appends, a coherent reader can read the new bytes from
+  that position. Use a second open to keep an independent read position.
+  Opening for writing without truncation and closing without writing or
+  resizing preserves the existing contents.
+- Truncating a file changes its length and preserves the offsets of
+  other handles. On memory and Linux, if a non-append writer has advanced
+  to offset three when another handle truncates the file to zero, the
+  first writer's next write still starts at offset three. The gap reads
+  as three zero bytes. An append write starts at the current end.
 - With `Coherent`, require a regular file and the
   [cross-handle visibility contract](#cross-handle-visibility) for the handle's
   lifetime. Combine it with any valid access direction, including append. Apply
@@ -673,15 +843,18 @@ A denied call transfers zero bytes and leaves contents, file offset, and the
 caller's buffer untouched, even for a zero-length request or a read at EOF. It
 classifies as `ErrPermission / EffectNone` and matches the sentinel through
 `errors.Is`. After close, `ErrClosed` takes precedence over the mode check. A
-read-only handle can still seek when supported and can close normally. Each
-optional method it exposes must respect its access mode and the view's policy.
+read-only handle can still seek when supported and can close normally. Every
+method must respect its access mode and the view's policy.
 
 ### Rename
 
 `Rename` moves one namespace entry. It never falls back to copy and delete. The
 proposed [`Move` helper](#moving-an-entry-across-mounts) offers that policy to
 callers who explicitly accept it. **No-replace is the default on every
-backend.** With `RenameOptions{}`, the backend can claim the destination only
+backend.** An authorized move with byte-identical paths succeeds as a no-op
+after checking that the source exists and is movable. Preserve root, mount,
+closure, traversal and policy errors. For different paths with
+`RenameOptions{}`, the backend can claim the destination only
 while it is vacant. If another writer claims it first, or if it already holds an
 entry (including a dangling link), the rename returns `ErrExist` and leaves both
 entries untouched by this call. Only `Replace: true` permits replacing an entry.
@@ -699,14 +872,19 @@ apply.
 | Destination or move | `Replace: false` (default) | `Replace: true` |
 | --- | --- | --- |
 | Vacant destination under a valid parent | Move | Move |
-| Same slot, case alias of it, or hard link to the same object | `ErrExist` | Succeed as a no-op. Both names retain their bindings. |
+| Byte-identical paths to an existing movable entry | Succeed without mutation | Succeed without mutation |
+| Different spelling of the same slot or a hard link to the same object | `ErrExist` | Succeed as a no-op. Both names retain their bindings. |
 | Distinct, occupied non-directory | `ErrExist` | A non-directory replaces it. A directory source gives `ErrNotDir`. |
 | Distinct, occupied directory | `ErrExist` | A non-directory source gives `ErrIsDir`. A directory replaces an empty directory or gets `ErrNotEmpty`. |
 
+On Windows, an alias created during the call can change how native
+rename treats the spelling of a name. See the [Windows alias race](#windows-removal-rename-and-publication).
+A distinct competing destination remains protected under no-replace.
+
 Moving a directory into its own subtree gives `ErrInvalidPath`. An ordinary
 rename across mount instances gives `ErrCrossDevice`. A successful move carries
-the source object's metadata. For a single observable change covering both
-names, use [atomic rename](#7-visibility-durability-and-remote-failures).
+the source object's metadata. For atomic visibility at the destination,
+use [atomic rename](#7-visibility-durability-and-remote-failures).
 
 ### Subview lifetime and confinement
 
@@ -724,22 +902,30 @@ other children. A backend may also prevent the directory from being moved while
 the subview is open. The same binding rule applies to the initial root acquired
 at construction.
 
-The receiving view’s root is the directory object it acquired. The following
-rules apply even when another process can move entries during a call.
+The receiving view’s root is the directory object it acquired. The first
+matching row gives the rule for concurrent renames. See the documented
+limits for [Linux name changes](#linux-namespace-mutations) and
+[nested macOS and Windows calls](#nested-paths-on-macos-and-windows).
 
-| What the caller requested | When confinement must hold |
+| What the caller requested | Confinement during a call |
 | --- | --- |
+| Routing through a composite mount | Validate the visible route just before dispatch and guard it where possible. A concurrent ancestor change may hide the route while the operation finishes on the configured child. The child enforces its own confinement rules. See [mount routing](#6-mounts-and-composite-namespaces). |
+| Windows removal or rename, including a direct child | Prefer preventing source moves. A native handle operation can follow a concurrently moved source. Either parent can also move. See [Windows removal and rename](#windows-removal-rename-and-publication). |
+| Nested macOS or Windows operation, including `Sub` and either rename operand | Start each call at the bound root. Prefer a scoped lookup or protected directory chain. A move during a component walk can carry a later lookup or change outside the tree. |
+| Nested operation through a direct remote adapter | Start from the bound root and mitigate concurrent moves. A selected ancestor can move during the call, carrying a later lookup or mutation outside the tree. See [remote adapters](#remote-adapters). |
 | Select an existing file, directory, link, or a new `Sub` | At selection, the object must be the bound root or reachable beneath it through components allowed by this call. The call may finish on that exact object after a later rename. |
-| Create, remove, or publish a name | The parent of the affected slot must be the bound root or its descendant when the entry changes. This applies to temporary names and cleanup as well as the public result. |
-| Rename | Both parents must satisfy the slot rule at the same namespace change, including when only one ancestor moves. |
+| Create a regular file with Linux `Open` | Resolve the full path from the bound root in the create syscall. A concurrent rename during that syscall can move the parent outside the view before insertion. See [Linux namespace mutations](#linux-namespace-mutations). |
+| Other Linux name changes, including both rename operands, staging and cleanup | Resolve each parent from the view root for this call. A moved parent can carry the change outside the tree. Use guards where available. |
+| Other creation, removal, or publication | The parent of the affected slot must be the bound root or its descendant when the entry changes. This applies to temporary names and cleanup as well as the public result. |
+| Other renames | Both parents must satisfy the slot rule at the same namespace change, including when only one ancestor moves. |
 | Use a previously granted `File`, `Dir`, or child `FS` | The handle retains its original rights on the selected object. A `Dir` can enumerate that directory’s immediate entries. A new path call on a child `FS` starts at its own bound root. |
 
 For example, if a nested directory leaves the tree **before** a fresh call on
 the old view starts, a lookup by its former name can see a replacement there or
-fail. It has no authority over the moved directory’s children. During a call,
-opening an intermediate directory does not grant the implementation a new
-subview. If the intermediate directory leaves the tree, its descriptor alone
-cannot authorize acquiring another object there or changing any of its names.
+fail. A fresh call cannot reuse an intermediate handle from the earlier call
+to reach children in the moved directory. A temporary directory handle used
+during a walk expires with that operation.
+
 Wrappers and recursive helpers preserve the boundary of the original request. A
 helper resolving a path keeps its component stack in virtual names. Each new
 lookup, on either operand of a copy or rename, goes through the view supplied
@@ -786,6 +972,7 @@ distinct package sentinels.
 | --- | --- | --- |
 | Validity · `ErrInvalidPath` | A path violates the grammar for this API, a slot operation ends in a dot component, or a directory move would place it below itself. | Correct the operand. Retain the original bytes and quote them for display. |
 | Validity · `ErrInvalidName` | A single name is invalid, or a supplied or enumerated component cannot be represented losslessly under the backend's naming rules. | Change the supplied name or report the failed listing. Substituting characters could select another entry. |
+| Validity · `ErrNameTooLong` | A backend length limit prevents use of this path or one of its components. | Shorten the operand. The cause can identify a native limit. |
 | Validity · `ErrInvalidLink` | The creator cannot store these target bytes, or the resolver encounters invalid target syntax or an absolute target forbidden by policy. | Correct the target or choose an explicit resolution policy. A dangling, representable target is valid at creation. |
 | Validity · `ErrInvalidOptions` | A flag combination, enum value, security setting or numeric argument violates the operation's declared domain. | Correct the request. A well-formed option that the backend cannot grant goes through the capability check. |
 | Entry · `ErrNotExist` | A required virtual entry or component is confirmed missing under the live view. | Create only at a permitted vacant slot with a resolved parent. Skip or accept absence only where that helper permits it. |
@@ -809,7 +996,7 @@ distinct package sentinels.
 
 | Result | What the implementation returns | What the consumer does |
 | --- | --- | --- |
-| Orderly end of input | A stream may return final bytes with exact `io.EOF`. An exhausted directory returns zero entries and exact `io.EOF` on each valid read until close. | Process the count first. Accept `err == io.EOF` only at an interface that defines it. A wrapped EOF from a failed page fetch or close still ends the operation with an error. |
+| Orderly end of input | A stream may return final bytes with exact `io.EOF`. An exhausted directory returns exact `io.EOF` with zero entries for a positive limit, or a non-nil empty slice and nil error for a nonpositive limit. | Process the returned bytes or entries first. Accept `err == io.EOF` only at an interface that defines it. A wrapped EOF from a failed page fetch or close still ends the operation with an error. |
 | `context.Canceled` or `context.DeadlineExceeded` | When context cancellation determines the failure, return a nil code, preserve `ctx.Err()` for `errors.Is`, and report the effect at interruption. An additional application-specific cancellation reason belongs in the cause chain. A definitive success at handoff still returns its result. | Stop work on that context. Use the effect and [submission evidence](#disconnects-cancellation-and-retries) to decide whether recovery is needed. |
 | Invalid archive data or an exceeded archive budget | `fsarchive.ErrFormat` and `fsarchive.ErrLimit` are adapter codes. Use them in `OpError.Code` and preserve the member, phase, budget or cause as applicable. A recognized unsupported format feature gives `gofs.ErrNotSupported`. | Reject malformed data, including a failed integrity check after the expected byte count. For a limit, inspect which budget was exceeded. A busy decoder can become available after another handle closes. [Archive failure rules](#reads-rights-and-failure) |
 | Native, protocol or I/O failure | A disk-full error, stale handle, lost session, failed flush or ambiguous status can have a nil code and a known effect. Preserve the original cause. Supply the last confirmed stage for an uncertain result. | Propagate the error unless the application has a recovery rule for that cause and effect. Keep the original error available to the caller. |
@@ -833,8 +1020,14 @@ reading a raw `File` retains control of its own loop.
 
 #### Classifying a returned error
 
+Check for success first. `Classify(nil)` returns `(nil, EffectUnknown)`
+because there is no failure to classify.
+
 The first `*gofs.OpError` on a single chain owns the classification of the
 call. Its code must be nil or a documented sentinel safe to compare by value.
+The underlying cause can be any error, including a slice-valued error such as
+`go/scanner.ErrorList`. A caller can retrieve that value with `errors.As`,
+including when it was supplied through `context.WithCancelCause`.
 A malformed boundary with an uncomparable code or invalid effect yields
 unknown classification. Keep the dynamic comparability check in the Go adapter.
 Use only normalized observations when deciding whether to retry. `Error` also
@@ -842,6 +1035,12 @@ handles a nil `*OpError` receiver with a fixed diagnostic. Its cause remains
 available for diagnostics. A tracing wrapper can add context with `%w`. A helper
 that changes the operation's meaning or has already changed its target must
 establish its own boundary.
+
+For example, cancel a context with `cancel(gofs.ErrNotExist)` before
+looking up an existing file. The resulting cancellation error matches
+both `context.Canceled` and `gofs.ErrNotExist` through `errors.Is`.
+`Classify` yields `nil, EffectNone`. The lookup supplies no evidence
+of absence and cannot authorize creating a file.
 
 ```go
 type Effect uint8
@@ -862,13 +1061,14 @@ type OpError struct {
     Err           error  // Original cause, including any independent cleanup failure.
 }
 
+func (e OpError) MarshalJSON() ([]byte, error)
 func (e *OpError) Error() string        // Format virtual operands with Display().
 func (e *OpError) Is(target error) bool {
     if e == nil || e.Code == nil || target == nil {
         return false
     }
-    return reflect.ValueOf(e.Code).Comparable() &&
-        reflect.ValueOf(target).Comparable() && e.Code == target
+    return comparableError(e.Code) &&
+        comparableError(target) && e.Code == target
 }
 
 func (e *OpError) Unwrap() error {
@@ -879,10 +1079,22 @@ func (e *OpError) Unwrap() error {
 }
 ```
 
+`OpError.Error` prints identical code and cause text only once. It keeps
+any extra context in a differing cause. This changes only the display.
+The original code and cause retain their separate identities.
+
+For JSON diagnostics, `OpError` always includes the numeric `Effect`.
+It emits nonempty `Op` and `Stage`, valid `Path`, `NewPath` and `Component`
+in canonical ASCII, and nonempty diagnostic text for `Code` and `Err`.
+An absent operand is omitted. Directly marshaling a zero `Path` still
+fails. A diagnostic record cannot reconstruct error identities, joins
+or wrapping. Classify the original error. Bare sentinels and third-party
+wrappers retain their own encoding.
+
 `Classify` uses exact identity for a bare core code. A one-child join is
 transparent. An outer `OpError` can supply a known effect even when its cause
 contains several failures. A join with multiple children, a leaf known only
-through a custom `Is` match, an unfamiliar bare error and nil input all produce
+through a custom `Is` match and an unfamiliar bare error all produce
 `(nil, EffectUnknown)` in the absence of an enclosing `OpError`. Check for
 success or orderly end of input before passing a failure to this algorithm in
 package `gofs`. [Go error matching](https://pkg.go.dev/errors#Is)
@@ -896,7 +1108,7 @@ func Classify(err error) (code error, effect Effect) {
                 return nil, EffectUnknown
             }
             if e.Effect > EffectApplied ||
-                (e.Code != nil && !reflect.ValueOf(e.Code).Comparable()) {
+                (e.Code != nil && !comparableError(e.Code)) {
                 return nil, EffectUnknown
             }
             return e.Code, e.Effect
@@ -910,7 +1122,7 @@ func Classify(err error) (code error, effect Effect) {
             err = causes[0]
         default:
             switch err {
-            case ErrInvalidPath, ErrInvalidName, ErrInvalidLink, ErrInvalidOptions,
+            case ErrInvalidPath, ErrInvalidName, ErrNameTooLong, ErrInvalidLink, ErrInvalidOptions,
                 ErrNotExist, ErrExist, ErrNotDir, ErrIsDir, ErrNotEmpty, ErrNotSymlink,
                 ErrSameFile, ErrSymlink, ErrSymlinkLoop, ErrEscape, ErrPermission,
                 ErrNotSupported, ErrCrossDevice, ErrConflict, ErrLocked, ErrClosed:
@@ -928,8 +1140,9 @@ func Classify(err error) (code error, effect Effect) {
 1. **Identify the failing step.** Apply the
    [dispatch and precedence rules](#dispatch-and-error-precedence) to this call.
    Record its virtual operands, any known failing prefix and the original cause.
-   Preserve rejected parser input as quoted bytes. For a remote operation record
-   the last confirmed stage and omit credentials and tokens.
+   Preserve rejected parser input as quoted bytes when the diagnostic fits in a
+   Go string. For a remote operation record the last confirmed stage and omit
+   credentials and tokens.
 2. **Choose the reason.** Use a core or documented adapter code when the
    observation establishes its meaning for this public call. A primitive may
    return its own bare core sentinel for a sole, confirmed, effect-free refusal.
@@ -948,7 +1161,7 @@ func Classify(err error) (code error, effect Effect) {
 | Effect | Evidence needed | Example on an error return |
 | --- | --- | --- |
 | `EffectNone` | The public target experienced no change from this call. Another actor may have changed it. | A reader fails during private atomic staging. The reader can have advanced. |
-| `EffectPartial` | A proper subset of the requested public changes occurred and the remaining disposition is known. | A recursive remove deleted a child, then a protected mount point definitively refused removal. |
+| `EffectPartial` | A proper subset of the requested public changes occurred and the remaining disposition is known. | A recursive remove with `CrossMounts` deleted a child before the mount point refused removal. |
 | `EffectApplied` | The requested public change occurred and a subsequent step failed. | The manifest binding was published, then directory sync failed. Its durability is unconfirmed. |
 | `EffectUnknown` | The evidence leaves at least one potentially effective change unresolved. The zero value preserves that uncertainty. | A first chunk is confirmed and the next chunk's acknowledgement is lost. Report the confirmed prefix as well. |
 
@@ -1060,8 +1273,8 @@ successful return leaves the returned handle usable.
 An open file continues to identify the selected object even if its old name is
 reused. If that object becomes unavailable, fail the operation. A writable
 handle must never commit into a different object that later reuses its name.
-After `File.Close`, valid stream I/O and valid calls to optional methods
-implemented by that handle return `ErrClosed`. A previously obtained
+After `File.Close`, valid calls to all methods on that handle, including
+`Size` and `Truncate`, return `ErrClosed`. A previously obtained
 positioned-I/O interface has the same lifetime as the file. A caller closes a
 file once. A failed `Close` ends local ownership even when it reports a commit
 error. If closing may have submitted buffered bytes and the reply was lost,
@@ -1094,45 +1307,38 @@ ranges. Both preserve the stream offset.
 [Go positioned I/O](https://pkg.go.dev/io#ReaderAt) ·
 [Go positioned writes](https://pkg.go.dev/io#WriterAt)
 
-## 3. Calling optional operations
+## 3. Core methods and extensions
 
-Call the operation on the receiver that owns it. For example,
-`gofs.Size(ctx, file)` queries an already-open object and
-`gofs.Chmod(ctx, view, path, mode)` acts on a directory entry. New optional
-operations leave the five-method `FS` and stream-only `File` interfaces intact.
+Use `view.Chmod(ctx, path, mode)` to change a directory entry and
+`file.Size(ctx)` to query the opened object even after its name changes.
+The package dispatches specialized operations for atomic publication,
+stable identity, durability and locking. Seeking and positioned I/O also
+remain optional so callers can select algorithms using Go's standard
+interface assertions. A sequential stream must never advertise random
+access just to return `ErrNotSupported`.
 
-For a caller that can accept a weaker result, the
-[fallback coverage table](#fallback-coverage-by-feature) maps each optional
-dispatcher and selectable open guarantee to a public alternative.
+The [fallback coverage table](#fallback-coverage-by-feature) lists
+alternatives when a caller can accept a weaker guarantee.
 
 ### Direct helpers in package gofs
 
-Path helpers accept canonical paths under the same no-follow rules as
-`gofs.Mkdir`, `gofs.Remove`, and `gofs.Rename`. Use the
-[high-level helpers](#common-helpers) in the same package for path expressions
-and traversal policy. File helpers act on the opened object even if its former
-name now selects another file.
+The following functions dispatch extensions. Path operands use the same
+canonical paths and no-follow rules as `FS` methods. Use the
+[high-level helpers](#common-helpers) for path expressions and traversal
+policy.
 
 ```go
-type LinkTarget string
 // FileID identifies the opened object while the issuing handle remains open.
 type FileID struct{ Domain, Object string }
 
-func Readlink(ctx context.Context, view FS, path Path) (LinkTarget, error)
-func CreateSymlink(ctx context.Context, view FS, path Path, target LinkTarget, security CreateSecurity) error
 func WriteAtomic(ctx context.Context, view FS, path Path, src io.Reader, security CreateSecurity) error
 func RenameAtomic(ctx context.Context, view FS, oldPath, newPath Path, opts RenameOptions) error
-func Chmod(ctx context.Context, view FS, path Path, mode Mode) error
-func Chown(ctx context.Context, view FS, path Path, owner, group OptionalPrincipal) error
-func SetModTime(ctx context.Context, view FS, path Path, modTime time.Time) error
 func SyncDir(ctx context.Context, dir FS) error
 
 func Seek(file File, offset int64, whence int) (int64, error)
 func ReadAt(file File, p []byte, off int64) (int, error)
 func WriteAt(file File, p []byte, off int64) (int, error)
 func Identity(ctx context.Context, file File) (FileID, error)
-func Truncate(ctx context.Context, file File, size int64) error
-func Size(ctx context.Context, file File) (int64, error)
 func Sync(ctx context.Context, file File) error
 func TryLockExclusive(ctx context.Context, file File) error
 ```
@@ -1160,39 +1366,41 @@ them. This gives the following precedence when conditions overlap.
 | Competing conditions | Result |
 | --- | --- |
 | Closed read-only view, valid create | `ErrClosed`. The same call on a live read-only view gives `ErrPermission` before lookup, even at a missing path. |
-| Failed cursor or exhausted directory, then another read | An invalid batch size gives `ErrInvalidOptions`. A valid read after close gives `ErrClosed`. On a live cursor the latched failure or exact EOF persists. |
+| Terminal failure or exhausted directory, then another read | A nil context gives `ErrInvalidOptions`. A valid read after close gives `ErrClosed`. On a live cursor a terminal failure persists. Exhaustion gives `io.EOF` for positive limits and nil for collection. |
 | Supported exclusive create at a final symlink or directory | `ErrExist` at the vacancy check. An ordinary no-follow stream open at those entries gives `ErrSymlink` or `ErrIsDir`, respectively. |
 | A valid guarantee cannot be enforced for this path shape | A permitted pre-lookup capability check can give `ErrNotSupported` before inspecting the leaf. The result conveys no information about occupancy. |
 
-Dispatch uses the receiver that owns the operation. A missing method has the
-following limited probe rules.
+Core methods check their own arguments, lifetime, policy and root rules.
+A backend that lacks an operation entirely may then return
+`ErrNotSupported` without a lookup. The caller must not infer that either
+operand exists. No preliminary `Lstat` is required to call a core method.
+
+Only extension dispatch uses the following missing-method probes.
 
 | Receiver | Dispatch rule |
 | --- | --- |
 | View or file implements the operation | Call it once. The receiver checks lifetime, authority and operation-specific conditions. It can refuse a guarantee for this object or mount. An implemented method on a closed receiver returns `ErrClosed` for a syntactically valid request. |
-| View lacks a path operation | For an operand at `/`, probe the root with `Lstat` and apply any unconditional [root refusal](#core-interfaces) before inspecting the other operand. For a non-root operand, inspect each required parent with `Lstat`, source first for rename. A symlink at the parent gives `ErrSymlink`, a different non-directory gives `ErrNotDir`, and a missing parent gives `ErrNotExist`. Check the final entry with `Lstat` for operations that require an existing operand, including a rename source. A destination slot may be vacant. Propagate lookup errors, including `ErrClosed`. Once these checks pass, return the dispatcher's own `ErrNotSupported` refusal. |
-| View lacks a root operation | Probe `Lstat(Root())` on that view. Propagate its error or return `ErrNotSupported`. |
-| File lacks an optional method | Return `ErrNotSupported`. A stream-only file has no side-effect-free lifetime probe. Previously obtained interfaces on a closed file still return `ErrClosed` when invoked. |
+| View lacks `WriteAtomic` or `RenameAtomic` | For an operand at `/`, probe the root with `Lstat` and apply any unconditional [root refusal](#core-interfaces) before inspecting the other operand. For a non-root operand, inspect each required parent with `Lstat`, source first for rename. A symlink at the parent gives `ErrSymlink`, a different non-directory gives `ErrNotDir`, and a missing parent gives `ErrNotExist`. Check the final entry with `Lstat` for operations that require an existing operand, including a rename source. A destination slot may be vacant. Propagate lookup errors, including `ErrClosed`. Once these checks pass, return the dispatcher's own `ErrNotSupported` refusal. |
+| View lacks the directory sync pair | Probe `Lstat(Root())` on that view. Propagate its error or return `ErrNotSupported`. |
+| File lacks an optional method | Return `ErrNotSupported`. Dispatch never calls `Size` to infer lifetime. Previously obtained interfaces on a closed file still return `ErrClosed` when invoked. |
 
-Return `ErrInvalidOptions` before optional dispatch for a nil `WriteAtomic`
-reader interface, a negative `ReadAt` or `WriteAt` offset, a negative `Truncate`
-size, an unknown `Seek` whence, or a negative offset with `io.SeekStart`. A
-negative offset relative to the current position or end can be valid. For a
-regular file, an implemented seek that establishes a negative resulting position
-returns `ErrInvalidOptions` without moving the cursor.
+A negative `File.Truncate` size gives `ErrInvalidOptions` before closure or
+mode checks. Return `ErrInvalidOptions` before extension dispatch for a nil
+`WriteAtomic` reader interface, a negative `ReadAt` or `WriteAt` offset, an
+unknown `Seek` whence, or a negative offset with `io.SeekStart`. A negative
+offset relative to the current position or end can be valid. For a regular
+file, a seek that establishes a negative resulting position returns
+`ErrInvalidOptions` without moving the cursor.
 
-These location checks apply to `Mkdir`, `Remove`, `Rename` and the optional path
-operations in this section. For example, if `Remove` is absent, a confirmed
-missing operand from the required `Lstat` gives `ErrNotExist`. For absent
-`WriteAtomic`, a valid vacant slot under an existing directory permits
-`ErrNotSupported`. When a required probe itself fails, classify that evidence at
-the dispatch boundary. Preserve a confirmed missing required operand, traversal
-error, closure or denial. An incidental unsupported metadata lookup keeps its
-cause under a nil code, so it cannot authorize ordinary-write fallback. A probe
-establishes only what the caller could look up at that instant. It cannot
-authorize a later operation. Implement policy denials explicitly on the
-outermost receiver so that a missing-method probe cannot disclose a denied
-location.
+For absent `WriteAtomic`, a valid vacant slot under an existing directory
+permits `ErrNotSupported`. When a required probe itself fails, classify
+that evidence at the dispatch boundary. Preserve a confirmed missing
+required operand, traversal error, closure or denial. An incidental
+unsupported metadata lookup keeps its cause under a nil code, so it cannot
+authorize ordinary-write fallback. A probe establishes only what the caller
+could look up at that instant. It cannot authorize a later operation.
+Implement policy denials explicitly on the outermost receiver so that a
+missing-method probe cannot disclose a denied location.
 
 For a primitive mutation, `ErrNotSupported` means the receiver declined the
 requested guarantee and left the target unchanged. Wrappers propagate any
@@ -1226,22 +1434,22 @@ decision it needs to make before performing the operation.
 
 | Anchor | Invocation contract |
 | --- | --- |
-| Final symlink | `gofs.Readlink` returns the stored bytes. If the entry has disappeared, return `ErrNotExist`. If a non-link has replaced it, return `ErrNotSymlink`. |
-| Vacant link slot | `gofs.CreateSymlink` stores the supplied `LinkTarget` byte for byte, including a leading slash or dot components. If another entry occupies the slot at creation, return `ErrExist`. |
+| Final symlink | `FS.Readlink` returns the stored bytes. If the entry has disappeared, return `ErrNotExist`. If a non-link has replaced it, return `ErrNotSymlink`. |
+| Vacant link slot | `FS.CreateSymlink` stores the supplied `LinkTarget` byte for byte, including a leading slash or dot components. If another entry occupies the slot at creation, return `ErrExist`. |
 | Regular file or vacant slot | `gofs.WriteAtomic` publishes a complete file. At commit, a final symlink gives `ErrSymlink` and a directory gives `ErrIsDir`. Other entry kinds give `ErrNotSupported`. |
-| Rename source | `gofs.RenameAtomic` accepts an absolute destination in the same view. Both paths and the replacement policy are checked at invocation. It applies the [rename rules](#rename) and publishes both bindings in a single namespace change. |
-| Existing entry | `gofs.Chmod` changes supported mode bits and `gofs.SetModTime` sets modification time at the backend’s documented precision. Unsupported mode bits give `ErrNotSupported` before mutation. |
-| Existing entry with assignable ownership | `gofs.Chown` sets each supplied principal and leaves an omitted field unchanged. Omitting both fields gives `ErrInvalidOptions`. Apply two supplied fields together or return `ErrNotSupported` before either change. |
+| Rename source | `gofs.RenameAtomic` accepts an absolute destination in the same view. Both paths and the replacement policy are checked at invocation. It applies the [rename rules](#rename) and [publishes the destination atomically](#7-visibility-durability-and-remote-failures). |
+| Existing entry | `FS.Chmod` changes supported mode bits and `FS.SetModTime` sets modification time at the backend’s documented precision. Unsupported mode bits give `ErrNotSupported` before mutation. |
+| Existing entry with assignable ownership | `FS.Chown` sets each supplied principal and leaves an omitted field unchanged. Omitting both fields gives `ErrInvalidOptions`. Apply two supplied fields together or return `ErrNotSupported` before either change. |
 | Opened file | `gofs.Identity` returns nonempty, opaque domain and object identifiers for the opened object. Possession of the pair grants no access. For simultaneously live handles in one domain, equal object IDs identify the same object and different IDs identify distinct objects. Keep the ID stable across rename and unlink for the lifetime of each issuing handle. Wrappers preserve it across views and mounts. |
-| Writable regular-file handle | `gofs.Truncate(ctx, file, size)` sets the length of the opened object and preserves the stream offset. Growth reads back as zero bytes. A negative size gives `ErrInvalidOptions`. Offer truncation only through a writable, non-append handle bound to an object the backend can resize. |
+| Writable regular-file handle | `file.Truncate(ctx, size)` sets the length of the opened object and preserves the stream offset. Growth reads back as zero bytes. A negative size gives `ErrInvalidOptions`. A read-only handle gives `ErrPermission`. Support this on writable append handles whenever the backend can resize the same object while preserving append placement. The next write uses the new current end. If resizing is unavailable, return `ErrNotSupported`. Refusal preserves contents and offset. |
 | Opened file | `ReadAt` and `WriteAt` respect the open mode. Omit `WriteAt` on read-only and append handles. |
-| Open regular file | `gofs.Size(ctx, file)` reports the exact logical length in bytes visible to this handle at some instant during the call. It preserves the stream offset, reflects length changes from the handle's own completed writes and truncations, and can be offered on any access mode. |
+| Open regular file | `file.Size(ctx)` reports the exact logical length in bytes visible to this handle at some instant during the call. It preserves the stream offset, reflects length changes from the handle's own completed writes and truncations, and works independently of access direction. If exact length is unavailable, return `ErrNotSupported`. |
 | Writable regular file | `gofs.Sync(ctx, file)` waits for this handle's prior completed writes and length changes to reach stable storage under the [durability contract](#syncing-file-contents-and-directory-entries). |
 | View root | `gofs.SyncDir(ctx, dir)` makes covered entry changes durable. The [coverage interval](#syncing-file-contents-and-directory-entries) begins at acquisition of the bound view. To select another directory, pass the view returned by `Sub`. |
 | Writable coordination file | `gofs.TryLockExclusive(ctx, file)` takes a nonblocking, whole-file ownership lock. The opened file owns the lock until close. See [exclusive ownership](#exclusive-ownership). |
 
 A path `Lstat` can select a different object after a rename. Seeking to the end
-to measure size also disturbs a shared cursor. Use `gofs.Size(ctx, f)` for an
+to measure size also disturbs a shared cursor. Use `f.Size(ctx)` for an
 exact handle-relative length, including zero.
 
 `Chmod`, `Chown` and `SetModTime` address the entry itself. On a final symlink
@@ -1262,9 +1470,11 @@ func (d *DebugFS) WriteAtomic(ctx context.Context, path gofs.Path, src io.Reader
 ```
 
 Dispatch starts at the outer view or handle. A rights-enforcing wrapper forwards
-only reviewed operations and implements denied namespace mutations with
-`ErrPermission`. It also applies its policy to returned files and subviews. A
-read-only file may expose `io.ReaderAt` and `io.Seeker` while omitting
+only reviewed operations. It must explicitly deny each prohibited core
+mutation with `ErrPermission`, including `Truncate` on read-only files.
+Embedding an `FS` or `File` can silently forward a newly added method to
+the underlying backend. Apply policy to returned files and subviews too.
+A read-only file may expose `io.ReaderAt` and `io.Seeker` while omitting
 `io.WriterAt`. Embedding a concrete backend can accidentally expose its methods.
 A mount wrapper translates both rename operands in the
 [composite namespace](#6-mounts-and-composite-namespaces).
@@ -1287,7 +1497,7 @@ High-level helpers in `gofs` accept path expressions such as `../config`. A
 relative expression starts at an explicit virtual working directory (`cwd`). An
 absolute expression starts at the current view's root. No operation reads the
 process working directory. `ResolveLexically(cwd, input)` is available for
-callers that want string processing only. It validates the same input grammar,
+callers that want string processing only. It validates the base grammar,
 processes dot components purely as text and returns `ErrEscape` on an above-root
 step. It performs no lookup, even for the CWD.
 
@@ -1320,8 +1530,31 @@ canonical `cwd`, using `Root()` for the root. An absolute expression ignores the
 location of `cwd` and consumes no hops there. For filesystem-aware helpers, a
 relative expression first resolves the CWD to an existing directory.
 
-Helper input may be relative and may contain dot components. Empty input, NUL,
-repeated separators, and a trailing slash other than `/` give `ErrInvalidPath`.
+Helper input may be relative and may contain dot components. Empty input,
+NUL and repeated separators give `ErrInvalidPath`. The root spelling `/`
+remains valid everywhere. A single trailing slash after a component has
+the following rules.
+
+- `Resolve`, `Stat`, `Lstat`, `Lookup` and `ReadlinkAt` treat it as a final
+  `/.`. Require a directory at that point. A regular file gives `ErrNotDir`.
+  Missing entries give `ErrNotExist`, subject to the usual `Lookup` absence
+  rule. A successful `Resolve` returns a canonical path.
+- `OpenDir`, `ReadDir`, `Sub`, `MkdirAt` and `MkdirAll` accept the slash as
+  directory syntax. Keep their existing link and occupancy rules. In
+  particular, `MkdirAt("/reports/")` can create a missing directory and
+  gives `ErrExist` at an occupied slot.
+- Other helpers, including stream opens, file writes, `RemoveAt`,
+  `RemoveAll`, `RenameAt` and `ResolveLexically`, reject the slash.
+  `ParsePath` stays strict. Stored link targets have their own
+  [directory requirement](#resolution-order).
+
+For example, `Lstat("/alias")` describes a final symlink. In
+`Lstat("/alias/")` the link must be traversed to reach the final dot.
+Default traversal gives `ErrSymlink`. Explicit following can return the
+target directory's metadata and spends the usual hop budget. The same
+distinction applies to `Lookup`. `ReadlinkAt` on a resolved directory
+gives `ErrNotSymlink`.
+
 An operation that mutates a literal entry or slot requires an ordinary final
 name. For `MkdirAt`, `CreateSymlinkAt`, `RemoveAt`, `RemoveAll`, either operand
 of `RenameAt`, exclusive create, `WriteFileAtomic`, and `WriteFilePreferAtomic`,
@@ -1330,10 +1563,12 @@ operation-specific rules. For a lookup ending in `.` or `..`, even `Lstat`,
 resolve the full expression and require a directory. Apply the requested
 operation to that directory. For example, `Lstat(".")` describes the CWD and
 `Open(".")` for reading returns `ErrIsDir`. For `MkdirAll`, process dot
-components in order as directory steps. Any missing directories created along
-the way remain if a later step fails. Validate every operand’s syntax before
-starting a mutation. A recursive helper can still fail after earlier steps have
-succeeded.
+components in order as directory steps. For example, on an empty writable
+tree `MkdirAll("/a/../b")` creates both `/a` and `/b`. The `..` step leaves
+`/a` in place. If `/a` is a file, the call fails with `ErrNotDir` before
+reaching `/b`. Any directories already created remain if a later step fails.
+Validate every operand’s syntax before starting a mutation. A recursive helper
+can still fail after earlier steps have succeeded.
 
 ### Resolution order
 
@@ -1360,14 +1595,29 @@ component, use the directory or mutation rule above.
    helper `MkdirAll` applies a separate creation step at each missing directory.
 4. On a link, `RejectSymlinks` gives `ErrSymlink`. In follow mode, check the
    remaining budget. If zero, return `ErrSymlinkLoop`. Otherwise read the target
-   once with `gofs.Readlink`, propagate any error, and charge a hop for
+   once with `FS.Readlink`, propagate any error, and charge a hop for
    expansion.
 5. For a relative target, keep the stack at the link's parent. For an absolute
    target, reset the stack to the root of the **current view**, or return
    `ErrInvalidLink` under `RejectAbsoluteTargets`. Prepend the target to the
    remaining components and continue. A target uses the same component grammar,
-   including `.` and `..`. Unsupported target syntax gives `ErrInvalidLink` when
-   followed. `Readlink` still returns the stored text.
+   including `.` and `..`. A single trailing slash after a component
+   requires a directory at that point, just like a final `/.` in the
+   expansion queue. Apply this check before consuming any remaining input,
+   including through further links. Repeated separators or other unsupported
+   syntax give `ErrInvalidLink` when followed. `Readlink` returns the original
+   text, including any trailing slash.
+
+For a link storing `reports/`, following to a regular file gives `ErrNotDir`.
+If `reports` is missing, nonexclusive `Open(Create)`, `WriteFile` and
+`Copy` through that link give `ErrNotExist`. File creation cannot satisfy
+the directory requirement. With explicit following, `MkdirAll` can create
+missing directories inside a dangling target. For example, if `/alias`
+stores `data/reports/`, `MkdirAll("/alias/today")` can create `/data`,
+`/data/reports` and `/data/reports/today`. The link stays intact.
+Apply the supplied creation policy to each new directory and
+account for earlier creations on failure. A missing CWD still fails before
+creating anything.
 
 With explicit following enabled, suppose `/link` stores `/a/b`. To resolve
 `/link/../x`, first look up `/a/b`. If it is a directory, `..` takes the lookup
@@ -1384,6 +1634,16 @@ relative form. A target may be dangling. If the backend cannot store the
 supplied target bytes, it returns `ErrInvalidLink` and leaves the slot vacant.
 `RejectAbsoluteTargets` applies when following a link. It has no effect on
 creation or `Readlink`.
+
+The proposed `SymlinkOrCopyFile` can separately check the target before
+asking the backend to create a link. That check uses the caller's
+resolution policy. It leaves the creation rules above unchanged.
+
+`CreateSymlinkAt` forwards `SymlinkOptions` unchanged. `Directory` selects
+the native link kind on backends that distinguish file and directory links.
+It requires no lookup of the target, even when the link is dangling. Backends
+with a single link kind ignore this hint. It never changes the stored target
+or the helper's traversal policy. Link creation uses `Security` for the link.
 
 **Prefer relative symlink targets in subviews.** The following examples assume
 the caller enabled link expansion. Use an absolute target only when it should be
@@ -1410,17 +1670,17 @@ gives `ErrEscape` if following it would climb above the current view root.
 
 ### The final component
 
-The operation determines whether the final link is an entry to inspect or a
-component that requires traversal. `RejectSymlinks` rejects a link only where
-traversal would be required. Inspecting, removing, or moving the link entry
-remains possible.
+Apply the [trailing slash rules](#4-helper-resolution) before using this
+table. The operation determines whether to inspect the final link or
+traverse it. `RejectSymlinks` rejects a link only where traversal would
+be required. Inspecting, removing, or moving the link entry remains possible.
 
 | Helper operation | Rule at the final name |
 | --- | --- |
 | `Resolve`, `Stat`, ordinary `Open`, `ReadDir`, `ReadFile` | Return `ErrSymlink` by default. With explicit following, require an existing target. |
-| Nonexclusive `Open(Create)`, `WriteFile` | Return `ErrSymlink` by default. With explicit following, a dangling target can be created if its parent exists. |
+| Nonexclusive `Open(Create)`, `WriteFile` | Return `ErrSymlink` by default. With explicit following, a dangling file target can be created if its parent exists and expansion permits a file. |
 | `Open(Create + Exclusive)` | Resolve only the parent. Ask the backend to create at the literal final name. Every occupied slot gives `ErrExist`. |
-| `Lstat`, `ReadlinkAt`, `RemoveAt`, `RemoveAll` | Resolve the parent and operate on the entry. `RemoveAll` also treats links encountered while descending as leaves. |
+| `Lstat`, `Lookup`, `ReadlinkAt`, `RemoveAt`, `RemoveAll` | Resolve the parent and operate on the entry. `RemoveAll` also treats links encountered while descending as leaves. |
 | `RenameAt`, `MkdirAt`, `CreateSymlinkAt` | Resolve each parent and leave its final name unexpanded. `MkdirAt` and `CreateSymlinkAt` return `ErrExist` for an occupied slot. Rename applies its replacement policy. |
 | `MkdirAll` | Resolve existing components as directories under the selected link policy. Create missing directories in order. An existing directory, including the root, succeeds. |
 | `Copy` | By default, reject traversal through either operand’s links. A missing literal destination can be created. See [single-file copy](#single-file-copy) for overrides and collision rules. |
@@ -1453,23 +1713,28 @@ submission.
 
 ### Common helpers
 
-These helpers belong to `gofs`. Where a canonical-path function already has the
-operation’s name, the path-expression helper adds `At`. For example,
-`gofs.Remove(ctx, view, path)` takes a parsed `Path`, while
+These helpers belong to `gofs`. Several path-expression helpers add `At` to
+the corresponding core method name. For example,
+`view.Remove(ctx, path)` takes a parsed `Path`, while
 `gofs.RemoveAt(ctx, view, cwd, input, opts)` resolves the input’s parent before
 removing the entry. Shared `Options` governs resolution. `WalkOptions`,
 `CopyOptions` and `OpenOptions` carry operation-specific settings.
 
-The [public helper index](#public-helper-index) contains the complete
-declarations, including path utilities, expression helpers and optional
-dispatch.
+See the [core interfaces](#core-interfaces) for direct methods and the
+[public helper index](#public-helper-index) for path utilities, expression
+helpers and extension dispatch.
 
 All three file-writing helpers forward `security` to the destination operation.
 `MkdirAll` applies it to each newly created directory and leaves existing
 ancestors untouched.
 
-- `ReadFile` reads through EOF and checks close. A read or close error returns a
-  nil byte slice. `WriteFile` opens with
+- `ReadFile` and `ReadFileLimit` open with `Read + RegularOnly`, read through
+  exact EOF for success and check close. Return a nil byte slice on any
+  error, including a late integrity check or close failure. A complete
+  byte sequence can still fail validation. Use a stream to consume partial
+  data. The collecting `ReadDir` helper preserves completed entries because
+  each describes a separate observation.
+- `WriteFile` opens with
   `Write + Create + Truncate + RegularOnly`. A failure can leave partial
   contents. It reports write and close errors. `WriteFileAtomic` requires
   [atomic visibility](#7-visibility-durability-and-remote-failures).
@@ -1477,7 +1742,12 @@ ancestors untouched.
   `ErrExist / EffectNone`, re-resolve that component under the selected symlink
   policy and continue only if it is a directory. An uncertain create or an
   incidental collision in a cause ends the helper. Include any earlier
-  directories created in its effect.
+  directories created in its effect. Apply the requested policy immediately
+  and never add temporary permissions. For example, with `WithMode(0400)`
+  and ordinary Unix owner rights, `MkdirAll("/a/b")` can create `/a` and
+  then fail with `ErrPermission / EffectPartial`. The new parent lacks
+  search and write permission. Use a directory mode such as `0700` when
+  the owner must create descendants.
 - `RemoveAll` removes a tree using the [recursive removal rules](#recursive-removal).
 - [Walk](#walking-a-tree) visits links as leaves by default.
 
@@ -1502,16 +1772,35 @@ origin so a caller cannot mistake it for absence at open.
 
 ### Recursive removal
 
-`RemoveAll` resolves the input's parent using the caller's link policy. A
-request to remove the view root returns `ErrPermission` before deleting any
-children.
+```go
+type RemoveAllOptions struct {
+    Resolution  Options
+    CrossMounts bool
+}
+```
+
+`RemoveAll` resolves the input's parent using `Resolution`. A request to
+remove the view root always returns `ErrPermission` before deleting any
+children. By default check `Info.MountProtected` on each literal lookup
+before listing or removing the entry. Refuse a protected entry with
+`ErrPermission`. With a configured mount at `/work/cache`, requests for
+`/work` and `/work/cache` both fail before deleting anything. An explicit
+request for `/work/cache/old` removes that ordinary subtree under the
+child's rules. Native mount layout remains the caller's responsibility.
+
+`CrossMounts: true` permits descent into protected directories. It grants
+no authority to remove a mount point or its required ancestors. Removing
+`/work/cache` with this option can delete its writable contents and then
+fail with `ErrPermission` when removing the directory itself. To delete
+only a subtree inside a mount, name that subtree directly.
 
 1. Inspect the final entry and each descendant through the original receiving
    view with core no-follow calls. Remove links as leaves. If a directory
    becomes a symlink, a subsequent lookup can fail or a single-entry removal can
    remove the link. Its target survives.
 2. Collect each directory listing and close its cursor before removing children.
-   A failed listing or close stops the helper. Independent insertion can leave
+   A failed listing or close stops the helper before it uses any entries
+   from that listing. Independent insertion can leave
    the final directory nonempty and cause `ErrNotEmpty`.
 3. Accept `ErrNotExist / EffectNone` only from the lookup or single-entry
    removal that establishes the requested entry or its parent is already absent.
@@ -1519,8 +1808,8 @@ children.
    directory during relative resolution, an incomplete listing and a cleanup
    error propagate to the caller.
 4. Report the effect of the whole call. Children removed before a later error
-   stay removed. This also applies to writable children below a
-   [protected mount entry](#6-mounts-and-composite-namespaces).
+   stay removed. This includes deletions explicitly allowed by `CrossMounts`
+   below a [protected mount entry](#6-mounts-and-composite-namespaces).
 
 ### Choosing a file-writing helper
 
@@ -1563,6 +1852,16 @@ Sibling order is unspecified. Report the paths as reached from the walk root,
 including any link names in that path. For a link, pass the link's own metadata.
 By default every encountered link, including a link at the walk root, is a leaf.
 
+Recognize the exact [Go walk controls](https://pkg.go.dev/io/fs#WalkDirFunc)
+only from `Visit`. Returning `fs.SkipDir` for a directory skips its subtree
+before opening it. For a non-directory, including a link reported with its
+own metadata, skip the rest of the containing directory without expanding
+that entry. At the walk root either case ends the walk. Returning
+`fs.SkipAll` anywhere ends the entire walk. Both controls are successful
+and produce no `Skipped` notification. Close every owned cursor on exit
+and propagate cleanup failures. Wrapped or joined controls remain visitor
+errors, and the same sentinels from filesystem operations are errors.
+
 With `FollowDirectoryLinks: true` and `Resolution.Symlinks` set to
 `FollowSymlinks`, visit the link once, resolve its target, and descend only if
 the target is a directory. A dangling target produces a lookup error at the
@@ -1578,7 +1877,7 @@ reject symlink traversal gives `ErrInvalidOptions` before traversal begins.
 | --- | --- |
 | Descendant lookup, open or enumeration returns `ErrNotExist` or `ErrPermission` and cleanup succeeds | By default, return the error. With a reporter, call `opts.OnSkip.Skipped(path, cause)` with the affected walk path and cause, then continue with reachable siblings. A late listing error identifies the incomplete directory. Already delivered visits stand. |
 | Root lookup, open or enumeration fails | Return the error, including when `OnSkip` is set. |
-| Visitor error, cancellation, close failure, or any other traversal error | Stop and return the error. A visitor's own `ErrPermission` is still a visitor error. Check cancellation before continuing after a skip. |
+| Other visitor error, cancellation, close failure, or any other traversal error | Stop and return the error. A visitor's own `ErrPermission` is still a visitor error. Check cancellation before continuing after a skip. |
 
 Use `gofs.Classify` on the descendant traversal error at the point where it
 occurred. Skip only a confirmed `ErrNotExist` or `ErrPermission` with
@@ -1589,8 +1888,8 @@ both causes, and report `nil / EffectNone` for the read-only walk. Report a
 visitor failure at the `Visit` return with a nil code. Changes the visitor makes
 in independent calls belong to the visitor. A nil return with `OnSkip` means the
 walk completed under the requested policy. Each `Skipped` call identifies an
-omission the walker detected. Directory enumeration under concurrent changes can
-also miss entries without reporting an error.
+omission caused by a traversal failure. Directory enumeration under
+concurrent changes can also miss entries without reporting an error.
 
 ### Writing with preferred atomic visibility
 
@@ -1601,9 +1900,19 @@ supplied bytes. It keeps the canonical path and creation settings for fallback.
 Each primitive enforces no-follow again. A concurrently replaced parent
 directory can change which slot that path selects.
 
+`WriteFilePreferAtomic`, `WriteStreamPreferAtomic` and `CopyFilePreferAtomic`
+return `(atomic bool, err error)`. With a nil error, true means atomic
+publication and false means an ordinary write. On error, return true
+only if atomic publication is confirmed, including `EffectApplied` from
+the atomic operation or a later cleanup failure after atomic success.
+Return false for failures before publication, an uncertain commit, or
+any ordinary attempt, even if the ordinary write fully applied. Always
+check the error. A false flag alone cannot establish whether the
+destination changed.
+
 | Atomic operation outcome | `WriteFilePreferAtomic` behavior |
 | --- | --- |
-| `gofs.WriteAtomic` succeeds | Return success. |
+| `gofs.WriteAtomic` succeeds | Return `true, nil`. |
 | The atomic call itself classifies as `ErrNotSupported / EffectNone` and the context is still live | Make one ordinary `Open` with `Write + Create + Truncate + RegularOnly` on the resolved literal path using the original security. On success write the original bytes from the beginning and check close. A refusal from that open ends this v1 helper. The proposed [`WriteFilePortable`](#copying-opening-and-overwriting-regular-files) has a separate contract for trying other open modes. |
 | The atomic call returns any other error, or the context expires before fallback | Return the applicable error. If the refusal was definitive but the context has since expired, report the context error with `EffectNone`. A denial, mixed failure or lost commit acknowledgement ends the operation. |
 
@@ -1620,9 +1929,12 @@ over an existing regular file in place. Existing destination hard links see the
 new contents. To copy through links, set `Resolution.Symlinks` to
 `FollowSymlinks`. With the default final-component settings, a source link then
 selects its regular-file target, a destination link to an existing regular file
-stays in place, and a dangling destination link gives `ErrNotExist`. To copy
-into a directory, pass the full destination filename. A directory operand gives
-`ErrIsDir` and a special file gives `ErrNotSupported` in the default mode.
+stays in place, and a dangling destination link can create its target under
+an existing parent, just as with `WriteFile`. The
+[directory requirement](#resolution-order) on a trailing slash still
+applies. To copy into a directory, pass the full destination filename.
+A directory operand gives `ErrIsDir` and a special file gives
+`ErrNotSupported` in the default mode.
 [GNU Coreutils, cp invocation](https://www.gnu.org/software/coreutils/manual/html_node/cp-invocation.html)
 
 ```go
@@ -1635,17 +1947,18 @@ const (
 
 type CopyDestinationLink uint8
 const (
-    FollowExistingTarget CopyDestinationLink = iota // Subject to Resolution.Symlinks.
+    FollowDestinationLink CopyDestinationLink = iota // Subject to Resolution.Symlinks.
     RejectDestinationLink
-    CreateDanglingTarget
+    FollowExistingTarget
 )
 
 type CopyOptions struct {
-    NoClobber       bool
-    SourceLink      CopySourceLink
-    DestinationLink CopyDestinationLink
-    Resolution      Options
-    Security        CreateSecurity // Applies only to newly created entries.
+    NoClobber                bool
+    SourceLink               CopySourceLink
+    DestinationLink          CopyDestinationLink
+    DestinationLinkDirectory bool // Directory hint when creating a copy of a source link.
+    Resolution               Options
+    Security                 CreateSecurity // Applies only to newly created entries.
 }
 ```
 
@@ -1655,13 +1968,20 @@ type CopyOptions struct {
 | `SourceLink: RejectSourceLink` | A final source symlink gives `ErrSymlink`. |
 | `SourceLink: PreserveSourceLink` | For a final source symlink, read its stored target and create a symlink with those exact bytes at the literal destination. This operation requires a vacant slot even when `NoClobber` is false. An occupied destination gives `ErrExist`. Dangling source links can be copied. A regular source uses the ordinary file-copy rules. |
 | `DestinationLink: RejectDestinationLink` | A final destination symlink gives `ErrSymlink` when copying regular-file contents in overwrite mode. |
-| `DestinationLink: CreateDanglingTarget` | With `FollowSymlinks`, also permit creation at the resolved target of a dangling final destination link when its parent exists. Apply creation security there. |
+| `DestinationLink: FollowExistingTarget` | With explicit following, require a final destination link to resolve to an existing file. A dangling link gives `ErrNotExist`. A vacant literal name can still be created. |
 | `Resolution` and `Security` | Resolve each operand in its own view with its own hop budget. `RejectSymlinks` refuses any link that would need traversal. Reading a link for preservation and testing literal occupancy require no final-link traversal. New entries use destination creation defaults unless explicit settings are supplied. Overwrites retain the existing file’s ownership and access policy, subject to native write rules. |
 
 Validate both paths and all options before mutation. Unknown enum values give
 `ErrInvalidOptions`. Resolve the source first. A missing or dangling source in
-follow mode gives `ErrNotExist`. For link preservation, call `gofs.Readlink` on
-the source and pass its exact result to `gofs.CreateSymlink` at the destination.
+follow mode gives `ErrNotExist`. For link preservation, call `FS.Readlink` on
+the source and pass its exact result to `FS.CreateSymlink` at the destination.
+Pass `SymlinkOptions{Security: opts.Security, Directory: opts.DestinationLinkDirectory}`.
+This preserves the link text and lets callers choose the destination's
+native link kind. On Windows the default creates a file symlink. Set
+`DestinationLinkDirectory: true` for a directory symlink, including one with
+a dangling target. `Copy` does not probe the target or infer its kind from the
+source. The hint applies only when creating a copy of a symlink and has no
+effect on backends with a single link kind.
 A caller assigning ownership across principal authorities supplies explicitly
 mapped destination principals. Principal identity governs ownership. `FileID`
 governs object comparison.
@@ -1676,7 +1996,7 @@ authorized view.
 | Any literal final name, `NoClobber` | Open that name with `Write + Create + Exclusive + RegularOnly`. Apply `Security` at insertion. | An occupied slot gives `ErrExist`. Leave its occupant intact. |
 | Vacant literal final name, overwrite allowed | Use the same exclusive open. A new object is distinct from the live source by construction. | On a confirmed collision at this insertion, re-resolve the destination within the retry budget. |
 | Existing regular file, including a target selected under a permitted final-link policy | Open the resolved file with `Write + RegularOnly`, then compare the live handles as described below. | A missing target at open gives `ErrNotExist`. A replacement file must pass the same identity check. |
-| Dangling final link, explicit following enabled | `FollowExistingTarget` gives `ErrNotExist`. Only `CreateDanglingTarget` permits an exclusive create at the resolved vacant target under an existing parent. | A collision on that permitted create goes through bounded re-resolution. The literal link stays in place. |
+| Dangling final link, explicit following enabled | For a vacant file target under an existing parent, default to exclusive creation with `Security`. A target requiring a missing directory gives `ErrNotExist`. `FollowExistingTarget` gives `ErrNotExist`. | A confirmed collision on the permitted create goes through bounded re-resolution. The literal link stays in place. |
 
 Default traversal rejects a final destination link in overwrite mode. Explicit
 `RejectDestinationLink` also rejects it when intermediate links may be followed.
@@ -1704,15 +2024,22 @@ sequences the following steps.
    comparison. Independent adapters that can identify the same objects may
    expose a common identity domain. Different paths, mount instances and domain
    labels alone cannot prove distinctness.
-3. Once the objects are known to be distinct, call `gofs.Truncate(ctx, dst, 0)`.
+3. Once the objects are known to be distinct, call `dst.Truncate(ctx, 0)`.
    An unsupported refusal leaves the contents intact. After success, write
    through that same handle, already positioned at offset zero. Reopening the
    destination by path here could select an alias installed after the
    comparison.
 
-The vacant-slot branch needs neither identity nor handle truncation. An adapter
-implements each primitive for its own objects. It never receives another
-adapter’s source ID or implements copy policy.
+The vacant-slot branch needs neither identity nor handle truncation.
+
+If identity is unavailable for an existing destination, keep the in-place
+copy refusal. Reading the source first would still allow a later write
+failure to damage the source through a hard link. When the caller accepts
+replacement or rewriting an alias, the proposed
+[`CopyFilePreferAtomic`](#copying-opening-and-overwriting-regular-files)
+captures and closes a bounded source before touching the destination.
+It has different alias and failure semantics, so `Copy` never switches to
+it implicitly.
 
 **Transferring bytes.** Process a positive read count before its accompanying
 error. Write the returned prefix and record the actual write count. Exact
@@ -1734,7 +2061,7 @@ name has been reused. For paths reachable through a common composite view, the
 proposed [move helper](#moving-an-entry-across-mounts) defines when the copy may
 be followed by removal.
 
-The [public helper index](#public-helper-index) lists the signatures. The
+The [public helper index](#public-helper-index) lists the helper signatures. The
 [fallback table](#fallback-coverage-by-feature) gives the minimum guarantee of
 each proposed alternative.
 
@@ -1748,13 +2075,23 @@ link stores its uninterpreted `LinkTarget`. A subview holds a reference to its
 root directory node. An opened file holds a reference to its file node and owns
 its stream offset and access mode.
 
+The creating handle retains its requested access. Subsequent opens check
+the stored owner bits, including when read access is implicit. For example,
+with explicit mode `0000` the creator can still write through a handle
+opened for writing. Reopening that file gives `ErrPermission`.
+
 One shared `sync.RWMutex` is sufficient for an initial implementation. All views
 of the same tree share it. Hold the write lock through each namespace mutation,
 including checking a rename destination or inserting an exclusively created
 file. At `OpenDir`, copy the entries and their metadata under the read lock,
 including the two optional principal values. Release the lock and sort the
-snapshot by raw name bytes. Serve batches from that snapshot. An unchanged tree
-yields the same sequence across opens, insertion orders, and batch sizes.
+snapshot by raw name bytes. `OpenDir` uses memory proportional to the
+entire directory, even for a single-entry read. Serve batches from that
+snapshot. A first read that takes every entry can transfer the array
+directly. When a read splits the snapshot, copy each batch into its own
+array, including the final remainder. A caller retaining one small batch
+can then release the rest by closing or draining the cursor. An unchanged
+tree yields the same sequence across opens, insertion orders and batch sizes.
 Synchronize file contents across handles and document how each handle protects
 its offset. Renaming or unlinking an entry preserves identity for outstanding
 handles.
@@ -1892,8 +2229,8 @@ through pointers.
 | --- | --- |
 | `Open(Read)`, `RegularOnly`, `Coherent` | Admit regular files at any depth. Grant `Read + Coherent` on admitted regular files because every handle sees one immutable revision. On a read open, a directory gives `ErrIsDir`, a final symlink gives `ErrSymlink`, and unsupported special-file access gives `ErrNotSupported`. Each file has an independent stream offset. Callers serialize operations that share the stream cursor. |
 | Tar, inflated tar, or ZIP Store | Report the checked logical size. Offer `Size`, `io.ReaderAt` and `io.Seeker` over the member only. For Store, first check equality of compressed and logical sizes and verify the complete member CRC before returning a handle, even for empty files. Cache successful verification against the immutable member. An overlong `ReadAt` returns the bytes available and `io.EOF` without crossing into padding or the next member. It preserves the stream cursor. |
-| ZIP Deflate | Stream with a fresh decoder. Reject excess output before delivering it beyond the declared length. Verify the final compressed extent, decoded length and CRC through EOF. An early close releases the decoder without draining or certifying the unread suffix. The central directory supplies a declared size. The baseline reserves known size for checked lengths, so it reports `SizeKnown=false` for these files and omits `Size`, `io.ReaderAt` and `io.Seeker`. A separately qualified implementation can expose them after acquiring a bounded, verified decoded copy. |
-| Mutations | For valid requests on a live image, deny `Open` with `Write` or `Create` (including `Read + Create`) with `ErrPermission` before lookup. On the view, implement policy denial for namespace and metadata mutations and for `CheckDirSync` and `SyncDir`. On the file, deny `Sync` and `TryLockExclusive` and omit the writable-only `Truncate` capability. A denied `WriteAtomic` consumes no input. Open files reject `Write` with zero bytes and `ErrPermission`, and omit `io.WriterAt`. Apply the existing validation, closure and absent-method rules. |
+| ZIP Deflate | Stream with a fresh decoder. Reject excess output before delivering it beyond the declared length. Verify the final compressed extent, decoded length and CRC through EOF. An early close releases the decoder without draining or certifying the unread suffix. The central directory supplies a declared size. The baseline reserves known size for checked lengths, so it reports `SizeKnown=false` for these files and returns `ErrNotSupported` from `Size`. It omits `io.ReaderAt` and `io.Seeker`. A separately qualified implementation can support all three after acquiring a bounded, verified decoded copy. |
+| Mutations | For valid requests on a live image, deny `Open` with `Write` or `Create` (including `Read + Create`) with `ErrPermission` before lookup. On the view, implement policy denial for namespace and metadata mutations and for `CheckDirSync` and `SyncDir`. On the file, deny `Truncate`, `Sync` and `TryLockExclusive` with `ErrPermission`. A denied `WriteAtomic` consumes no input. Open files reject `Write` with zero bytes and `ErrPermission`, and omit `io.WriterAt`. Apply the existing validation, closure and absent-method rules. |
 
 `gofs.Identity` returns one opaque domain for the captured image and one object
 ID per regular-file node, shared by its hard links. Views and wrappers over that
@@ -1952,18 +2289,28 @@ time. Files such as `native_linux.go`, `native_windows.go` and
 respectively. Additional platforms follow the same layout.
 
 `OpenLocal(root string, opts LocalOptions) (FS, error)` accepts the explicit
-host directory at construction. Document how its host path selects the initial
-directory, including symlinks in that path. After construction, the acquired
+host directory at construction. Accept one optional trailing native separator
+after a final component. Preserve the volume root and reject repeated
+separators. Do no other cleaning. Document how the host path selects the
+initial directory, including symlinks in that path. After construction, the acquired
 directory handle anchors all operations. For example, the virtual path
 `/src/main.go` uses the same spelling whether the host root is `C:\work` or
 `/srv/work`. A `Sub` repeats the selection within the current view. Validated
 path strings alone cannot preserve directory identity through concurrent
 renames.
 
+Native backends accept any filesystem type that the host exposes through
+the supported path and handle interfaces. Never gate an operation on a list
+of filesystem names, magic values or tested deployments. Document the native
+semantics needed by each operation. Check API availability and handle
+reported errors. Do not run probes to test whether the filesystem tells the
+truth. A read or ordinary write requires no support for unrelated operations
+such as append, locking or durable publication.
+
 | Platform | Implementation requirement and evidence |
 | --- | --- |
 | Linux | Bind the root once. Use a kernel-scoped lookup for each object acquisition and apply the [slot rules](#linux-namespace-mutations) to name changes. |
-| macOS | Bind a directory descriptor. Use one literal name for a direct child. For a deeper operand, establish membership under the receiving root for the duration required by that operation. See the [Darwin operation mapping](#macos-operations). |
+| macOS | Bind a directory descriptor. Use a scoped whole-path operation where available or walk literal directories from that descriptor. See the [Darwin operation mapping](#macos-operations). |
 | Other Unix systems | Use the available descriptor-relative primitives and verify each advertised operation on that OS. The final open, mutation, or metadata call must preserve the no-follow decision. A preliminary metadata check cannot guarantee a later pathname lookup sees the same entry. |
 | Windows | Bind a directory handle and select validated names relative to it. The [Windows mapping](#windows-roots-names-and-reparse-points) covers host roots, NT name syntax, reparse tags and the lifetime of the root. |
 
@@ -1975,6 +2322,72 @@ that platform. Verify the chosen method on each supported platform. Return
 guarantees cannot be met. [Go package documentation](https://pkg.go.dev/os#Root)
 · [Go's design discussion](https://go.dev/blog/osroot)
 
+### Native regular-file opens
+
+For `RegularOnly`, `Truncate` and `Coherent`, including the opens used by
+`WriteFile` and `Copy`, prefer a kernel type check or data access to the same
+object already inspected through a metadata handle. When neither is available,
+support existing regular files on shared trees with these checks.
+
+1. Inspect the literal entry without following links. Reject an observed
+   link, directory or special file before requesting stream access.
+2. Open the existing name with no following, creation or truncation. Use
+   nonblocking acquisition and suppress controlling-terminal acquisition
+   where supported. Preserve requested access and append mode.
+3. Check the actual opened handle. Close it on a kind mismatch or failed
+   check. Restore normal blocking mode, preserving other flags. Close on
+   failure. Check any requested coherence before changing the file.
+4. Only a verified regular handle can be returned, read, written or truncated.
+   Apply any requested truncation through that same handle.
+
+A replacement regular file can win the second lookup. Even on a correct
+filesystem, a substituted FIFO can briefly acquire a peer or a device can
+react to being opened and closed. The checks prevent data I/O and truncation
+on such objects. They cannot undo open-time effects or guarantee every device
+opens without blocking. Callers that cannot tolerate those effects must keep
+special files out of the tree or prevent concurrent substitution.
+`EffectNone` describes the requested file or namespace change and gives no
+guarantee about incidental device behavior.
+
+Keep the original access policy and traversal constraints. A permission
+denial, I/O failure or ambiguous result does not authorize a weaker retry.
+Only confirmed absence of the virtual entry can lead to exclusive insertion.
+Creating a new regular file exclusively needs no second lookup.
+
+### Nested paths on macOS and Windows
+
+An operation available on a direct child also accepts nested paths under
+existing directories. Apply the same access, entry kind, creation and storage
+rules at each depth. A missing ancestor gives `ErrNotExist`, an intermediate
+link gives `ErrSymlink`, and an ordinary file used as a directory gives
+`ErrNotDir`. An inability to lock out every concurrent rename is never by
+itself a reason for `ErrNotSupported`.
+
+Start each operation and each retry at the receiving root. Prefer one
+root-relative native operation that enforces all required traversal and leaf
+rules. Otherwise open one literal directory at a time, keep the selected
+parent live through the final relative call, and release temporary handles on
+every exit. Use a guard that prevents displacement where available. Keep the
+interval between parent selection and use short. If a move is detected before
+any effect, restart within a finite budget or report `ErrConflict`. Never replay
+a change whose outcome is uncertain.
+
+**What a concurrent rename can change.** If another process replaces
+`/reports` before selection, `Open("/reports/file.txt")` can use the replacement
+directory. If it moves the selected directory or an ancestor outside the view
+during the call, the remaining walk can read or create a file there, bind a
+subview there, or change an entry there. This can include a child added after
+the move. A rename can be affected on either side. The same risk applies to
+staging and cleanup. A fresh call resolves the path again. An issued handle
+continues to refer to its selected object.
+
+Document which operations prevent moves, which can continue through a moved
+directory, and when the risk starts and ends. Callers needing strict
+confinement must prevent competing moves for that interval. Use `Sub` when
+the selected directory should remain the target wherever it moves. Continue
+to enforce no-follow traversal, exclusive creation, requested access controls,
+and any advertised atomicity or durability guarantees.
+
 ### Linux support at a glance
 
 `OpenLocal("/srv/app", LocalOptions{})` selects an ordinary host directory.
@@ -1985,18 +2398,19 @@ baseline makes no assumption that they use this Go package.
 | --- | --- |
 | Read `/config/current`, inspect a link, or bind `Sub("/data")` | Select the full path from the receiving root in a single scoped lookup. The issued handle continues to refer to the selected object. |
 | Create `/ready`, remove `/old`, or rename two children of the root | Operate on basenames relative to the bound root, subject to rights and support for the requested operation. |
-| Create `/data/ready` or rename into or out of `/data` | On the shared tree, decline an unguarded nested name change with `ErrNotSupported`. A caller that intends to keep writing to **that directory wherever it moves** can call `Sub("/data")` and create `/ready` on the returned view. |
-| Open an existing file with `RegularOnly`, or run a helper that requires it | Prefer a kernel type-checked open. On older kernels a backend can inspect a descriptor and reopen that exact regular file for I/O. Where neither mechanism nor an enforced entry-kind restriction is available, an existing regular file gives `ErrNotSupported`. Exclusive creation has a separate path. |
+| Create `/data/ready` | If `/data` exists, create with the full path from the view root. See the [rename race](#linux-namespace-mutations). An explicit `Sub("/data")` instead targets that directory wherever it moves. |
+| Create a directory or link under `/data`, remove a child or rename into or out of it | Support nested names. Select each parent from the root and keep it open for the operation. A move can affect either side of a rename. |
+| Open an existing file with `RegularOnly`, or run a helper that requires it | Prefer a kernel type check, then a pinned reopen. If both are unavailable, [check the entry and the opened descriptor](#regular-file-admission). |
 | Request coherent I/O, an ownership lock, persistence, or atomic publication | Decide each guarantee for the opened object or destination storage. A process-wide “Linux supports it” bit cannot describe two different mounts in one view. |
 
-For example, if both components are missing, `gofs.MkdirAll` on `/data/cache`
-can create `/data` and then get `ErrNotSupported` on `/data/cache`. The first
-directory remains. If the caller owns a particular data directory, binding it
-first gives the caller a stable parent for subsequent creations.
+For example, `gofs.MkdirAll` on `/data/cache` can create both components
+through the original view. If a later call fails, the first directory
+remains. Use `Sub` to target a specific directory wherever it moves.
 
 ### Linux path resolution
 
-**Bind the root.** Accept a canonical absolute host directory at construction.
+**Bind the root.** Accept an absolute host directory. Strip one optional
+trailing slash after a component, keeping `/` intact and rejecting `//`.
 Apply the canonical path grammar to the host bytes, including its checks for dot
 components, redundant separators and NUL. Preserve non-UTF-8 names. Open the
 process root `/` with `O_PATH | O_DIRECTORY | O_CLOEXEC`. For any other root,
@@ -2018,8 +2432,8 @@ change the authority used for the final lookup.
 | --- | --- |
 | `Sub` | Use `O_PATH \| O_DIRECTORY` on the full path. For `Sub("/")`, use an independent close-on-exec fd reference to the current directory. Search and read permission are checked as required by later operations. |
 | `OpenDir` | Open a fresh `O_RDONLY \| O_DIRECTORY` description. At the root, open the literal internal name `.` relative to the bound fd. Duplicating a readable fd would share its directory offset. |
-| `ReadDir` | Consume the selected cursor. Omit dot entries, copy raw name bytes and buffer unused records. For `DT_UNKNOWN` or additional fields, use `fstatat(cursorFD, basename, …, AT_SYMLINK_NOFOLLOW)`. Build one entry from one metadata observation. Skip a child that disappeared before inspection and keep reading to fill a batch or reach EOF. Latch other failures under the [cursor contract](#directory-enumeration). [Linux directory entries](https://man7.org/linux/man-pages/man3/readdir.3.html) |
-| `Lstat`, `Readlink` | Select with `O_PATH \| O_NOFOLLOW`. This combination returns a descriptor for a final link itself. Use `fstat` on the fd and, for a link, `readlinkat(fd, "", …)`. Grow a full buffer and use the returned byte count. At the root, stat the bound fd directly. `Readlink("/")` gives `ErrNotSymlink`. [Reading a link](https://man7.org/linux/man-pages/man2/readlink.2.html) |
+| `ReadDir` | Consume the selected cursor. Omit dot entries, copy raw name bytes and buffer unused records. For `DT_UNKNOWN` or additional fields, use `fstatat(cursorFD, basename, …, AT_SYMLINK_NOFOLLOW)`. Build one entry from one metadata observation. Skip a child that disappeared before inspection and keep reading to fill a batch or reach EOF. Retain uninspected names on cancellation. Latch other failures under the [cursor contract](#directory-enumeration). [Linux directory entries](https://man7.org/linux/man-pages/man3/readdir.3.html) |
+| `Lstat`, `Readlink` | Select with `O_PATH \| O_NOFOLLOW`. This combination returns a descriptor for a final link itself. Inspect the fd with `statx` and `AT_EMPTY_PATH` or an equivalent descriptor stat. For a link, use `readlinkat(fd, "", …)`. Grow a full buffer and use the returned byte count. At the root, stat the bound fd directly. `Readlink("/")` gives `ErrNotSymlink`. [Reading a link](https://man7.org/linux/man-pages/man2/readlink.2.html) |
 | `Chmod`, `Chown`, `SetModTime` | Select as for `Lstat`. Use a supported fd operation on that object. Use empty-path operations where supported. Examples are `fchmodat2` with `AT_EMPTY_PATH`, `fchownat` with `AT_EMPTY_PATH \| AT_SYMLINK_NOFOLLOW` and native `-1` for an omitted principal, and `utimensat` with the corresponding literal-entry flags and `UTIME_OMIT` for access time. Ordinary Linux symlink permissions are fixed. Check kernel support for each flag combination. [Mode](https://man7.org/linux/man-pages/man2/fchmodat.2.html) · [Owner](https://man7.org/linux/man-pages/man2/fchownat.2.html) · [Times](https://man7.org/linux/man-pages/man2/utimensat.2.html) |
 
 A literal selection with `O_PATH | O_NOFOLLOW` can return the final link itself.
@@ -2056,16 +2470,15 @@ requests. Choose exactly one of `O_RDONLY`, `O_WRONLY` and `O_RDWR`. Set
 
 | Requested open | First action | When the call may change the file or its name |
 | --- | --- | --- |
-| Existing only | Select the full path from the receiving root. For `RegularOnly`, `Coherent` or `Truncate`, use the admission rules below. | Omit `O_TRUNC` during acquisition. Once the selected fd satisfies the requested guarantees, apply `ftruncate(fd, 0)` on that same writable fd if requested. |
-| `Create + Exclusive` | Check the parent and the creation policy. Submit an exclusive insertion with `O_CREAT` and `O_EXCL` on one confined basename. | The insertion claims the slot and creates a regular file with its initial access policy. A confirmed occupied slot gives `ErrExist`, including a dangling link. |
+| Existing only | Select the full path from the receiving root. Linux applies the regular-file checks below to every stream. | Omit `O_TRUNC` during acquisition. Once the selected fd satisfies the requested guarantees, apply `ftruncate(fd, 0)` on that same writable fd if requested. |
+| `Create + Exclusive` | Check the parent and the creation policy. Pass the full relative path to scoped `openat2` from the view root with `O_CREAT` and `O_EXCL`. | The insertion claims the slot and creates a regular file with its initial access policy. A confirmed occupied slot gives `ErrExist`, including a dangling link. |
 | `Create` without `Exclusive` | Try the existing-file branch first. Valid creation settings have no effect there. | Only `ErrNotExist` from **virtual entry selection** permits an insertion attempt. Resolve the parent from the original root. Apply the exclusive branch under the slot rules. On a confirmed collision, return to existing-file selection within the call’s retry budget. |
 
-Before insertion, establish creation security and all requested guarantees for
-the new object from the parent and storage configuration. If a guarantee depends
-on facts available only after creation, decline before exposing the name. A
-vacant nested slot on a shared tree follows the
-[namespace mutation rules](#linux-namespace-mutations). For ordinary streams
-that admit special files, document supported kinds and blocking behavior.
+Before insertion, validate creation settings and select flags that provide
+the requested guarantees. Refuse unsupported settings before exposing a
+name. Rely on the [underlying filesystem](#linux-file-handles-and-storage-guarantees)
+to implement those flags. A vacant nested slot on a shared tree follows the
+[namespace mutation rules](#linux-namespace-mutations).
 
 Transfer one independently owned file description to the returned handle.
 Preserve errors from releasing intermediate resources. A failure after insertion
@@ -2075,55 +2488,81 @@ entry.
 
 ### Regular-file admission
 
-A caller that requires a regular file must be able to reject a FIFO or device
-before invoking its stream open. This applies to `WriteFile`, both regular-file
-opens in an overwrite copy, and coherent opens. Choose a qualified mechanism
-before submitting an operation with effects.
+Linux implements [native regular-file opens](#native-regular-file-opens)
+in this order. Each pathname lookup starts at the bound root with the same
+scoped no-symlink resolution. Descriptor checks require the native type
+`S_IFREG`. Use the same descriptor stat as `Lstat`. A Go `FileMode` with
+zero type bits alone cannot establish that Linux reported a regular file.
 
 | Mechanism | Selection and access |
 | --- | --- |
 | Kernel type check | Prefer scoped `openat2` with `OPENAT2_REGULAR` in the 64-bit `how.flags`. A successful open grants the requested access. On `EFTYPE`, a fresh scoped literal selection can identify an observed directory or special file. If it selects a regular file, retry the type-checked acquisition within the same budget. [openat2(2)](https://man7.org/linux/man-pages/man2/openat2.2.html) |
-| Reopen a pinned regular file | Select the full virtual path once with scoped `O_PATH` and `O_NOFOLLOW`. Inspect the fd with `fstat`. For a regular file, hold the fd live through a trusted reopen that obtains a fresh description of **that object** with the requested access. Omit create, exclusive and truncate flags. Apply storage checks and any requested truncation on the resulting description. A rename or unlink after selection leaves the identity decision valid. [pathrs-lite Reopen](https://pkg.go.dev/github.com/cyphar/filepath-securejoin/pathrs-lite#Reopen) |
-| Backend enforces the allowed kinds | An independently enforced storage rule may guarantee that a stream open cannot reach a special file. Document the rule and its coverage of every writer and relevant mount before using it. |
-| None available | A literal selection can still identify a link (`ErrSymlink`), directory (`ErrIsDir`), special file (`ErrNotSupported`) or missing name. An existing regular file gives `ErrNotSupported` before stream I/O. A vacant slot can still take the exclusive-create path. |
+| Reopen a pinned regular file | Select the full virtual path once with scoped `O_PATH` and `O_NOFOLLOW`. Check the type on the pinned fd. For a regular file, hold the fd live through a trusted reopen that obtains a fresh description of **that object** with the requested access. Omit create, exclusive and truncate flags. Apply any requested truncation on the resulting description. A rename or unlink after selection leaves the pin valid. [pathrs-lite Reopen](https://pkg.go.dev/github.com/cyphar/filepath-securejoin/pathrs-lite#Reopen) |
+| Check before and after opening | When pinned reopening is unavailable, use the regular-file observation on the pin as the preliminary check. Open the full name again with `O_NONBLOCK`, `O_NOFOLLOW` and `O_NOCTTY`, omitting creation and truncation. Check the type on the resulting fd. Clear only `O_NONBLOCK` on an accepted regular file. [Linux open(2)](https://man7.org/linux/man-pages/man2/open.2.html) |
 
 **Trusted reopen.** Use a hardened reopen routine that verifies the procfs
 descriptor directory for the calling task and protects the fd entry against
-substitution. Qualify it on storage where reopening a regular inode preserves
-the selected object. Pass the adapter-owned live fd and internal access flags.
+substitution. Rely on reopening the live descriptor to preserve the selected
+object. A comparison of device and inode numbers across reopen is unnecessary
+and can reject legitimate copy-up. Pass the live fd and internal access flags.
 Keep virtual paths and link text out of this routine. Reject a pinned link,
 directory or special file before calling it. Reopening checks access under the
-calling credentials. Propagate denial and I/O failures at that step. If procfs
-is unavailable or the routine cannot establish its identity, this mechanism is
-unavailable. A plain `dup` of an `O_PATH` fd still lacks stream access.
+calling credentials. Only a confirmed lack of support permits the fallback.
+Propagate denials, I/O errors and unexpected procfs validation failures.
+A plain `dup` of an `O_PATH` fd still lacks stream access.
 [Linux descriptor access](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)
 ·
 [Go implementation precedent](https://pkg.go.dev/github.com/cyphar/filepath-securejoin/pathrs-lite#Reopen)
 
 Linux man-pages documents the type flag from Linux 7.2. Probe it independently
 of baseline scoped lookup. A successful reopen grants stream access. Coherence,
-append, locking and durability each require their own storage checks.
+append, locking and durability each have their own storage requirements.
 [openat2(2)](https://man7.org/linux/man-pages/man2/openat2.2.html)
 
 ### Linux namespace mutations
 
-A bound root is itself a stable parent. Keeping an fd to a **nested** parent
-proves its identity, but another process can move it outside the receiving view
-before a name changes. The shared-tree backend therefore refuses an unguarded
-nested mutation before its first effect. A backend that mediates all relevant
-movers may hold its guard from parent selection through commit. Both parents of
-a rename need protection at once. A caller option asserting that a tree is
-private, a second ancestry check, and a mutex local to one adapter provide no
-such authority.
+A bound root is a stable parent. For a nested regular file, `Open` checks
+the parent to diagnose traversal errors before submission, closes that
+descriptor, and submits the full relative path to
+[scoped openat2](https://man7.org/linux/man-pages/man2/openat2.2.html)
+from the original root. This applies to both exclusive and nonexclusive
+creation. If the parent moves before that syscall, the new lookup can select
+a replacement directory or fail. It cannot follow a replacement symlink.
+
+**Rename race.** The kernel can select a parent and then insert the file
+while another process moves that directory or an ancestor outside the view.
+A file can therefore appear outside the view even if the call reports an
+error. Callers that require confinement at insertion must prevent these moves.
+A later ancestry check cannot undo exposure. Never unlink a possibly
+replaced name to compensate for a failed open.
+
+**Other name changes.** Support nested `Mkdir`, `CreateSymlink`, `Remove`,
+`Rename` and publication wherever the corresponding direct operation works.
+Prefer a scoped whole-path primitive when available. Otherwise resolve the
+full parent path with scoped `openat2` and `O_PATH | O_DIRECTORY`. Keep each
+parent open through its relative operation and release it on every exit.
+Bind both parents for rename. Reuse one parent for two entries in the same
+directory. Prevent moves when possible and minimize the interval before use.
+A detected move before any effect permits a bounded restart from the root
+or `ErrConflict`. Never retry after an uncertain mutation.
+
+Either parent or an ancestor can move after selection. The call may then
+change a name outside the view, including during staging or cleanup. A
+replacement at the old parent path does not redirect a retained descriptor.
+A later path call starts again at the receiving root. Callers requiring
+confinement throughout the operation must prevent competing moves. Lack of
+a move guard alone never disqualifies a nested path.
+
 [Linux directory descriptors](https://man7.org/linux/man-pages/man2/open.2.html)
 
-| Change | Operation after parent confinement is established |
+| Change | Linux operation |
 | --- | --- |
-| File, directory or link creation | Create a vacant file as above, use `mkdirat` for a directory, and `symlinkat` for an opaque link target. Use exactly one validated basename. Requested creation policy must hold on first exposure. |
+| File creation | Use the full scoped create above. Apply the requested mode at insertion. |
+| Directory or link creation | Use `mkdirat` for a directory and `symlinkat` for an opaque link target. Use exactly one validated basename under the selected parent. Requested creation policy must hold on first exposure. |
 | Removal | Use `unlinkat` with flags zero for a non-directory or `AT_REMOVEDIR` for a directory. The kernel checks emptiness. A confirmed directory/type mismatch can switch forms within a bounded retry. Preserve a permission denial or uncertain result. A final link is an entry in its own right. [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html) |
-| Ordinary rename | Use `renameat2` with `RENAME_NOREPLACE` for the default policy. With `Replace: true`, use flags zero or the equivalent `renameat`. In each case pass a confined parent and one basename for each operand. Map the source/destination kind mismatches to the [rename outcomes](#rename). Preserve native cross-mount refusal. An occupied-destination precheck cannot implement no-replace. [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) |
-| `RenameAtomic` | The portable contract orders observations of **both** names. Linux documents atomic replacement at the destination and permits an interval when both names refer to the moved file. The ordinary shared-tree adapter therefore declines this stronger operation by default. A provider may qualify it for a specific storage configuration or mediate every relevant observer and writer across the change. An ancestry guard alone covers neither observation nor publication. [Linux rename visibility](https://man7.org/linux/man-pages/man2/rename.2.html) |
-| `WriteAtomic` | A shared parent fd and a private staging inode do not protect the destination's kind, owner or ACL through replacement. The baseline declines before staging. A qualified provider must control the staging object and enforce the [publication conditions](#publishing-an-atomic-write) at commit, including metadata changes through other aliases or fds. Cleanup must address a still-owned staging entry inside the view. |
+| Ordinary rename | After exact-path no-ops, use `renameat2` with `RENAME_NOREPLACE` for the default policy. With `Replace: true`, use flags zero or the equivalent `renameat`. In each case pass the selected parent and one basename for each operand. Map the source/destination kind mismatches to the [rename outcomes](#rename). Preserve native cross-mount refusal. An occupied-destination precheck cannot implement no-replace. [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) |
+| `RenameAtomic` | Use the same native rename as above when it provides atomic destination visibility. Enforce no-replace at submission when requested. Both names may transiently point to the moved file. [Linux rename visibility](https://man7.org/linux/man-pages/man2/rename.2.html) |
+| `WriteAtomic` | For a vacant name prefer a linkable `O_TMPFILE` in the selected directory and publish with `linkat` using a supported descriptor source. Omit `O_EXCL` on the anonymous open. Otherwise use a protected staging name and no-replace rename. For an existing file apply the [replacement checks](#publishing-an-atomic-write) separately. [Anonymous staging](https://man7.org/linux/man-pages/man2/open.2.html) · [Publishing by descriptor](https://man7.org/linux/man-pages/man2/link.2.html) |
 
 An explicit `Sub("/data")` changes which directory the caller authorizes as
 root. A helper executing `RemoveAll("/data/tree")` on the original view keeps
@@ -2131,6 +2570,15 @@ that original boundary for every mutation. It cannot obtain more authority by
 rebinding a nested parent internally.
 
 ### Linux errors and capability checks
+
+`OpenDir` can succeed on a readable directory without search permission.
+`ReadDir` inspects each child to report its kind. If that inspection is
+denied, report `ErrPermission` for the single failure and latch it on the
+cursor. Restore access and open a fresh cursor to retry. Keep `OpError.Path`
+at the original directory and set `Component` to the original virtual path
+plus the child's name when representable. This identifies the failed
+observation even if enumeration also failed. A concurrent move may have
+changed the current spelling. A vanished child can be skipped.
 
 Probe baseline `openat2` with a valid, side-effect-free scoped open of `.` on
 the bootstrap directory. A confirmed unavailable syscall or required resolver
@@ -2143,7 +2591,7 @@ syscall filter can produce a different outcome.
 
 | Where the error arose | Portable interpretation |
 | --- | --- |
-| Scoped traversal | `ELOOP` from no-symlink resolution gives `ErrSymlink`. `EXDEV` from the scope check gives `ErrEscape`. Preserve `ENAMETOOLONG` as a native limit. |
+| Scoped traversal | `ELOOP` from no-symlink resolution gives `ErrSymlink`. `EXDEV` from the scope check gives `ErrEscape`. Map a path operation’s `ENAMETOOLONG` to `ErrNameTooLong` and preserve the native cause. |
 | Create, remove or rename | A confirmed `EEXIST` gives `ErrExist` for exclusive create or no-replace rename. For nonempty directory removal or replacement, the applicable `ENOTEMPTY` or equivalent means `ErrNotEmpty`. |
 | Rename between mounts | Native rename `EXDEV` gives `ErrCrossDevice`, including between distinct mount points backed by the same filesystem. |
 | Denial or failure | Map an access denial (`EACCES`, `EPERM`, or a read-only mount rejecting a write) to `ErrPermission` and preserve the native cause. Resource exhaustion, I/O failure and ambiguous `EINVAL` retain their cause. Interpret `EINVAL` as unavailable functionality only for a validated, otherwise unambiguous request. A directory move below itself is an invalid path. |
@@ -2152,15 +2600,15 @@ syscall filter can produce a different outcome.
 Keep the failing step, native cause and caller’s virtual paths available for
 diagnosis. Preserve a scoped lookup’s `EAGAIN` if its retry budget runs out. For
 `ENOENT`, distinguish three cases. A missing virtual entry can enter the create
-branch. A confirmed missing reopen facility gives `ErrNotSupported` when no
-other qualified mechanism exists. An unexpected failure to reopen an
-already-pinned fd is an operational error at that step. Neither reopen failure
-authorizes insertion.
+branch. A confirmed missing reopen facility permits a checked open by name.
+A missing internal fd entry is an operational error at the reopen step.
+Neither reopen failure establishes a vacant virtual name. Confirm any
+subsequent stream-open `ENOENT` with a scoped literal lookup before insertion.
 [openat2(2) errors](https://man7.org/linux/man-pages/man2/openat2.2.html)
 
 Treat kernel features, storage semantics and permissions separately. A positive
-syscall probe establishes that the kernel recognizes a request. Establish
-coherence, locking and durability on the selected mount and configuration.
+syscall probe establishes that the kernel recognizes a request. Document
+which mount semantics the request relies on.
 Recheck authority at invocation. A read-only mount or a denied reopen retains
 its permission outcome.
 
@@ -2199,6 +2647,26 @@ encode the native “leave unchanged” sentinel.
 
 ### Linux file handles and storage guarantees
 
+The Linux adapter relies on the following properties only when the operation
+uses them. The mount may be local, layered, remote or volatile.
+
+| Operation | Required host behavior |
+| --- | --- |
+| Lookup and enumeration | Honor scoped no-follow lookup, report the selected kind, keep descriptor bindings live, and return each immediate child of an unchanged directory once per scan. |
+| Existing stream | Preserve ordinary file contents and independent offsets. Pinned reopening requires access to the same object through procfs. The fallback by name needs accurate descriptor metadata and restorable status flags. None requires stable inode numbers across time. |
+| New name | Honor `O_CREAT \| O_EXCL` atomically and report an occupied name without changing it. Even nonexclusive creation uses this for insertion so a concurrent winner can be reopened safely. Enforce any requested access restrictions at first exposure. |
+| Truncate | Apply `ftruncate` to the selected regular file. |
+| Append | Place each native write at the current EOF atomically with respect to concurrent writers. |
+| Coherent | Make completed writes and length changes visible across participating handles on the same file, including readers at an earlier EOF. |
+
+A filesystem that silently ignores an operation's flags can invalidate its
+guarantee. The adapter cannot infer this from a successful call. For example,
+a network client that simulates append can lose concurrent writes. A layered
+mount can leave a reader on the lower object after copy-up. Use coherent
+access only where the participating handles see the same live file.
+[Linux open flags](https://man7.org/linux/man-pages/man2/open.2.html) ·
+[OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
+
 Each successful independent `Open` returns a fresh open file description. Keep
 the fd, granted access, append flag, close state and any acquired lock with the
 handle. Expose seek and positioned I/O only for storage that supports them. The
@@ -2209,7 +2677,7 @@ error still satisfies a Go interface assertion. Apply the
 | API | Linux implementation and condition for offering it |
 | --- | --- |
 | Stream, seek and positioned I/O | Use ordinary reads/writes, `lseek` where meaningful, and `pread` / `pwrite` for independently positioned I/O. Keep any transferred byte count when returning an error. Return EOF for a nonempty read at end of file and a non-nil error on a short write. Omit `io.WriterAt` for append handles. Linux `pwrite` on an `O_APPEND` description can append even when given offset zero. Require a mount with correct concurrent append semantics before offering append. [Positioned I/O](https://man7.org/linux/man-pages/man2/pread.2.html) · [Append](https://man7.org/linux/man-pages/man2/open.2.html) |
-| `Size`, `Truncate`, `Coherent` | Use `fstat` for logical length on storage with an authoritative `st_size`. Use `ftruncate` on the writable, non-append file description and preserve its stream offset. Grant coherent opens only when participating handles, including independent clients, observe completed writes and length changes under the [visibility contract](#cross-handle-visibility). A pseudo-file can report regular-file type without a meaningful length. |
+| `Size`, `Truncate`, `Coherent` | Use `fstat` for logical length on storage with an authoritative `st_size`. Use `ftruncate` on the selected writable descriptor for open-time truncation, including in append mode. Use the same descriptor for later resizing, preserving the offset and any `O_APPEND` setting. Grant coherent opens only when participating handles, including independent clients, observe completed writes and length changes under the [visibility contract](#cross-handle-visibility). A pseudo-file can report regular-file type without a meaningful length. |
 | `Identity` | On a qualified local filesystem, encode the device and inode from `fstat` in a domain shared by views that can compare those identifiers. Compare while both handles are live. A per-view token breaks alias detection. OverlayFS inode behavior depends on its layers and configuration. If copy-up or aliases break the required equality, decline identity there and preserve any copy destination. [Inodes](https://man7.org/linux/man-pages/man7/inode.7.html) · [OverlayFS inode properties](https://docs.kernel.org/filesystems/overlayfs.html) |
 | `TryLockExclusive` | On a qualified local filesystem, use `flock(fd, LOCK_EX \| LOCK_NB)` on the dedicated writable regular file. Serialize acquisition and close for that handle. Record ownership after success and return `ErrLocked` on reacquisition by the same handle. Native `flock` accepts that reacquisition. Map contention on another description to `ErrLocked`. Closing the final reference releases the lock. Keep private duplicates from outliving the owner. NFS and SMB mount settings can change the exclusion domain. [Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html) |
 | `Sync` | Use `fsync` on the opened writable regular file where the documented store honors the persistence contract. Retain a reported writeback failure, such as delayed `EIO` or `ENOSPC`, for this handle. A subsequent sync on the same handle must still report that failure if it could cover lost data. [Linux file sync](https://man7.org/linux/man-pages/man2/fsync.2.html) |
@@ -2235,44 +2703,40 @@ can offer coherent reads and locks while declining power-loss durability even if
 its `fsync` returns success. For a network or layered mount, identify which
 clients participate, where bytes become durable, and which file identities
 survive rebinding. Look at the object actually selected, since one root can
-cover several storage configurations. Match the selected mount and its relevant
-options to the configuration for which the guarantee was established. Where that
-match is unavailable, decline the affected option before its first effect. An
-independent check at invocation still handles denial and operational errors.
+cover several storage configurations. Record the mount and options exercised
+in tests. If the adapter lacks a primitive for a requested guarantee, decline
+that option before its first effect. Preserve native permission and I/O errors.
 
 ### macOS support at a glance
 
-`OpenLocal` binds a host directory once. On an ordinary writable tree, another
-process can move any directory entry it has permission to rename. A request on
-`view` must select its object under that view's root. A change to a name must
-take place while the parent of that name is inside the root. The shared-tree v1
-backend can make both promises for a direct child.
+`OpenLocal` binds a host directory once. Both direct and nested paths start at
+that descriptor. A component walk can continue inside a directory moved during
+the call. See [nested paths on macOS and Windows](#nested-paths-on-macos-and-windows).
 
 | Caller request | Shared-tree v1 result for an authorized caller |
 | --- | --- |
 | `Lstat("/")`, `OpenDir("/")`, `Sub("/")` | Stat the bound directory, start an independent scan, or acquire another view of the same directory. Root removal and either root rename operand give `ErrPermission`. |
 | `Open("/message", Read)`, `Readlink("/latest")`, `Mkdir("/inbox")` | Select one literal name relative to the root. Read an ordinary file, return a link's stored bytes, or claim a vacant directory slot with supported creation settings. |
-| `Open("/inbox/message", Read)` on the original view | If `inbox` is a directory, return `ErrNotSupported`. If the first component is a link, missing, or a non-directory, return `ErrSymlink`, `ErrNotExist`, or `ErrNotDir` respectively. The same decision applies to a nested stat, cursor, subview or mutation. |
+| `Open("/inbox/message", Read)` on the original view | Open the readable file inside `inbox`. Nested stat, directory scans, subviews, creation and supported mutations use the same traversal rules. |
 | `inbox = view.Sub("/inbox")`, then `inbox.Open("/message", Read)` | The caller has selected `inbox` as its root. The open reads a direct child of that directory even after it moves. Closing `view` leaves `inbox` usable. |
-| `gofs.WriteFile` in the bound `inbox` | A vacant name can be created exclusively. Overwriting an existing regular file requires [regular-file admission](#opening-a-macos-file). Without it, the helper returns `ErrNotSupported` and preserves the old bytes. Ordinary copy also needs admission on its source, even with a vacant destination. |
-| Rename or publish an entry | Check both rename parents at commit. No-replace needs volume support. Atomic publication and power-loss durability have [separate requirements](#macos-publication-and-storage). |
+| `gofs.WriteFile` in the bound `inbox` | Create a vacant file exclusively or overwrite an existing regular file through its [verified descriptor](#opening-a-macos-file). Use the same checks on a copy source. |
+| Rename or publish an entry | Resolve both rename parents from the view root and protect both against moves where possible. No-replace needs volume support. Atomic publication and power-loss durability have [separate requirements](#macos-publication-and-storage). |
 
-Only the caller can change the root by requesting a subview. A helper doing
-`MkdirAll("/inbox/new")` can create a missing `/inbox` and then receive
-`ErrNotSupported` at the second step. The first directory remains. When an
-application intends to work with one directory wherever it moves, binding it
-explicitly makes that intention visible at the call site.
+For example, `MkdirAll("/inbox/new")` can create both levels through the
+original view. If a later step fails, directories already created remain.
 
 ### macOS root and handle lifetime
 
-**Construction.** Require a canonical absolute host directory. Validate its
-bytes before calling Darwin. Open the host root `/` as a directory with
+**Construction.** Require an absolute host directory. Allow one trailing
+slash as on Linux. Validate the remaining canonical bytes before calling
+Darwin. Open the host root `/` as a directory with
 close-on-exec. For another path, strip its leading slash and open the relative
 path from that fd with `O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC`. A single
 component can use `O_NOFOLLOW`. The host root contains every ordinary directory
 move in scope during this bootstrap. A link in the constructor path, including a
-system alias, gives `ErrSymlink`. When the deployment cannot enforce whole-path
-no-follow, decline a multi-component constructor with `ErrNotSupported`.
+system alias, gives `ErrSymlink`. If whole-path no-follow is unavailable,
+walk from the host root using directory-only, no-follow opens on individual
+components. If neither method can reject links, return `ErrNotSupported`.
 Transfer or close the bootstrap reference on every exit.
 [Darwin open(2)](https://keith.github.io/xcode-man-pages/open.2.html)
 
@@ -2297,54 +2761,50 @@ successful close. A child view inherits the parent's restrictions. Each view,
 file and cursor owns its references. Report a cleanup failure alongside the
 operation result and retain the caller's virtual paths in diagnostics.
 
-**Deeper operations.** An immutable snapshot can establish stable ancestry for
-reads on paths entirely within that snapshot. A provider controlling every
-relevant namespace writer can guard the ancestor chain from its first selection
-through the leaf lookup or slot change. For rename, both chains must remain
-covered together. Open each intermediate component with directory-only,
-no-follow semantics while the guard is held. A file is a leaf even when Darwin
-recognizes the resource-fork suffix `/..namedfork/rsrc`. For a regular `/report`,
-lookup of `/report/..namedfork/rsrc` gives `ErrNotDir`. A real directory
-component named `..namedfork` remains an ordinary name.
-[XNU pathname lookup](https://github.com/apple/darwin-xnu/blob/main/bsd/vfs/vfs_cache.c)
+**Nested operations.** Prefer a single root-relative call with
+`O_NOFOLLOW_ANY` and, where supported, `O_RESOLVE_BENEATH` for opens that
+can enforce all component rules this way. Otherwise walk from the root with
+directory-only `openat` calls, using `O_NOFOLLOW | O_CLOEXEC` on each
+basename. Use a snapshot for reads or a guard covering relevant movers when
+available. Protect both rename chains together where possible. Without such
+protection an ancestor can move after any step, including before the final
+lookup, modification, or cleanup. A later `F_GETPATH` check cannot establish
+where an earlier operation took effect.
 
-A kernel operation can qualify if its contract covers the instant of leaf
-selection or namespace change. `O_NOFOLLOW_ANY` covers symlink traversal and
-`O_RESOLVE_BENEATH` constrains lookup relative to its starting fd. Check the
-guarantee under ordinary ancestor moves before enabling a deeper operation. An
-intermediate descriptor identifies a directory wherever it moves. A later path
-check, `F_GETPATH`, a read-only wrapper, or a lock held by this process alone
-cannot establish membership at the earlier instant. Apply this decision
-independently to lookup, mutation and staging.
+A file is a leaf even when Darwin recognizes the resource-fork suffix
+`/..namedfork/rsrc`. For a regular `/report`, lookup of
+`/report/..namedfork/rsrc` gives `ErrNotDir`. Walk the components individually
+if needed to enforce this. A real directory component named `..namedfork`
+remains an ordinary name.
+[XNU pathname lookup](https://github.com/apple/darwin-xnu/blob/main/bsd/vfs/vfs_cache.c)
+·
 [Darwin open(2)](https://keith.github.io/xcode-man-pages/open.2.html) ·
 [XNU open implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c)
 
 ### macOS operations
 
-In this table, `d` is the receiving view's live directory descriptor and `n` is
-one validated basename. For an unguarded deeper path, use a single literal
-`fstatat` on the first component to produce the outcome in the
-[support table](#macos-support-at-a-glance). A supported deeper operation may
-use a selected parent for the final call while its ancestry guarantee holds.
-Apply the same rule to the source and destination of a rename, source first.
+In this table, `d` is the live descriptor for the containing directory, or
+the bound root for a direct child or root operation. `n` is one validated
+basename. For a rename, resolve the source parent first and retain it while
+selecting the destination parent from the original root. Hold both descriptors
+through the call.
 
 | Request | Darwin operation and result |
 | --- | --- |
-| `Lstat`, `Readlink` | At the root use `fstat(d)` or return `ErrNotSymlink` for link reading. For a child use `fstatat(d, n, …, AT_SYMLINK_NOFOLLOW)` or `readlinkat(d, n, …)`. Grow a full link buffer and repeat the confined read. Return exactly the bytes from the final call. A disappeared entry gives `ErrNotExist` and a non-link gives `ErrNotSymlink`. [Darwin stat(2)](https://keith.github.io/xcode-man-pages/stat.2.html) · [Darwin readlink(2)](https://keith.github.io/xcode-man-pages/readlink.2.html) |
+| `Lstat`, `Readlink` | At the root use `fstat(d)` or return `ErrNotSymlink` for link reading. For a child use `fstatat(d, n, …, AT_SYMLINK_NOFOLLOW)` or `readlinkat(d, n, …)`. Grow a full link buffer and repeat the literal read. Return exactly the bytes from the final call. A disappeared entry gives `ErrNotExist` and a non-link gives `ErrNotSymlink`. [Darwin stat(2)](https://keith.github.io/xcode-man-pages/stat.2.html) · [Darwin readlink(2)](https://keith.github.io/xcode-man-pages/readlink.2.html) |
 | `Sub`, `OpenDir` | Open a child with a directory-only, no-follow operation. A selected link gives `ErrSymlink` and a regular file gives `ErrNotDir`. Use a fresh readable description per cursor. If a whole-path open has been qualified, choose `O_NOFOLLOW_ANY` as its symlink policy. XNU rejects that flag combined with `O_NOFOLLOW`. [XNU open implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c) |
-| `Dir.ReadDir` | Consume native entries in batches. Skip dot entries and copy the names. For child metadata use a single literal status observation relative to the cursor fd. If the child disappears during inspection, continue. Returned `Info` owns its values. A terminal read error follows any already-delivered entries under the [cursor contract](#directory-enumeration). A Go `DirEntry.Info` that lazily stats a saved pathname would inspect a different parent after a move. [Go Unix directory entry implementation](https://go.dev/src/os/file_unix.go) |
+| `Dir.ReadDir` | Consume native entries in batches. Skip dot entries and copy the names. For child metadata use a single literal status observation relative to the cursor fd. If the child disappears during inspection, continue. Returned `Info` owns its values. Retain uninspected records across cancellation. A terminal read error follows any already-delivered entries under the [cursor contract](#directory-enumeration). A Go `DirEntry.Info` that lazily stats a saved pathname would inspect a different parent after a move. [Go Unix directory entry implementation](https://go.dev/src/os/file_unix.go) |
 | `Mkdir`, `CreateSymlink` | Use `mkdirat(d, n, mode)` or `symlinkat(target, d, n)` after qualifying the creation settings. An occupied slot gives `ErrExist`. Keep the link target's original bytes, including any leading slash or `..`. |
 | `Remove` | Use `unlinkat(d, n, 0)` for a non-directory or `unlinkat` with `AT_REMOVEDIR` for a directory. The kernel checks emptiness. A literal kind observation can choose the form. On a confirmed type mismatch, reselect within the retry budget. Preserve a real denial. A final link is removed as an entry. [Darwin unlink(2)](https://keith.github.io/xcode-man-pages/unlink.2.html) |
-| `Rename` | Use `renameatx_np` with `RENAME_EXCL` for no-replace on a qualified volume, and `renameat` for replacement where the [rename table](#rename) holds. Supply one confined parent and basename per operand. Move a source link literally. A destination link occupies its slot. See the [name-equivalence rules](#macos-names-and-creation-security) before enabling either form. [Darwin rename(2)](https://keith.github.io/xcode-man-pages/rename.2.html) |
+| `Rename` | Handle exact-path no-ops first. Use `renameatx_np` with `RENAME_EXCL` for no-replace on a qualified volume, and `renameat` for replacement where the [rename table](#rename) holds. Supply one live parent descriptor and basename per operand. Move a source link literally. A destination link occupies its slot. See the [name-equivalence rules](#macos-names-and-creation-security) before enabling either form. [Darwin rename(2)](https://keith.github.io/xcode-man-pages/rename.2.html) |
 | `Chmod`, `Chown`, `SetModTime` | Apply the change to the bound root or the literal child. Use a qualified `fchmodat` or `fchownat` with `AT_SYMLINK_NOFOLLOW`. For `Chown` use one call and native `-1` for an omitted field. Where supported, `setattrlistat` with `FSOPT_NOFOLLOW` and only `ATTR_CMN_MODTIME` preserves the access time. If the volume cannot update the link's own metadata, decline before changing either object. [Darwin symlink(7)](https://man.freebsd.org/cgi/man.cgi?manpath=macOS+26.7&query=symlink&sektion=7) · [Darwin setattrlist(2)](https://keith.github.io/xcode-man-pages/setattrlist.2.html) |
 
 Darwin flag families are specific to the call. For example,
 `AT_SYMLINK_NOFOLLOW_ANY` on a qualified `fstatat` can inspect a final link and
 reject intermediate ones. `readlinkat` has no flag argument. Any proposed
 whole-path rename must preserve the contract for **both literal leaf entries**
-as well as the ancestry of both parents. Passing a whole-path flag to the wrong
-primitive, or using a moved parent as the starting fd for a beneath check,
-cannot provide those properties.
+and reject intermediate symlinks on both paths. A beneath check starting at
+a selected parent covers only the remaining path from that parent.
 [Darwin stat(2)](https://keith.github.io/xcode-man-pages/stat.2.html) ·
 [Darwin rename(2)](https://keith.github.io/xcode-man-pages/rename.2.html)
 
@@ -2353,7 +2813,8 @@ cannot provide those properties.
 Validate options, check view rights and retain the anchor before selecting the
 entry. At `/` an authorized exclusive create gives `ErrExist` and other stream
 requests give `ErrIsDir`. For a child, choose exactly one native access mode.
-Add `O_NOFOLLOW`, `O_CLOEXEC` and `O_NOCTTY`. Use `O_APPEND` for a granted
+Use `O_NOFOLLOW` for a basename or `O_NOFOLLOW_ANY` for a whole path.
+Add `O_CLOEXEC` and `O_NOCTTY`. Use `O_APPEND` for a granted
 append request. Document which special files an ordinary stream accepts and when
 opening one can block.
 [Darwin open(2)](https://keith.github.io/xcode-man-pages/open.2.html)
@@ -2361,17 +2822,18 @@ opening one can block.
 | Requested open | Selection | First allowed effect |
 | --- | --- | --- |
 | Existing, ordinary stream | Use `openat(d, n, flags)` without create or truncate. Reject a final link. If a readable open selects a directory, close the fd and return `ErrIsDir`. | Return the selected description with its granted access and append mode. |
-| Existing with `RegularOnly`, `Truncate` or `Coherent` | Require regular-file admission before opening a FIFO or device for stream I/O. A literal stat can reject a link, directory or special file. To admit a regular file after a stat, the provider must prevent substitution of that leaf until open, or have an enforced storage policy excluding unsafe kinds. | Verify the selected fd is regular and check any requested coherence on its store. For open-time truncation, call `ftruncate(fd, 0)` only on the admitted writable description. |
-| `Create + Exclusive` | For a possible insertion, establish creation security, requested append/coherence semantics and other required guarantees from the parent and store first. Use one `openat` with `O_CREAT` and `O_EXCL`. An occupied slot gives `ErrExist`, including a dangling link. | A successful insertion creates a known regular file and returns its open description, even when existing-file admission is unavailable. |
+| Existing with `RegularOnly`, `Truncate` or `Coherent` | Prefer a native type check or pinned acquisition. Otherwise inspect the literal entry with `fstatat` and `AT_SYMLINK_NOFOLLOW`. For a regular entry, use the no-follow open above with `O_NONBLOCK`, without create or truncate. | Verify the selected fd with `fstat`, clear `O_NONBLOCK` and check any requested coherence. For open-time truncation, call `ftruncate(fd, 0)` only on this writable description. |
+| `Create + Exclusive` | For a possible insertion, establish creation security, requested append/coherence semantics and other required guarantees from the parent and store first. Use one `openat` with `O_CREAT` and `O_EXCL`. An occupied slot gives `ErrExist`, including a dangling link. | A successful insertion creates a known regular file and returns its open description, without a second lookup. |
 | `Create` without `Exclusive` | Try existing selection first. Valid creation settings are ignored on this branch. Only absence at the virtual leaf permits exclusive insertion. On a confirmed insertion collision, repeat existing selection. | Existing-file changes and new insertion follow their respective rows. A capability error, permission denial or failed post-open check never authorizes insertion. |
 
-On the shared tree the baseline has no mechanism to admit an arbitrary existing
-regular file for a strict open. It returns `ErrNotSupported` there. `O_NONBLOCK`
-can change FIFO behavior while still opening a device. `O_SYMLINK` also accepts
-non-links. A provider with a verified type-checked acquisition can offer that
-operation directly. Holding the parent directory stable establishes where the
-slot is. Regular-file admission separately establishes what can be opened at
-that slot.
+On a shared tree, use the [checks before and after opening](#native-regular-file-opens)
+for ordinary overwrites and copy sources. Use `F_GETFL` and `F_SETFL` to
+clear only `O_NONBLOCK`, preserving `O_APPEND`. Reject known FIFOs and devices
+before opening. A concurrent substitution can still trigger an open-time
+effect before `fstat` detects it. Close the descriptor on any failed check or
+flag change. A stable parent alone cannot prevent substitution of its child.
+[Darwin stat(2)](https://keith.github.io/xcode-man-pages/stat.2.html) ·
+[Darwin fcntl(2)](https://keith.github.io/xcode-man-pages/fcntl.2.html)
 
 Use one finite retry budget across a public call and check cancellation before
 another attempt. Repeated confirmed collisions on a nonexclusive create end in
@@ -2385,16 +2847,18 @@ reply from a mounted provider ends the call without replay.
 
 **Volume-specific names.** Keep `Path` and `Name` byte-based. APFS requires
 valid UTF-8 for creation and preserves the spelling of a created name. Return
-`ErrInvalidName` for a component the selected filesystem cannot represent.
-Preserve bytes on filesystems that can represent them and copy the spelling
-enumeration actually returns. APFS can be case-sensitive or case-insensitive.
+`ErrInvalidName` for an unrepresentable spelling and `ErrNameTooLong` for a
+confirmed name or path length limit. Preserve bytes on filesystems that can
+represent them and copy the spelling enumeration actually returns. APFS
+can be case-sensitive or case-insensitive.
 Even a case-sensitive volume can resolve composed and decomposed Unicode
 spellings to the same entry.
 [Apple APFS guide](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
 
-After confirming the source exists and the operation is authorized, apply the
-same-slot rule. For an alias of that slot, replacement must leave the *stored
-spelling* untouched and no-replace must report `ErrExist`. If native rename
+After authorization and source validation, return success for identical
+paths without calling native rename. For an alias of that slot, replacement
+must leave the *stored spelling* untouched and no-replace must report
+`ErrExist`. If native rename
 could change only the spelling, use a volume-correct equivalence decision for
 the bound parent or decline that ambiguous operation before submission. For
 distinct hard links to the same file, the [same-object rule](#rename) preserves
@@ -2434,22 +2898,21 @@ native I/O error.
 [Darwin rename(2)](https://keith.github.io/xcode-man-pages/rename.2.html) ·
 [Apple volume capabilities](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getattrlist.2.html)
 
-**Publication.** `RenameAtomic` requires source removal and destination binding
-to become visible at one instant. `RENAME_EXCL` establishes the vacancy
-condition only. `RENAME_SWAP` would leave the old destination at the source.
-`WriteAtomic` additionally needs a private staging object, control of its name
-through cleanup, and a commit that respects the destination's current kind,
-ownership and access restrictions, including changes made through aliases. The
-shared-tree baseline declines both operations before staging. A qualified
-provider may enable them independently. An ordinary replacement carries the
-source's security metadata.
+**Publication.** Offer `RenameAtomic` when native rename makes the
+destination switch in one step. Use `RENAME_EXCL` for no-replace where
+supported. `RENAME_SWAP` leaves the old destination at the source.
+For `WriteAtomic` at a vacant name, stage privately on the same volume,
+apply the intended creation policy and publish with no replacement.
+Enable replacement independently where the [publication rules](#publishing-an-atomic-write)
+hold. An ordinary replacement rename carries the source's security metadata.
+
 [Darwin rename(2)](https://keith.github.io/xcode-man-pages/rename.2.html) ·
 [Atomic-write contract](#publishing-an-atomic-write)
 
 | Open-file or directory operation | Darwin implementation and evidence required |
 | --- | --- |
 | Stream, `Seek`, `ReadAt`, `WriteAt` | Each independent open owns a fresh file description. Use `lseek` where supported and `pread` or `pwrite` for positioned I/O. The Go method set follows [granted access](#opening-writing-and-closing). Omit `io.WriterAt` on read-only and append handles. Preserve counts on partial transfers and report a short write as an error. |
-| `Size`, `Truncate`, `Coherent` | Use `fstat` for an authoritative regular-file length and `ftruncate` on a writable non-append handle. Both preserve the stream position. Grant coherent opens only where independent participating clients observe completed data and length changes, including append at a reader's former EOF. |
+| `Size`, `Truncate`, `Coherent` | Use `fstat` for an authoritative regular-file length and `ftruncate` on the selected writable handle, including in append mode. Preserve the stream position and append setting. Grant coherent opens only where independent participating clients observe completed data and length changes, including append at a reader's former EOF. |
 | `Identity` | On a qualified local store, derive the object key from `fstat` on the live fd, using the full device and inode values in a common identity domain. All views comparing the same backing objects need that domain. Hard links compare equal and independently mutable APFS clones compare distinct. Keep comparisons within the issuing handles' lifetimes. [Darwin stat(2)](https://keith.github.io/xcode-man-pages/stat.2.html) · [Darwin clonefile(2)](https://keith.github.io/xcode-man-pages/clonefile.2.html) |
 | `TryLockExclusive` | On a qualified writable regular file, use `flock` with `LOCK_EX` and `LOCK_NB`. Serialize acquisition and close. Map contention (`EWOULDBLOCK`) and reacquisition on an already-owning handle to `ErrLocked`. Account for duplicated and fork-inherited references when qualifying last-close and owner-death release. Keep the locked description private to the owner. Qualify same-process, cross-process and, for shared storage, cross-client exclusion. [Apple flock(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html) · [Apple close(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/close.2.html) |
 | `Sync` | On qualified storage, use the documented stable-storage barrier for the selected file, including `F_FULLFSYNC` where required. `F_BARRIERFSYNC` orders writes and does not establish that earlier data is durable at return. Propagate a failed full flush. A weaker retry cannot turn it into successful power-loss durability. [Darwin fsync(2)](https://keith.github.io/xcode-man-pages/fsync.2.html) · [Darwin fcntl(2)](https://keith.github.io/xcode-man-pages/fcntl.2.html) |
@@ -2471,20 +2934,23 @@ resource, length and I/O errors.
 
 ### Windows support at a glance
 
-The proposed Windows baseline is a **shared directory on local NTFS**. It serves
-applications that read, write or create files in a directory they have
-explicitly bound. Other processes may move entries, change ACLs or hold
-incompatible handles. The [release cases](#windows-release-cases) define the
-native evidence needed to ship it.
+The proposed Windows backend binds a drive-qualified directory by handle.
+Direct and nested operations start at the bound directory handle. Other
+processes can move directories, change ACLs or hold incompatible handles.
+An operation can continue in a moved directory if sharing permits the move.
+See [nested paths on macOS and Windows](#nested-paths-on-macos-and-windows)
+and the [Windows release cases](#windows-release-cases).
 
 | Caller request | Windows v1 decision |
 | --- | --- |
 | Inspect `/`, scan it, or call `Sub("/")` | Use the bound directory. Each scan has its own position. Each view can close independently. |
 | Read, write or inspect a direct file, bind `Sub("/data")`, exclusively create `/ready`, or make `/inbox` | Support these direct-child operations on the baseline. Select one literal entry relative to the root. A supported private create installs its security descriptor at insertion. |
-| Read or create `/data/report` on the original view | The baseline inspects `data`. An ordinary directory gives `ErrNotSupported` for the deeper call. A missing name, regular file or recognized link gives `ErrNotExist`, `ErrNotDir` or `ErrSymlink`, respectively. |
+| Read or create `/data/report` on the original view | Traverse `data` and open or create `report`. Nested stat, directory scans, subviews and `Mkdir` also work. A missing ancestor, ordinary file or junction gives `ErrNotExist`, `ErrNotDir` or `ErrSymlink`, respectively. |
 | Work in the selected data directory | Bind `data = view.Sub("/data")` once, then open `/report` on `data`. The child remains usable after `view.Close()`. The host may refuse a move while the directory is open. |
-| Overwrite an existing file with `gofs.WriteFile` | Requires [regular-file admission](#opening-a-windows-file). An overwrite copy also requires comparable handle identities and handle truncation. |
-| Remove or rename entries, publish atomically, or sync a directory | The baseline declines these operations with `ErrNotSupported` on otherwise valid, authorized operands. [Removal and rename](#windows-removal-rename-and-publication) and [storage guarantees](#windows-file-io-and-storage-guarantees) describe what qualifies each extension. |
+| Overwrite an existing file with `gofs.WriteFile` | Overwrite the regular file through its [verified handle](#opening-a-windows-file). An overwrite copy also requires comparable handle identities and handle truncation. |
+| Remove or rename direct or nested entries | Use [handle-relative operations](#windows-removal-rename-and-publication). Check the requested disposition and replacement policy. A sharing violation remains an operational error. |
+| Read or create a symlink | Support [losslessly representable targets](#windows-roots-names-and-reparse-points), including relative dangling links. Keep junctions opaque to link expansion. |
+| Publish atomically or sync a directory | Check [publication](#windows-removal-rename-and-publication) and [storage guarantees](#windows-file-io-and-storage-guarantees) separately. |
 
 For example, a service can read a configuration file while another program has
 it open when each handle’s share mode permits the access requested by the other.
@@ -2495,15 +2961,15 @@ the native error so the caller can distinguish contention from an ACL denial.
 ### Windows roots, names and reparse points
 
 **Bind once.** Accept a canonical, drive-qualified host directory such as
-`C:\work` or `C:\`. Bind the selected local volume root first. Verify that the
-bootstrap handle selects the root of an allowed local volume. Resolve the
+`C:\work` or `C:\`. Allow a single trailing backslash, as in `C:\work\`, and preserve
+the drive root separator. Bind the selected drive root first. Resolve the
 remaining host components from it using a qualified whole-path no-reparse lookup
-or a guarded component walk. A constructor symlink or junction gives
+or a literal component walk. A constructor symlink or junction gives
 `ErrSymlink`. Relative or drive-relative roots, dot components, redundant
 separators, raw device paths and caller-supplied NT namespace prefixes give
-`ErrInvalidPath`. A well-formed UNC share, mapped network drive or unqualified
-drive mapping gives `ErrNotSupported` on this baseline. Discard the bootstrap
-handle after transferring ownership or on failure.
+`ErrInvalidPath`. A UNC path is outside this drive-qualified constructor and
+gives `ErrNotSupported`. Apply the same handle and traversal requirements to
+mapped drives. Discard the bootstrap handle after transfer or failure.
 [Windows namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 ·
 [Go's Windows relative opens](https://go.dev/src/internal/syscall/windows/at_windows.go)
@@ -2518,8 +2984,8 @@ including extension forms such as `NUL.txt`, `COM¹.log` and the console aliases
 within a component. Preserve the original case and Unicode sequence. Apply the
 same accepted-name rules to listings. An unpaired surrogate or another native
 spelling outside this policy ends the scan with `ErrInvalidName`. Length checks
-use UTF-16 code units and the selected provider's component limit. An OS length
-failure retains its native cause.
+use UTF-16 code units and the selected provider's component limit. Report
+`ErrNameTooLong` for a confirmed length limit and retain any native cause.
 [Windows naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 
 **Select a literal entry.** Pass the live directory handle in
@@ -2542,17 +3008,34 @@ Win32 pathname from the anchor for a later open.
 | `IO_REPARSE_TAG_SYMLINK` or `IO_REPARSE_TAG_MOUNT_POINT` (junction or mounted folder) | Treat as `KindSymlink` for stat and enumeration, including when the directory attribute is set. Stream open, directory open, subview acquisition and traversal through it give `ErrSymlink`. Exclusive creation at its name gives `ErrExist`. |
 | Other tag, including a cloud placeholder or an unrecognized tag | Report `KindOther`. A classified non-directory in a parent position gives `ErrNotDir`. A request for its data gives `ErrNotSupported`. Read metadata without resolving the entry or hydrating its contents. If even literal inspection is unavailable, propagate the refusal. |
 
-`Readlink` and `CreateSymlink` are optional. The baseline omits both. Windows
-symlink data has separate substitute and display names and a relative flag. A
-junction can carry a host volume target. On this baseline, explicit helper
-following of a known link propagates `ErrNotSupported`. An extension must define
-its lossless target encoding and round-trip virtual target bytes, including dot
-components, through subviews and mounts. Rewriting a drive path or converting
-backslashes into virtual separators changes the value. For an implemented
-creator, an unrepresentable target gives `ErrInvalidLink` before insertion. An
-unsupported native representation on read gives `ErrNotSupported`. A creator
-must also handle dangling targets without guessing their type from a lookup, and
-install a complete link with its requested security before exposure.
+**Link targets.** Read a symlink's reparse data through its literal handle.
+Check lengths, offsets and the relative flag. Use the substitute name for
+resolution. Never follow the link to discover its target. A confirmed
+non-link gives `ErrNotSymlink`. Support file and directory symlinks whose
+targets the adapter can round-trip, including dangling relative links.
+
+For example, encode the relative virtual target `../assets/logo` as UTF-16
+with native separators. Decode those separators back to slashes on read.
+Preserve every component and any trailing separator without cleaning.
+Accept this mapping only when reversible. Reject literal backslashes in
+virtual targets, invalid UTF-8, NUL, drive and device prefixes and any
+absolute spelling without a lossless view-relative interpretation. Never
+map a host volume into a virtual root. A junction, unsupported target
+representation or unpaired surrogate on read gives `ErrNotSupported`.
+An unrepresentable target at creation gives `ErrInvalidLink`.
+
+Create a complete link with the requested security before exposing its
+name. Use a relative native link operation or prepare the reparse point in
+private storage and publish it with no replacement. Never expose a regular
+placeholder at the requested name. Use a file symlink by default. With
+`SymlinkOptions{Directory: true}` create a native directory symlink, even
+for a missing target. Never infer the kind by looking up the target.
+Host consumers depend on this distinction. Explicit
+gofs following resolves the decoded target through the receiving view.
+Preserve a privilege denial as `ErrPermission`, an occupied slot as
+`ErrExist`, and a missing required creation primitive as `ErrNotSupported`.
+[Windows reparse data](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_reparse_data_buffer)
+·
 [Windows reparse tags](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-point-tags)
 ·
 [Symbolic link data](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/b41f1cbf-10df-4a47-98d4-1c52a833d913)
@@ -2603,26 +3086,31 @@ Decode complete records using their byte lengths and offsets. Skip only dot
 entries, copy names and metadata before buffer reuse, and retain surplus records
 across `ReadDir` calls. Handle a buffer too small for the next name without
 emitting a truncated entry or silently skipping it. EOF follows the final batch.
-Latch a decode error, native error or cancellation under the
-[cursor contract](#directory-enumeration). Report unavailable optional metadata
-as unknown. If a record lacks the tag needed to classify a child, use a literal
-child lookup relative to the cursor’s own directory, even after that directory
-moves. Build the entry from one consistent observation. If the child has
-disappeared, continue the scan.
+Retain unprocessed records on cancellation. Latch decode and native errors
+under the [cursor contract](#directory-enumeration). Report unavailable
+optional metadata as unknown. If a record lacks the tag needed to classify
+a child, use a literal child lookup relative to the cursor’s own directory,
+even after that directory moves. Build the entry from one consistent
+observation. If the child has disappeared, continue the scan.
 
-**Deeper paths.** A provider may qualify a guard that keeps each traversed
-component literal and reachable from the receiving root through selection or
-commit. A candidate on local NTFS opens each intermediate directory relative to
-the preceding one and holds the entire chain with share modes that prevent
-displacement. Qualify effective access as well as sharing flags, pre-existing
-handles, replacement of an open directory and changes to reparse state. A
-candidate guard requests effective directory traverse access and omits
-`FILE_SHARE_DELETE`. An attributes-only handle can be excluded from sharing
-checks. Protect both rename chains together through commit. Protect any
-temporary slot during its creation and cleanup. Retain the guard until the
-native operation is definitively complete, including on cancellation. A
-process-local mutex cannot constrain other namespace writers. Keep the
-direct-child baseline wherever the guard cannot establish the required interval.
+**Nested paths.** Prefer a single root-relative `NtCreateFile` where the
+provider enforces no reparse traversal and the required leaf behavior for
+the requested disposition. Otherwise open one validated directory name at a
+time relative to the previous handle. Use `FILE_OPEN_REPARSE_POINT` for
+literal inspection, check each opened directory’s tag, and reject junctions
+and symlinks before descending. Never traverse an unknown reparse tag.
+For a literal final entry, issue the appropriate operation relative to the
+selected parent. Preserve the no-reparse policy on every retry.
+
+Where effective, retain the directory chain with traverse access and omit
+`FILE_SHARE_DELETE` to limit moves. Check existing handles, replacement,
+reparse-state changes and the actual share checks on that provider. An
+attributes-only handle can be excluded from sharing checks. Cover both
+rename chains where possible and keep any guard through native completion,
+including after cancellation. Preserve real ACL and sharing failures.
+When ancestors remain movable, proceed with literal handle-relative
+operations and document that a lookup, insertion or other change can follow
+a moved parent outside the view. This includes either side of a rename.
 [Windows share-access checks](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8c0e3f4f-0729-49f4-a14d-7f7add593819)
 
 ### Opening a Windows file
@@ -2636,21 +3124,21 @@ the former grants the caller access.
 | Request | Native decision |
 | --- | --- |
 | Existing file | Select with `FILE_OPEN` and no overwrite, supersede or delete disposition. Grant the requested data access on the selected object. A link gives `ErrSymlink`, a directory gives `ErrIsDir`. An ordinary write starts at zero and preserves the old tail until a write or explicit resize changes it. |
-| `RegularOnly`, `Coherent` or `Truncate` | On the qualified local disk tree, use a no-reparse, nondestructive open constrained to the unnamed stream of an ordinary file. Establish that the selected provider excludes special stream-open effects. Alternatively select with metadata access and obtain data access to that same object via a qualified literal reopen. Verify the opened kind and every requested guarantee before truncating **that handle**. A separate stat followed by an open of the basename cannot admit the object. |
+| `RegularOnly`, `Coherent` or `Truncate` | Prefer native type enforcement or a metadata handle with data access to that same object. Otherwise inspect the literal child first, then request data access with a no-reparse `FILE_OPEN` relative to the bound parent. Verify the opened handle identifies a regular file and its ordinary unnamed data stream. Check all requested guarantees before truncating **that handle**. |
 | `Create + Exclusive` or `Mkdir` | Issue one relative `FILE_CREATE` for a new non-directory file or directory as appropriate, with the complete creation descriptor. Request the file handle's final access rights in that operation, including for `Read + Create`. The parent authorizes insertion. The new handle exposes only the granted Go access directions. A confirmed occupied slot, even a dangling link or directory, gives `ErrExist`. Qualify the requested flags on the parent before insertion. |
 | Nonexclusive `Create` | First try the nondestructive existing-file path. Valid creation settings have no effect on an existing entry. After confirmed absence, preflight the creation guarantees and issue `FILE_CREATE`. Retry selection only after confirmed insertion collision, within a bounded budget and the live context. Exhausted collision retries give `ErrConflict`. |
-| `Append` | Use native append placement for each write on the selected regular file, e.g. `FILE_APPEND_DATA` without `FILE_WRITE_DATA` on qualified local storage. Preserve requested read access. Omit `io.WriterAt` and decline handle truncation. Seeking to EOF before each write leaves a race between appenders. |
+| `Append` | Use native append placement for each write on the selected regular file, e.g. `FILE_APPEND_DATA` without `FILE_WRITE_DATA` on qualified local storage. Preserve requested read access. Combine with open-time truncation only if both can be enforced on the selected file, otherwise refuse the combination before mutation. Omit `io.WriterAt`. On a read/write handle the next read must start just after this handle's append. A later size query can include peer appends and skip unread bytes. Apply the [handle resize rules](#windows-file-io-and-storage-guarantees) to later truncation. Seeking to EOF before each write leaves a race between appenders. |
 
 For example, `Open("/report", Write + Truncate + RegularOnly)` selects an
 existing object without truncation, admits it as a regular file, then sets
-length zero on the same live handle. Admission must rule out special stream-open
-effects before requesting data access. `FILE_NON_DIRECTORY_FILE` excludes
-directories but does not prove regularity. An admission based on provider
-restrictions must establish a local disk namespace, ordinary unnamed data stream
-and effective reparse rejection. A disk-type check alone covers only the first
-of these. Without a qualified mechanism, refuse strict I/O on existing regular
-files before changing bytes. Check coherence for an existing file or the
-proposed creation separately. After insertion or a successful truncate, a later
+length zero on the same live handle. `FILE_NON_DIRECTORY_FILE` alone also
+allows devices and volumes. Keep all name, stream and reparse restrictions
+on both lookups. Apply the [native fallback](#native-regular-file-opens)
+when the leaf can change. A substituted special object may react to the
+open before rejection. Close any handle whose kind cannot be established
+and return `ErrNotSupported` if the necessary check is unavailable.
+Check coherence for an existing file or the proposed creation separately.
+After insertion or a successful truncate, a later
 initialization or close error is an operational failure. Close owned handles and
 report the possible effect. An unlink by the old name could delete another
 writer's entry.
@@ -2707,45 +3195,49 @@ own creation policy.
 
 ### Windows removal, rename and publication
 
-A file handle still identifies a file after another process moves it. A request
-to remove `/old` authorizes removal at that particular name. If the adapter
-opens `/old` with full delete sharing and the file then moves elsewhere,
-disposing of the handle could remove the moved entry. Even with both parents
-bound, a name mutation needs protection for the source binding until it takes
-effect.
+Support ordinary removal and rename for direct and nested entries.
+Select the literal source with the required delete access. Prefer a
+name-based operation relative to the bound parent or hold a handle that
+excludes conflicting moves through completion. Otherwise check the source
+binding as close as possible to submission. A confirmed change before
+effects gives `ErrConflict` or a bounded restart from the view root.
 
-| Operation | Conditions for enabling it |
+**Source race.** A handle can follow its selected entry through a concurrent
+move. When a guard is unavailable, disposition or rename can affect that
+entry at its new location, even outside the view. A fresh call uses the
+original root. Never act on a replacement by reopening the old source
+name for cleanup. Callers needing a fixed location must prevent moves of
+the source and either parent until completion. Preserve sharing denials,
+destination vacancy checks and the [rename rules](#rename).
+
+| Operation | Native implementation and limits |
 | --- | --- |
-| `Remove` | Acquire `DELETE` on the literal source via its requested link. Keep that link fixed under its bound parent through disposition **and native close**. One candidate uses a dedicated noninheritable handle whose sharing excludes other deleters, on a provider that enforces this against all relevant moves and replacements. Use a qualified `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE` and `FILE_DISPOSITION_POSIX_SEMANTICS`. Complete the deleting close before reporting success. On success the removed name is available for reuse, subject to concurrent claims. Compatible existing handles retain their object. The filesystem checks directory emptiness at deletion. Classic delete-pending can reserve the name until an unrelated handle closes. |
-| `Rename` to a vacant name | Hold the literal source link and both parent bindings through native completion. One mapping is `FileRenameInformation` on that source handle with a validated destination basename relative to the bound destination directory and `ReplaceIfExists=FALSE`. Enforce the same-object cases below before submitting a call that could alter either name. A destination lookup can detect occupancy but only the native mutation can claim vacancy. A cross-volume move gives `ErrCrossDevice`. |
+| `Remove` | Prefer a dedicated noninheritable handle that excludes competing deleters through disposition **and native close**. Use a qualified `FileDispositionInformationEx` with `FILE_DISPOSITION_DELETE` and `FILE_DISPOSITION_POSIX_SEMANTICS`. Complete the deleting close before reporting success. On success the removed name is available for reuse, subject to concurrent claims. Compatible existing handles retain their object. The filesystem checks directory emptiness at deletion. Use classic delete-pending only if the name will be reusable on success. Otherwise decline that request before disposition. |
+| `Rename` to a vacant name | Use the source selection above and retain both parent handles through native completion. One mapping is `FileRenameInformation` on that source handle with a validated destination basename relative to the bound destination directory and `ReplaceIfExists=FALSE`. Handle exact names and known aliases as described below. A destination lookup can detect occupancy but only the native mutation can claim vacancy. A cross-volume move gives `ErrCrossDevice`. |
 | `Rename` with replacement | For a move between distinct objects, the old source name disappears and the new binding carries the source object's security. Honor the [type and alias outcomes](#rename), including empty-directory replacement and moves below self. Windows can reject replacement of an existing directory. Decline a shape whose required semantics the provider cannot deliver. A delete of the destination followed by rename would expose a gap and could destroy the old entry on failure. |
-| `RenameAtomic`, `WriteAtomic` | The shared NTFS baseline declines both. A provider may separately qualify simultaneous visibility of both rename bindings. An atomic writer additionally needs private staging, a stable staging slot through cleanup, and enforcement of destination kind and current owner, group and ACL at publication. `ReplaceFileW` has distinct metadata-merge and failure behavior. A one-time ACL copy plus a replacing rename cannot implement this contract. |
+| `RenameAtomic`, `WriteAtomic` | Offer atomic rename where the native operation publishes the destination in one transition. Atomic write additionally needs private staging and enforcement of destination kind, ownership and access restrictions at publication. Check the [publication rules](#publishing-an-atomic-write) for each case. `ReplaceFileW` has distinct metadata-merge and failure behavior. |
 
-The baseline offers direct creation and leaves removal and rename disabled until
-the source-link guard and the corresponding native cases pass. Share checking
-depends on the access and stream of the other opens. Include handles that
-predate the guard and destination replacement with POSIX semantics in
-qualification. A native sharing failure when acquiring a supported guard is
-still a sharing failure.
+Check handles that predate the guard and destination replacement with
+POSIX semantics. A supported request denied by sharing keeps its native
+error. Never retry an uncertain disposition or rename.
+
 [Disposition and deletion visibility](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)
 ·
 [Native rename](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
 ·
 [ReplaceFileW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
 
-**Same slot and hard links.** After establishing existence and authority,
-identical source and destination give `ErrExist` by default and success with
-`Replace: true`. Apply those same outcomes to a case alias, an 8.3 alias, and
-two hard links to one object. Preserve both bindings and their stored spellings.
-Windows rename has special paths for an exact match and a case-only change, even
-with replacement disabled. On a shared writable parent, an absent destination
-can become a hard link to the source after inspection. A positive same-object
-observation under protected bindings can finish the no-op or collision. A
-negative observation does not qualify the ensuing rename. Require a native
-operation enforcing the full policy at commit or a guard covering destination
-rebindings and alias creation by every relevant writer. With neither mechanism,
-return `ErrNotSupported` before submission. Do not emulate no-replace with a
-precheck followed by an overwriting rename.
+**Same slot and hard links.** Confirm source existence and authority.
+Byte-identical paths succeed without native submission. For a different
+spelling, check case and 8.3 aliases and hard links using the parent’s
+lookup rules and live file identity where available. A confirmed alias gives
+`ErrExist` for no-replace and a no-op for replacement. Preserve the original
+spellings. A negative preliminary check cannot reserve the destination.
+Always request the actual replacement policy in the native operation.
+Guard alias changes where possible. Document any race in which a newly
+created alias can turn a move into a native no-op or spelling change.
+Never emulate no-replace by checking first and then overwriting.
+
 [Microsoft filesystem rename algorithm](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/87f86c9b-6c2a-4803-84b7-131a74a434fa)
 
 ### Windows file I/O and storage guarantees
@@ -2753,7 +3245,7 @@ precheck followed by an overwriting rename.
 | Operation | Mapping and limits |
 | --- | --- |
 | Stream, `Seek`, `ReadAt`, `WriteAt` | Each open owns its logical stream offset. Serialize sequential access. For positioned I/O, use explicit 64-bit offsets and independent per-request overlapped state on a qualified handle. Complete the transfer before returning or releasing its buffer. Preserve counts and Go EOF/short-write semantics. Expose only methods allowed by the opening mode. [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile) |
-| `Size`, `Truncate` | Query end-of-file on the live regular handle. For a writable, non-append handle, use an absolute `FileEndOfFileInformation` update and preserve the logical cursor. Require zero-filled reads from an extended region, including after shrinking and regrowing a file. The generic `SetEndOfFile` documentation leaves extension contents undefined. Qualify the actual mapping. [NT end-of-file operation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/content/ntifs/nf-ntifs-ntsetinformationfile) · [SetEndOfFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setendoffile) |
+| `Size`, `Truncate` | Query end-of-file on the live regular handle. On a writable handle use an absolute `FileEndOfFileInformation` update and preserve the logical cursor. If an append handle lacks the necessary rights or cannot retain enforced append placement, refuse resizing with `ErrNotSupported`. Never reopen by name to resize. Require zero-filled reads from an extended region, including after shrinking and regrowing a file. The generic `SetEndOfFile` documentation leaves extension contents undefined. Qualify the actual mapping. [NT end-of-file operation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/content/ntifs/nf-ntifs-ntsetinformationfile) · [SetEndOfFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setendoffile) |
 | `Identity` | Query `FileIdInfo` on a live handle. Use the complete 128-bit file ID and 64-bit volume serial together with a qualified volume identity in a common domain that disambiguates machines, providers and simultaneously mounted volumes. Two views of the same underlying local files must agree. Do not use drive letters, path strings, truncated IDs or an unqualified remote volume serial as proof of distinctness. Omit identity on providers that cannot keep IDs unique and stable for overlapping handle lifetimes. [FILE_ID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info) |
 | `Coherent` | Grant only on a provider where another participating handle observes a completed write, append or resize, including a read past a previously observed EOF. Read through the live object and avoid stale adapter caches. Qualify remote clients and redirector caching separately. Preflight this option before create or truncate. |
 | `TryLockExclusive` | On a qualified local file, use `LockFileEx` on one fixed, documented byte of the coordination file (offset zero, length one) with `LOCKFILE_EXCLUSIVE_LOCK` and `LOCKFILE_FAIL_IMMEDIATELY`. The range may extend beyond EOF. Track ownership per independent open. Reentry and confirmed contention give `ErrLocked`. The range also restricts ordinary I/O to that byte through other handles. Resolve any pending native completion before returning an acquisition result, including after cancellation. Unlock explicitly as part of close, surface errors, and rely on OS cleanup after process death. Qualify eventual reacquisition after owner death and release before reporting a successful close. Keep remote locking disabled without the [partition guarantee](#exclusive-ownership). [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) |
@@ -2796,10 +3288,12 @@ authority field disambiguates equal IDs issued by different systems.
 
 ### Native no-replace rename
 
-Each target OS provides a native same-filesystem rename with a replacement
-policy. Qualify the occupied-slot outcome, including aliases of the source, and
-keep the requested source and destination slots confined through commit.
-Capability varies by filesystem or network provider.
+Handle byte-identical paths as [validated no-ops](#rename) first. For
+different paths use the native replacement policy. Qualify the occupied-slot
+outcome, including aliases of the source, and resolve both operands from the
+receiving root. Apply the
+[platform rules for concurrent ancestor moves](#subview-lifetime-and-confinement)
+to both parents. Capability varies by filesystem or network provider.
 
 | OS | Operation for `RenameOptions{}` |
 | --- | --- |
@@ -2809,12 +3303,20 @@ Capability varies by filesystem or network provider.
 
 ### Scope of confinement
 
-The [subview contract](#subview-lifetime-and-confinement) covers path traversal
-and concurrent renames by ordinary namespace writers. It excludes hard-link
-aliases, bind mounts, filesystem mount topology and equivalent host-level
-aliases. V1 does not require mount-crossing detection, inode link-count checks
-or a separate mount namespace. A mount deliberately added through the
-abstraction below is part of the virtual filesystem exposed to its caller.
+The [subview contract](#subview-lifetime-and-confinement) governs how gofs
+uses names and handles. The host, filesystem implementation and mount layout
+are trusted. Each path call starts at the receiving root. The adapter enforces
+the chosen traversal policy and documents concurrent rename races. A faulty
+or malicious filesystem can expose objects outside that root. gofs does not
+attempt to detect or contain such behavior.
+
+A bind mount below the root can expose a directory from another tree.
+A hard link inside the view can name an object also accessible outside it.
+Changing that object through either name affects the same file. Native views
+do not reject mount crossings, inspect link counts for outside aliases, or
+isolate a mount namespace. A caller requiring isolation must control the host
+namespace and backing store. An explicit virtual mount in the next section
+is part of the namespace managed by gofs and follows its routing rules.
 
 ## 6. Mounts and composite namespaces
 
@@ -2872,23 +3374,38 @@ spellings in a backing parent denote the same synthetic prefix, install that
 prefix once and list its smallest configured spelling in raw-byte order. Input
 order cannot change the listing.
 
-**When a route must be valid.** A fixed mapping names a child. If reaching it
-depends on a mutable backing ancestor, the wrapper must also establish that the
-route is traversable when the child selects the object or changes the slot. A
-check of `/a` followed by an independent call on the child establishes two
-observations at different times. A fixed synthetic ancestor or a guard honored
-by all relevant writers can keep the route valid for the required interval. If
-the wrapper cannot keep the route valid, it returns `ErrNotSupported` before
-issuing the dependent child operation. A previously granted handle continues to
-identify its object.
+**Routing under concurrent changes.** For each new call, check real backing
+ancestors through the receiving view without following links. Validate both
+routes for rename. Hold an available guard through selection or mutation
+where possible. Otherwise recheck the mutable prefixes immediately before
+dispatch and proceed through the bound child. Propagate observed traversal
+errors before dispatch. Lack of a move guard alone never prevents nested
+operations. Keep enforcing name equivalence, mount protection and the
+child's own rights.
+
+For example, with a mount at `/a/b`, another writer can move `/a` between
+the last check and a create in `b`. The file can appear in the configured
+child even if `/a/b` is temporarily unreachable. A replacement symlink
+does not redirect the operation. The next call checks `/a` afresh. Never
+replay a submitted mutation to repair a changed route. Callers requiring
+continuous visibility must coordinate changes to the backing ancestors.
+Synthetic ancestors are fixed. Previously granted handles retain their
+bindings.
+
+**Protected entries.** Report `Info.MountProtected` on exact mount points
+and every protected ancestor, real or synthetic, including accepted aliases.
+A nested composite preserves protection reported by its child. Keep this
+flag consistent in `Lstat`, directory listings, wrappers and rebased
+subviews. An ordinary path inside a mounted child has the child's normal
+protection status. The flag describes configured namespace boundaries only.
+Native backends do not inspect host mount tables or detect bind mounts.
 
 A composite `Sub` binds the selected directory and rebases only descendant
 mounts visible through it. Resolve link text from the root of the receiving
 view. With explicit following, a link in `/cache` can reach `/documents` in the
 composite. Inside `Sub("/cache")`, the same absolute target selects a child of
-the cache root. Recursive removal can delete writable children before the
-protected mount entry refuses removal. See
-[recursive helper behavior](#common-helpers).
+the cache root. [Recursive removal](#recursive-removal) respects configured
+mount protection before descending by default.
 
 For a release bundle at `/bundle`, suppose its `current` symlink stores
 `/config`. An explicit follow from the composite root selects the composite’s
@@ -2899,7 +3416,7 @@ below it. For traversal confined to archive bytes alone, pass the original image
 view or one of its own subviews to the helper. The raw target stays `/config` in
 both views.
 
-### Routing optional operations
+### Routing core methods and extensions
 
 Dispatch path operations to the child responsible for the operand and file
 operations to the handle actually opened. For example, a local handle can
@@ -2908,27 +3425,36 @@ only.
 
 | Operation | Mount wrapper responsibility |
 | --- | --- |
-| `RenameAtomic` | Bind the composite source, route the composite destination, enforce boundary rules, then translate both to the same child. Refuse cross-mount moves. |
+| `Rename`, `RenameAtomic` | Bind the composite source, route the composite destination, enforce boundary rules, then translate both to the same child. Refuse cross-mount moves. |
 | `WriteAtomic` | Publish only at the bound destination slot. Preserve the child’s visibility guarantee and the composite view’s mount-boundary rules. |
 | `Chmod`, `Chown`, `SetModTime` | Route metadata updates to the visible entry. Enforce the current view’s rights and the final-link rule at invocation. |
 | `SyncDir` | Route both the advance check and the barrier through the bound view. At a mounted child root, sync that child's directory. Expose the operation on a composite or synthetic root only if the wrapper can persist every mutable immediate entry it presents. |
-| `Size`, `Sync`, `TryLockExclusive` | Bind to the returned file. Preserve its lock domain across aliases and across independently constructed mounts of the same backing store. |
+| `Size`, `Truncate`, `Sync`, `TryLockExclusive` | Bind to the returned file. Preserve its lock domain across aliases and across independently constructed mounts of the same backing store. |
 | Other operations | Forward an operation only when its operands, rights, lifetime, and results remain correct in the composite view. |
 
 ## 7. Visibility, durability, and remote failures
 
 | Guarantee | What the caller can rely on |
 | --- | --- |
-| Atomic visibility | The namespace change appears at one instant. An atomic write publishes complete contents. An atomic rename publishes the source removal and destination binding as one change, except for the documented same-object no-op. |
+| Atomic visibility | At the destination, an atomic write publishes complete contents and an atomic rename publishes the moved object. A replacement changes directly from the old binding to the new one. |
 | Durability | The documented data or namespace changes survive the specified failure, such as a crash or power loss. |
 | Conditional update | The operation may commit only if a specified condition holds at commit time. |
 | Isolation | An isolation level defines which changes from concurrent operations a transaction may observe. The core supplies no multi-call transaction. |
 
-`Rename` protects its requested replacement condition. For a portable guarantee
-that both names change together, use the `gofs.RenameAtomic` operation. Even an
-atomic rename can occur between two separate lookups. If a reader first sees the
-new object at the destination, a later lookup of the old source must see it gone
-unless another writer has intervened or the rename was a same-object no-op.
+`Rename` protects its requested replacement condition. `RenameAtomic` also
+guarantees a single transition at the destination. In the absence of
+other changes, lookups during replacement can see the old object or the
+moved object, never a missing destination, placeholder or partial copy.
+A previously vacant name becomes occupied in one step. Existing handles
+keep their bindings. An implementation must not unlink the destination
+before moving the source.
+
+Both names may refer to the moved object during the call. Success requires
+the move to be complete, including removal of the source binding, except
+for the [no-op cases](#rename). Applications requiring a consistent view
+of both names during the move must coordinate observers and writers.
+No atomic rename freezes concurrent writes to the file's contents.
+
 Exclusive creation reserves a name atomically. It does not atomically publish
 the contents written afterward.
 
@@ -2956,7 +3482,7 @@ existing handles bound to their original object.
 Overlapping operations have no additional ordering or whole-page atomicity
 guarantee. A coherent open grants neither durability nor additional I/O methods.
 An engine can select a positioned-I/O algorithm using the returned file’s
-interfaces and call `gofs.Size` when it needs the current length. A helper
+interfaces and call `File.Size` when it needs the current length. A helper
 cannot force a cached reader to refresh, and reopening by name could select a
 replacement object.
 
@@ -2996,13 +3522,11 @@ to change its entries.
 | 3. Publish the name | Call `gofs.RenameAtomic` once with both names in `dir`. For replacement of an existing manifest, pass `RenameOptions{Replace: true}`. A first publication that requires a vacant name uses the zero value. Rename carries the staging file's metadata into the destination. |
 | 4. Make the binding durable | After a successful rename, call `gofs.SyncDir(ctx, dir)`. Acknowledge a durable update only after this barrier succeeds. If it fails, the new name can be visible while its crash outcome remains unknown. |
 
-**Linux manifest publication.** If the application only observes the published
-manifest name, a qualified Linux filesystem can use ordinary same-directory
-`Rename` at step 3 under its documented destination-replacement guarantee. The
-application must own the staging name and tolerate simultaneous visibility of
-both names during rename. File sync, close and directory sync are still
-required. This is a Linux-specific protocol choice. A caller requiring the
-portable two-name guarantee propagates an unsupported `RenameAtomic` result.
+**Linux manifest publication.** Use the same `RenameAtomic` step with
+native destination replacement. Readers open the published name. The
+staging name can still exist during the rename. File sync, close and
+directory sync remain necessary for the durability claim.
+
 [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) ·
 [Linux sync](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
@@ -3064,10 +3588,22 @@ filled.
 | Regular file | Publish the complete contents with the destination’s ownership and access restrictions at commit. Valid creation settings have no effect on replacement. |
 | Symlink, directory, or other kind | Leave the entry untouched. Return `ErrSymlink`, `ErrIsDir`, or `ErrNotSupported`, respectively. |
 
-An atomic writer restricts staging access to the writer and trusted backend
-components until publication. For replacement, apply the destination owner,
-group, and access restrictions that hold at commit, including applicable ACLs. A
-concurrent restriction must survive publication or cause the commit to fail.
+Restrict staging access to the writer and trusted backend components until
+publication.
+
+**Vacant names.** Support this case independently of existing-file
+replacement. Apply the creation policy for the destination
+and publish with a native vacancy check. A private staging area on the same
+store must allow publication with the intended inherited permissions. A
+concurrent claim must survive. On a confirmed collision classify the
+observed entry and apply the corresponding rules, or return `ErrConflict`
+when the observation is unstable. Never replay the reader or switch to an
+unconditional replacing rename. Release private resources on every exit
+and remove only staging entries that are still under the writer's control.
+
+**Replacement.** Apply the destination owner, group, and access restrictions
+that hold at commit, including applicable ACLs. A concurrent restriction
+must survive publication or cause the commit to fail.
 Honor native rules that clear execution privileges when contents change.
 Modification time can reflect the new write. If the backend cannot preserve the
 required security metadata and publish the contents in one visible change, it
@@ -3100,7 +3636,7 @@ effect.
 | Cancellation before a mutating request could reach the backend | `nil / EffectNone`, with the context cause. | Stop on this context. Any later request needs live authority, the intended operands and valid preconditions. |
 | Create, append, publish, lock acquisition or close-time upload might have reached the store | `nil / EffectUnknown`, with the last confirmed stage and the original cause. A later collision or a matching file cannot establish who committed. | Reconcile before a fresh mutation or staging cleanup. After uncertain acquisition, do no protected work and close the handle once. |
 | An in-place copy completed truncation and wrote a known prefix before a definitive write failure | `EffectPartial` for the copy. Keep counts, the I/O error and any close error. A lost acknowledgement for the last chunk changes the effect to `EffectUnknown`. | Report the incomplete copy. Recovery must establish which bytes reached the destination. |
-| A recursive remove deleted a child before it reached a protected mount entry | The failing primitive reports `ErrPermission / EffectNone`. The enclosing remove reports `ErrPermission / EffectPartial` if this is its only failure. | Report what was removed and where traversal stopped. The earlier removal stands. |
+| A recursive remove with `CrossMounts` deleted a child before a protected mount entry refused removal | The failing primitive reports `ErrPermission / EffectNone`. The enclosing remove reports `ErrPermission / EffectPartial` if this is its only failure. | Report what was removed and where traversal stopped. The earlier removal stands. |
 | Publication succeeded and the subsequent directory barrier reported an I/O failure | The publish-and-sync procedure reports a nil code and `EffectApplied` for the binding when the barrier has an operational I/O failure. Retain the barrier error and stage. Persistence is unconfirmed. | Report the durability failure. Use the application's recovery protocol before acknowledging the update. |
 
 Failure classification does not grant a general retry. Check the operation's
@@ -3121,24 +3657,23 @@ A release reader calls `Sub("/releases")`, lists `/` in the child view, then
 opens `/manifest.json` through that view. If another client moves the directory
 between those calls, the open still starts at the selected directory. A pinned
 WebDAV revision can serve that workload. A 9P server can retain a live directory
-reference. Both must identify the acquired root and keep every subsequent
-selection or namespace change within it at the instant specified by the
+reference. Both start each call at the acquired root under the
 [subview contract](#subview-lifetime-and-confinement).
 
 | Deployment | Candidate workload | Condition for offering it |
 | --- | --- | --- |
 | Immutable WebDAV export | Bind an export revision as `/`, use `Sub("/releases")`, list its children and read a manifest. | One revision pins the entire namespace and its contents. The service exposes a literal tree of collections and regular files, with a lossless spelling for each visible member. Close the parent and keep using the child. Use a read-only view that returns `ErrPermission` on writes. |
-| Mutable WebDAV service | Read a selected representation. Offer writable opens or namespace changes individually. | The service must bind the initial root, preserve confinement through each selection or slot change, and enforce the operation-specific conditions below. A GET response bound to the selected file can back an ordinary sequential reader. Later URL requests need their own binding evidence. |
-| Direct SFTP client | Read an open file or enumerate an open directory over one session. | The deployment must enforce confined, no-follow selection. The returned server handle then serves file I/O or enumeration. An immutable, link-free export is one possible starting configuration. |
+| Mutable WebDAV service | Read a selected representation. Offer writable opens or namespace changes individually. | The service must bind the initial root, use literal lookups from that root, and enforce the operation-specific conditions below. A GET response bound to the selected file can back an ordinary sequential reader. Later URL requests need their own binding evidence. |
+| Direct SFTP client | Read an open file or enumerate an open directory over one session. | The deployment must support literal no-follow selection from a bound root. The returned server handle then serves file I/O or enumeration. An immutable, link-free export is one possible starting configuration. |
 | Native adapter over SSHFS | Perform a native workload on a particular mounted export. | Qualify the kernel, SSHFS build and options, SFTP server, credentials and backing filesystem together. A local-volume result does not qualify the mount. |
-| Direct 9P client | Bind an attach root, open a child directory as a view, then list and read its direct children. | Qualify the negotiated dialect and export. The server must preserve directory references, resolve names literally and report file kinds and required errors faithfully. A mutable ordinary file tree can qualify at direct-child depth. Deeper operations need the [9P confinement checks](#direct-9p-and-mounted-v9fs). |
+| Direct 9P client | Bind an attach root, open a child directory as a view, then list and read its direct children. | Qualify the negotiated dialect and export. The server must preserve directory references, resolve names literally and report file kinds and required errors faithfully. Exercise nested operations and [moves during a walk](#direct-9p-and-mounted-v9fs). |
 | Linux v9fs mount, including virtio-9p | Run a native workload against a named mount and export. | Record the kernel client, server, negotiated dialect, transport, identity mapping and cache mode. Exercise changes from outside the mount. Results from the direct 9P adapter qualify a different access path. |
 
 **Admission starts at the root.** A constructor that lacks a mechanism to bind
 the selected root returns `ErrNotSupported`. A missing export, denied
 credentials or failed connection retains its own error. Read-only credentials
 restrict one actor. Other writers can still rename, replace or insert links. For
-a mutable export, a service can supply an object-addressed root plus confined
+a mutable export, a service can supply an object-addressed root plus literal
 relative operations, or enforce a guard over every relevant writer through the
 operation. An immutable export needs a version selector whose meaning cannot be
 reassigned while a view is live. If the service retires the revision, serve only
@@ -3146,12 +3681,30 @@ bytes and entries still bound to it under the view's rights. Fail operations
 that need access to the retired revision. The adapter can keep its binding
 private. These reads need no public `gofs.Identity`.
 
-An admitted read profile must succeed on a named workload. At minimum, stat and
-read a known file, enumerate an unchanged directory completely, and keep using a
-child view after closing its parent. State the allowed path depths. For example,
-a mutable direct-child profile can expose `Sub("/releases")` followed by
-`Open("/manifest.json")` even where a single deeper open on the original view
-must refuse. Only the caller can choose that change of root.
+An admitted read profile must succeed on a named workload. Stat and read
+both direct and nested files, enumerate an unchanged directory completely
+and keep using a child view after closing its parent.
+
+**Concurrent moves on direct remote adapters.** Support nested paths
+wherever the corresponding direct operation works. For example, allow
+`Open("/releases/manifest.json")` without requiring a separate `Sub`.
+Start each operation from the bound root and resolve every component
+literally. Prefer a scoped server operation, a stable revision or a guard
+against ancestor moves. Otherwise use fresh directory references for this
+call, minimize the interval before use and recheck the route when practical.
+Apply this to nested reads, `Sub`, mutations, both parents of a rename,
+staging and cleanup. A mounted export follows its native backend's rules.
+
+A move before selection can expose a replacement at the old name. A
+move during the call can carry a selected directory outside the view
+before a later lookup or change relative to it. Document which operations
+permit this race. Callers needing continuous containment must prevent
+competing moves. Never reuse the intermediate reference for another
+call or replay an uncertain mutation. Lack of an ancestor guard alone
+does not justify refusal. Still require a stable root, no symlink
+traversal, binding of acquired objects and each operation's own guarantees,
+including exclusive creation and no-replace rename. A check followed by
+an unrelated request to a reusable URL cannot establish those guarantees.
 
 **Round trips.** Keep the wire batch size independent of `ReadDir(ctx, n)`. One
 reply can serve many calls with `n = 1`. For a full scan, use metadata carried
@@ -3242,7 +3795,7 @@ only sequential access qualifies.
 | `Open(Write + Create + Exclusive)` | Reserve the actual vacant slot before returning a usable handle. A conditional `PUT` with `If-None-Match: *` can contribute the vacancy check if every occupied slot counts and the service enforces it on this method. Also require literal traversal, creation security at first exposure and a binding for subsequent I/O. A deferred upload at close leaves the slot unreserved during the open. |
 | Ordinary writable `Open` | Keep the selected object's identity through flush or close. A plain writable open starts with existing bytes and zero offset. A no-write close on a nontruncating open preserves concurrent updates. A staged whole-file upload requires the ability to update that same object and to preserve unaffected bytes. Grant append only if each write appends at the authoritative end with competing appenders. Computing an offset from an earlier size query leaves a race. |
 | `Mkdir`, `Remove` | `MKCOL` can implement one creation in a bound parent if the requested initial rights take effect at insertion. For `Remove`, enforce file/link removal or empty-directory removal at the mutation. WebDAV collection `DELETE` recurses. An earlier empty listing or file stat leaves a race. Refuse before sending a delete that could remove anyone's children. |
-| `Rename`, `RenameAtomic` | `Overwrite: F` on `MOVE` covers destination occupancy only. Require bound parents, source identity and metadata preservation, same-object and kind rules, and protection of a nonempty destination directory. A recursive collection move can partially succeed even with a vacant destination. Offer directory rename only with a service primitive that moves the entry as a unit. Qualify simultaneous two-name visibility separately for `RenameAtomic`. |
+| `Rename`, `RenameAtomic` | `Overwrite: F` on `MOVE` covers destination occupancy only. Require bound parents, source identity and metadata preservation, same-object and kind rules, and protection of a nonempty destination directory. A recursive collection move can partially succeed even with a vacant destination. Offer directory rename only with a service primitive that moves the entry as a unit. Qualify atomic destination visibility separately for `RenameAtomic`. |
 | `WriteAtomic` | An in-place `PUT` can change the object seen by old aliases. Require private staging, complete publication, old-object survival and commit-time destination kind, ownership and access checks. A temporary URL followed by ordinary `MOVE` cannot establish these by itself. If staging consumes `src` and then fails, preserve the destination and report the source or staging error. |
 | `Coherent`, `Sync`, `SyncDir`, `TryLockExclusive` | Admit each guarantee independently. HTTP success gives no evidence of stable storage. Readers retaining an old response can serve ordinary snapshots. A DAV lock with a renewable timeout alone cannot protect a live owner through a partition longer than its lease. |
 
@@ -3265,10 +3818,10 @@ conditional-write API remains deferred.
 
 | Operation | Direct SFTP v3 (as used by OpenSSH) | Through an SSHFS mount |
 | --- | --- | --- |
-| Select a file, directory or subview | `OPEN` and `OPENDIR` select by path. `LSTAT` or `REALPATH` before `OPEN` leaves a race. A directory handle supports `READDIR`. It supplies no general directory-relative open for `Sub`. Require a stable namespace or a server mechanism that guards the complete lookup. A server jail alone still allows in-tree link traversal. | Check how the mount presents remote links and resolves parents. A mount that follows links on the server can hide the entry from local no-follow checks. Qualify the bound root, subviews and live directory cursors against an independent server-side mover. |
+| Select a file, directory or subview | `OPEN` and `OPENDIR` select by path. `LSTAT` or `REALPATH` before `OPEN` leaves a race. A directory handle supports `READDIR`. It supplies no general directory-relative open for `Sub`. Require a stable namespace or a server mechanism that binds the root and enforces literal no-follow lookup. Apply the remote move rules to nested calls. A server jail alone still allows in-tree link traversal. | Check how the mount presents remote links and resolves parents. A mount that follows links on the server can hide the entry from local no-follow checks. Qualify the bound root, subviews and live directory cursors against an independent server-side mover. |
 | Use an issued handle | Use the session's handle for offset reads/writes, `FSTAT` and supported handle-based resize. Match pipelined replies by request ID. Drain pending writes and report their failures before a successful close or barrier. Distinct open-handle tokens can designate the same file. Treat loss of the session as loss of those handles unless the service provides verified recovery. | SSHFS documents failures on pre-reconnect opens. Propagate the failure. A new caller open can select the current name. Never repair an old handle, subview, cursor or unacknowledged write by opening its old pathname. |
 | Compare identities and copy | Offer `Identity` only with a common domain and stable object IDs across independent opens and aliases. | SSHFS can report different inode numbers for hard links to one server file. Withhold `Identity` when that is the available evidence. Existing-file overwrite-copy then stops before truncation. A proven exclusive create can still support copying to a vacant slot. |
-| Create, remove and rename | `SSH_FXF_CREAT` plus `SSH_FXF_EXCL` is a candidate for reservation. `REMOVE` and `RMDIR` distinguish removal operations. Base rename and `posix-rename@openssh.com` have different replacement semantics. Verify all slot conditions under competition before enabling either rename policy. | Exclude replacement workarounds that remove the destination before attempting rename. They can lose the destination if the second step fails. Record independent evidence for no-replace, replacement and simultaneous two-name visibility. |
+| Create, remove and rename | `SSH_FXF_CREAT` plus `SSH_FXF_EXCL` is a candidate for reservation. `REMOVE` and `RMDIR` distinguish removal operations. Base rename and `posix-rename@openssh.com` have different replacement semantics. Verify all slot conditions under competition before enabling either rename policy. | Exclude replacement workarounds that remove the destination before attempting rename. They can lose the destination if the second step fails. Record independent evidence for no-replace, replacement and atomic destination visibility. |
 | Cache, ownership and persistence | Negotiate extension names **and versions** for each session. `fsync@openssh.com` requests a file barrier on the server handle. Establish the backing store's failure boundary. Directory durability, cross-client coherence and exclusive ownership each need their own mechanism. | Account for kernel and SSHFS data, name and attribute caches, writeback, credential mapping and the service beyond the mount. Synchronous writes or disabling one cache establish only that setting's behavior. Verify append, coherence, owner-only access, locks and both barriers separately wherever claimed. |
 
 For a direct SFTP listing, read `filename` and the structured `attrs` from each
@@ -3334,11 +3887,14 @@ moves, provided the server continues to address that object. For a create
 directly in `A`, create relative to a private clone of the bound fid. Classic
 `Tcreate` changes that fid to the opened file on success. If the caller requests
 `/work/x` and another client moves `work` outside `A` after the first walk,
-creating `x` on the retained `work` fid would change an outside slot. Require
-server-enforced ancestry at insertion, ancestors that the service keeps
-immovable, or a guard covering every mover through insertion. Otherwise refuse
-this path shape before insertion. Apply the selection-time rule to deep reads as
-well. A single multi-component message alone promises no atomic ancestry check.
+a create on the retained `work` fid can put `x` in the moved directory.
+Prefer server-enforced ancestry, immovable ancestors or a move guard
+through insertion. Without these, walk from `A` for this call, keep the
+selected parent fid only as long as needed and issue the create promptly.
+Apply the same rule to later steps of a deep read and both parents of a
+rename. A single multi-component message alone promises no atomic
+ancestry check. A fresh call must walk again from `A`.
+
 [9P create](https://9fans.github.io/plan9port/man/man9/open.html) ·
 [Subview confinement](#subview-lifetime-and-confinement)
 
@@ -3433,10 +3989,14 @@ An HTTP request context also controls response-body reads. For a streaming
 `Open` or `OpenDir`, give the transfer to a handle-owned cancellation scope.
 Honor the opening context until acquisition finishes, and detach its
 cancellation atomically at handoff. An individual `ReadDir(ctx, n)` still honors
-its own cancellation, including during a blocked page fetch. Record a terminal
-scan error and release the response. Document how a blocked stream or close-time
-request ends, including any transport timeout. Bound in-flight bytes, requests
-and staging per handle and across the shared session. When the limit is reached,
+its own cancellation, including during a blocked page fetch. Release the
+canceled response. Keep buffered entries and any token that can recover
+the same position. If that position is lost, report terminal cancellation
+under the [cursor contract](#directory-enumeration).
+
+Document how a blocked stream or close-time request ends, including any
+transport timeout. Bound in-flight bytes, requests and staging per handle
+and across the shared session. When the limit is reached,
 apply backpressure or return a resource error. Release capacity on early close,
 cancellation and protocol failure. For shared SFTP sessions, account for late
 replies to canceled requests and retain the connection while sibling handles
@@ -3456,10 +4016,9 @@ claims. Record the backend, volume or service configuration and rights for each
 run. On a supported readable fixture demonstrate actual success opening and
 reading a known file, obtaining metadata, scanning a directory and using an
 independent subview. Record path-specific refusals separately from successful
-capability tests. If a native baseline declines a path depth, exercise each
-supported operation on a direct child and its documented refusal on an unguarded
-deeper path. Run the deeper success cases on each configuration that claims
-them.
+capability tests. Exercise direct and nested workloads on each native backend.
+Run the [nested path cases](#nested-path-tests-for-macos-and-windows) on
+both macOS and Windows.
 
 ### Error classification and consumer actions
 
@@ -3473,6 +4032,9 @@ alongside the existing backend cases.
 | An open fails before acquisition and after confirmed exclusive creation | Both errors return a genuine nil file. Only the latter accounts for creation. A separate successful open returns a usable handle across parent close. |
 | Omitted and explicit zero mode, independently unknown owner and group | The published request distinguishes absent mode from mode 0000. Editing returned metadata never changes an earlier snapshot or the backend. Ignored payloads on absent fields never trigger an ownership or mode change. |
 | An extension supplies an uncomparable error value and a malformed `OpError.Code` | `OpError.Is` can inspect an uncomparable target without panicking. A malformed uncomparable code yields `nil / EffectUnknown` and cannot authorize fallback. A documented, comparable adapter sentinel still round-trips. |
+| Cancel a lookup of the root with `ErrNotExist` as the cause | `errors.Is` finds cancellation and the cause. `Classify` reports `nil / EffectNone`. A fresh lookup still returns a directory. |
+| Marshal an `OpError` with zero, one and two operands | Always include numeric `Effect`. Check omitted paths, a root component, distinct spellings for byte FF and literal `%FF`, code text and joined causes. The original error still classifies and unwraps identically. |
+| Repeated diagnostic text | Give an `OpError` two distinct errors with identical text. Expect the text once in `Error()`, both fields in JSON, both identities reachable with `errors.Is` and the original classification. A cause with additional context keeps that context. |
 
 Run these cases at the public call and through a transparent wrapper. Use a
 recording backend or a fault-injecting transport to count lookups, submissions,
@@ -3487,10 +4049,11 @@ expected results below are acceptance criteria for implementations.
 | No-replace rename collides, a revision guard fails, then a reply is lost after the change | The first two yield `ErrExist / EffectNone` and `ErrConflict / EffectNone` respectively. The last yields `nil / EffectUnknown`. The loss remains visible through the cause. No second rename is submitted. |
 | Pass a reader that returns `gofs.ErrNotSupported` to `gofs.WriteAtomic`. Separately inject a backend refusal and a refusal plus an independent cleanup error. | The reader failure gives `nil / EffectNone`. The sole refusal gives `ErrNotSupported / EffectNone`. The refusal plus a private cleanup failure gives `nil / EffectNone` when the public target is known untouched. It retains both causes. Return each result through a recording atomic receiver to the byte-slice preferred helper. Only the sole refusal permits an ordinary branch. On a backend supporting the first ordinary open mode, count one fallback open. Repeat with a missing-method metadata probe that fails as unsupported and expect zero fallback opens. |
 | Ordinary fallback also refuses | Return an eligible unsupported result from `WriteAtomic`, then an eligible refusal from the combined ordinary open. The v1 `WriteFilePreferAtomic` makes one atomic call, one ordinary open and zero subsequent opens or writes. Its result preserves the ordinary refusal. |
+| Publication result | For byte, stream and bounded copy helpers, verify `true, nil` on atomic success and `false, nil` on ordinary success. Inject an atomic `EffectApplied` error and a cleanup error after atomic success. Both keep true. A lost acknowledgement returns false with `EffectUnknown` and no replay. Pre-publication and ordinary failures always return false. |
 | Wrap a refusal with `%w`, put it in a one-child join, then join it with an independent timeout. Separately wrap the sentinel in an `OpError` with nil code. | The first two classify identically to the refusal. The multi-cause join yields `nil / EffectUnknown`. The enclosing `OpError` supplies its own effect and nil code. All four may match the sentinel through `errors.Is`. |
 | A descendant lookup is denied, a visitor returns `ErrPermission`, then listing and close both fail | The descendant denial can invoke `OnSkip.Skipped`. The identical value from the visitor stops the walk without a skip. When a skippable listing failure and close failure coincide, expect zero skip notifications for that failure, no further visits, both causes and `nil / EffectNone`. |
 | Cancel before sending an exclusive create, then cancel after sending and discard the reply | Both errors match `context.Canceled` (or `context.DeadlineExceeded` for deadline expiry) and have a nil public code. Only the first has `EffectNone`. The second has `EffectUnknown` and the caller tries zero alternate names. In a third run, deliver a definitive success before cancellation wins and return the handle. |
-| Remove one child before a protected mount refuses removal, then separately fail directory sync after publication | Check the enclosing effects, respectively `EffectPartial` and `EffectApplied` for the visible binding. Inspect the surviving entries. The barrier failure prevents a durability acknowledgement. |
+| Enable `CrossMounts` and remove one child before a protected mount refuses removal, then separately fail directory sync after publication | Check the enclosing effects, respectively `EffectPartial` and `EffectApplied` for the visible binding. Inspect the surviving entries. The barrier failure prevents a durability acknowledgement. |
 | Exhaust a clean directory, truncate a listing page, and corrupt a ZIP payload that reaches its declared byte count | Only clean exhaustion yields exact `io.EOF`. A valid read on the failed cursor repeats its terminal error. A ZIP integrity failure exposes `fsarchive.ErrFormat` and its cause. A collecting `ReadFile` returns a nil slice and the error. |
 
 Run these additional cases at the boundary where a caller would make its decision.
@@ -3500,8 +4063,8 @@ Run these additional cases at the boundary where a caller would make its decisio
 | For every core code in the catalog, return the bare sentinel, a single `%w` wrapper and a one-child join. Then return an unrelated error with the same text or only a custom `Is` match. | The first three produce that exact core code and `EffectNone`. The lookalikes produce `nil / EffectUnknown`. Test an unfamiliar non-comparable error value too. Classification must return without panicking. |
 | Return `fsarchive.ErrLimit` in `OpError.Code`, then as a bare reader error during archive capture. Repeat the first case with a new adapter-defined sentinel. | The archive budget failure classifies as `fsarchive.ErrLimit / EffectNone`. Capture wraps the reader error as `nil / EffectNone` and preserves its cause. A new explicit adapter code survives classification and takes the generic consumer's default branch. |
 | Close an exclusively created empty session file with a cleanup error | The reservation helper returns a nil code and `EffectApplied` with the close cause. With no other actor, the name is still occupied. Count one create and one close. |
-| Make a listing fail with a wrapped `io.EOF`, then separately exhaust a clean listing and make only its close return `io.EOF`. | Both failed collections return a nil slice with an error distinct from exact EOF. The cleanup-only failure has `nil / EffectNone`. A stream consumer can still process a nonzero count delivered with exact EOF. |
-| On a closed cursor with a latched page error, try a zero limit and a positive limit. On a stream-only file, try `ReadAt` with negative and valid offsets. | Cursor gives `ErrInvalidOptions`, then `ErrClosed`. File dispatcher gives `ErrInvalidOptions`, then `ErrNotSupported`. All four give `EffectNone`. |
+| Make a listing fail with a wrapped `io.EOF`, then separately exhaust a clean listing and make only its close return `io.EOF`. | Return the sorted entries collected before failure, including the full listing on a close-only failure, with an error distinct from exact EOF. The cleanup-only failure has `nil / EffectNone`. A stream consumer can still process a nonzero count delivered with exact EOF. |
+| On a closed cursor with a latched page error, try a nil context, then valid contexts with zero and positive limits. On a file without positioned I/O, try `ReadAt` with negative and valid offsets. | Cursor gives `ErrInvalidOptions`, then `ErrClosed` twice. File dispatcher gives `ErrInvalidOptions`, then `ErrNotSupported`. All give `EffectNone`. |
 | Confirm the first write chunk, lose the second acknowledgement, then fail close independently. Separately inject a definitive rejection of the second chunk after the first became visible and allow close to succeed. | The enclosing write in the first run has `nil / EffectUnknown`, retains the confirmed prefix and both failures, closes once and sends no replacement write. The second run has `EffectPartial` with the known prefix. |
 | During a two-path copy, return `ErrNotExist` for a missing source. In another run let a competing creator win the first exclusive destination open. | The first performs zero destination creates. Only a confirmed destination collision takes the overwrite helper's bounded re-resolution branch. A two-path diagnostic retains the caller's operands in order. |
 
@@ -3510,15 +4073,38 @@ Run these additional cases at the boundary where a caller would make its decisio
 | Case | Expected observation |
 | --- | --- |
 | Path grammar and display | Round-trip valid names with non-UTF-8 bytes, literal backslashes, controls, and printable Unicode. Check valid UTF-8 display, exact recovery with `strconv.Unquote`, and distinct display for a raw invalid byte and its literal escape spelling. Reject NUL, invalid components, zero paths, and unrepresentable native names at the appropriate boundary. Verify that `Parent` and `Base` on a zero path yield invalid values. A valid one-component path has `Root()` as its parent. |
+| Text codecs | Round-trip values, JSON map keys and entry names containing arbitrary bytes, including a literal percent escape. Reject a malformed or noncanonical escape, encoded slash, dot component or invalid path without changing the receiver. Zero paths and names fail to render or marshal. Decode JSON `null` into a populated value and check the corresponding error and intact prior contents. Optional pointer fields become nil. |
+| Principal JSON | Round-trip the triple with Unicode, literal percent escapes and a real replacement character. Check invalid UTF-8 separately in each field. In-memory validation accepts a nonempty triple. Marshaling the principal, its policy or its metadata fails with `ErrInvalidOptions` when that principal is present. |
+| Principal decoding | Decode a valid surrogate pair and a literal U+FFFD. Refuse malformed UTF-8 and an unpaired high or low surrogate with `ErrInvalidOptions`. Include an input with a valid first field and a malformed later field. Verify the populated receiver is unchanged after failure, including through an optional principal. |
+| Optional JSON encoding | Marshal an absent mode with a nonzero stored value and an absent owner with invalid UTF-8. Both encode like zero optional values, including inside a policy. A present mode `0000` remains distinguishable. A present principal with invalid UTF-8 still fails. |
+| Optional mode decoding | Decode a valid presence flag followed by an out-of-range mode, then a valid mode followed by a malformed flag. Both failures leave the original flag and mode unchanged. Updating only the value to zero keeps a present mode present. |
+| Link target codecs | Round-trip empty, relative, absolute, repeated-slash and trailing-slash targets, dot components, byte FF and literal percent escapes through text, JSON values and map keys. Reject noncanonical escapes and JSON `null` without changing the target. |
+| Optional creation fields | Compare `WithMode(0400)`, `WithMode(0)` and an absent field carrying `0400`. Verify the first two are present. Use `WithPrincipal` for both owner and group. Validate malformed IDs and disallowed bits at the policy boundary. |
+| Metadata | Check `KindUnknown` on zero metadata and failed lookups. Verify all three type predicates for every kind with an unknown mode. They all return false for `KindOther` and `KindUnknown`. Reject a full directory mode in creation settings and accept its ordinary permission bits. |
+| Reported size | Have a regular file report `SizeKnown` with size zero and yield bytes. Verify content helpers read through EOF or enforce their actual byte limit. |
+| Host directory | Bind the same directory with and without a final native separator. Check the volume root, duplicate separators, dot components, a symlink and a regular file with a trailing separator. |
+| Path operands | Check invalid receiver, invalid base and two zero paths for `RelativeTo`. Expect `nil, false` with `ErrInvalidPath`. A valid mismatch has no error. A backend length refusal matches `ErrNameTooLong` and retains its native cause. |
+| Directory expressions | Accept `/reports/` in directory helpers and metadata lookups. Verify canonical `Resolve`, `ErrNotDir` for a file, `ErrNotSymlink` from `ReadlinkAt` on a directory and normal absence rules. Reject `/reports//` everywhere. Reject `/reports/` in `ParsePath`, `ResolveLexically`, file writes, removal and rename before mutation. Verify both directories survive `MkdirAll("/a/../b")` and a file at `/a` prevents creating `/b`. |
+| Sorted collection | Fail a scan after two entries in reverse order. Return both sorted with the error. Repeat with cancellation, a close-only failure and simultaneous read and close failures. Close once and never delete children from a failed listing. |
+| Truncate and append | Read the first byte of a nonempty file on a fresh read/write append handle. Write a byte and verify it was appended. A subsequent read on the same handle returns EOF on an unchanged file. Append via a coherent peer and verify a coherent reader on the first handle receives just the new byte. Open a nonempty regular file with both flags and `Write`. Verify immediate empty contents, then interleave writes with another appender. Verify the whole append sequence. If unsupported, verify no change to a file or vacant slot. Omit `Write` and expect `ErrInvalidOptions`. |
 | Root refusals | On a live view and a minimal view lacking optional methods, check the root table. Include a valid reader for `WriteAtomic("/")` and verify zero bytes consumed. Repeat with a closed view, and with an explicitly denied mutation on a live read-only view, to check precedence. |
-| Minimal backend and direct dispatch | With only the five required methods, `gofs.WriteAtomic` at a vacant slot returns `ErrNotSupported` and creates nothing. Exercise missing and symlink parents, missing rename source, root restrictions and closed views. An absent file method returns `ErrNotSupported` even after close. Denied wrapper mutations return `ErrPermission`. An implemented operation receives one invocation and zero preflight calls. |
+| Core methods on a minimal backend | Call each method through `FS` or `File`. Check invalid arguments, then closed receivers, read-only denial and root rules before an unsupported result. A valid unsupported mutation yields `ErrNotSupported / EffectNone`. Confirm unchanged entries, metadata, bytes and offsets. No helper probes for a missing core method. |
+| Extension dispatch | Without atomic extensions, `gofs.WriteAtomic` at a vacant slot returns `ErrNotSupported` and creates nothing. Exercise missing and symlink parents, a missing `RenameAtomic` source, root restrictions and closed views. An absent file extension returns `ErrNotSupported` even after close. Denied wrapper mutations return `ErrPermission`. An implemented extension receives one invocation and zero preflight calls. |
 | Directory scans | On a fixed tree, compare sets across backends and include every immediate child exactly once. Exercise batch size one, a short nonfinal batch, empty directories, an empty remote page with a continuation token, terminal EOF, cancellation, late page errors, and early close. Keep a returned batch across the next read. Check sorted results for `gofs.ReadDir` and for raw scans from the in-memory implementation across different insertion orders and batch sizes. |
+| Memory snapshot retention | Verify a full first read transfers the snapshot. Retain a single-entry batch, drain the cursor and close. Neither that batch nor the final remainder should share the original array. |
+| Collecting a cursor | After a positive batch, use zero and negative limits on independent cursors. Check every remaining entry, a non-nil empty slice at exhaustion, then exact EOF with a positive limit. Check JSON `[]` on an initially empty directory and after repeated drains, including the sorted helper. Interrupt collection after progress. Verify the prefix accompanies the error, cancellation resumes without duplicates, and terminal errors repeat. |
+| Linux child inspection | With ordinary owner credentials, open a directory containing `file.txt` with mode `0400` on the directory. Opening succeeds. The first read reports `ErrPermission` and the child's virtual path in `Component`. Restore `0700` and check the same error repeats until close. A new cursor lists the child. Also inject concurrent enumeration and inspection failures and verify both causes and the child path. |
+| Directory cancellation | Cancel before the first read and between batches. Resume with a fresh context. Interrupt a buffered batch before and after decoding one entry, then resume with a smaller limit. Verify each child exactly once on an unchanged tree, retained earlier batches and repeated EOF even with a canceled context. Close early with buffered names outstanding. |
+| Default access | Verify `OpenOptions{}` reads an existing file, refuses writes and leaves a missing slot vacant. `Create` alone grants read access on creation. A read-only view still denies creation. Check write-only and read/write modes separately. |
 | File modes | For each row of the mode table, check return counts, `errors.Is`, positioned-I/O interfaces, and unchanged data and offset after denial. Check that a sequential-only handle fails the `io.ReaderAt` assertion and a positioned reader passes it. Include zero-length I/O, denied reads at EOF, failures opening read-only objects for writing, and `ErrClosed` precedence. |
 | Independent stream positions | Open the same regular file twice for read. Advance the first cursor, then read byte zero on the second. Repeat with a non-truncating read/write open. Verify each offset after a positioned read and confirm the original contents after both handles close. |
+| Peer offset after truncation | Write `abc` through a coherent handle. Truncate through another coherent open. A non-append write of `d` through the first handle resumes at offset three and leaves three zero bytes followed by `d`. A peer reader retains its own offset. An append write still uses the current end. |
 | Traversal and final links | Exercise every row of the backend table with a link in the middle and at the end. Include a dangling final link, a missing parent, optional creation at a vacant slot, and directory operations at `/`. |
 | Final metadata observation | Read `Stat` and `Lstat` at a final link under the default policy. Only `Lstat` returns link metadata. If `Stat` performs two lookups, replace an ordinary entry with a link between them. A successful result must come from a policy-compliant observation. Explicit following can return target metadata or a bounded resolution error. |
 | Resolver order | Resolve relative input against a non-root CWD. First check default rejection of links in the CWD, an ancestor and the final name. With following enabled, exercise relative and absolute targets, `/link/../x`, `/file/../x`, above-root traversal, absolute-target rejection, terminal dots on lookups and entry mutations, and a link chain that uses the last permitted hop. One more expansion must give `ErrSymlinkLoop`. Include hops consumed while resolving the CWD. |
-| Symlink target round trip | Create absolute, relative (`./shared/config`) and dangling targets. Read their exact bytes through the creating view, subview and mount, and via host readlink when supported. Give the three destinations in the [subview example](#creating-links-for-use-in-subviews) distinct contents. Rejecting absolute targets permits creation and reading but following gives `ErrInvalidLink`. |
+| Directory link targets | Preserve the slash in `reports/` on readback. In follow mode check directory success, `ErrNotDir` for a file, `ErrInvalidLink` for `reports//` and no file creation for a missing directory. Repeat through a second link. With a dangling `/alias` storing `data/reports/`, check that default `MkdirAll("/alias/today")` refuses and explicit following creates all three directories with the supplied policy. |
+| Restrictive `MkdirAll` | Under ordinary owner permissions create `/a/b` with `WithMode(0400)` on a backend enforcing these bits. If the first creation prevents descent, verify `ErrPermission / EffectPartial`, the original mode on `/a`, no `/a/b` and no attempt to widen permissions. Inspect with separate authority if necessary. |
+| Symlink target round trip | Create representable absolute, relative (`./shared/config`) and dangling targets. Check `ErrInvalidLink` for unrepresentable targets. Read their exact bytes through the creating view, subview and mount, and via host readlink using the documented reversible native encoding when supported. Give the three destinations in the [subview example](#creating-links-for-use-in-subviews) distinct contents. Rejecting absolute targets permits creation and reading but following gives `ErrInvalidLink`. |
 | Creation through a link | For a dangling `/alias`, default helper create returns `ErrSymlink` with its target absent. Explicit following permits ordinary helper create at that target. Exclusive create returns `ErrExist`. Atomic write rejects the link. Check both names afterward. |
 
 ### Acceptance cases for the recommended helpers
@@ -3531,7 +4117,8 @@ restricted or mounted view for the routing cases.
 | --- | --- |
 | `Path.Child` | Join a listed name at root and at a nested parent. Include a backslash, byte FF, and separate Unicode spellings. Check exact bytes, zero operands and zero backend calls. |
 | `OpenDir`, `Sub` | Resolve a relative directory through a link with following off and on. Test a regular-file target, a root acquisition and a parent swapped to a link before the final call. Close the parent after acquisition and use the result. Mount a child under the selected directory and check it remains visible in the subview. |
-| `Lookup` | Check an ordinary file, dangling final link, absent leaf and absent ancestor. Repeat with a missing CWD, a denied parent, a non-directory parent and an error joining absence with an I/O failure. Only known absence during operand lookup yields `false, nil`. |
+| `Lookup` | Check an ordinary file, dangling final link, absent leaf and absent ancestor. Repeat with a missing CWD, a denied parent, a non-directory parent and an error joining absence with an I/O failure. Only known absence during operand lookup yields `false, nil`. Compare `Lookup` and `Lstat` at a directory link with and without a trailing slash. Check default refusal and explicit following with the slash. Repeat with a dangling link and a file target. |
+| Whole-file reads | Verify `ReadFile` and `ReadFileLimit` request `Read + RegularOnly` even on a backend that offers special streams. Refuse a special entry. Inject read and close errors separately and together. Preserve all causes and return nil bytes. |
 | `ReadFileLimit` | At limits zero and three, exercise lengths equal to the limit and one byte above. Include short reads, unknown or stale size, final bytes with EOF, final bytes with a different error, overflow plus close failure, and a small file with a `MaxInt64` limit. Bound bytes consumed, check nil results on errors and count one close per open. |
 | Reader makes no progress | Return 99 empty successes, a byte, 99 empty successes and EOF. The byte survives. Return 100 empty successes with a live context and expect a nil result, `io.ErrNoProgress` as cause, `EffectNone` and one close. Cancel between empty reads in a separate run. |
 | `WriteFileExclusive`, `AppendFile` | Race two exclusive creators and preserve the winner. Try a dangling final link under both policies. Append to a nonempty file and verify the open requested append with no seek or truncation. Check empty input, creation security, a short write and an ambiguous close. Count one submission of each write and zero cleanup removes. |
@@ -3548,7 +4135,7 @@ method or flag as well as the filesystem state and the count of mutating calls.
 | --- | --- |
 | Rename succeeds or refuses | An atomic success performs one rename and zero copies. A sole unsupported refusal permits one ordinary rename with identical operands and replacement policy. Exercise both successes on a directory and a final link. A cross-device refusal skips the remaining rename method. With copying disabled it leaves both names alone. |
 | Conditions that end a move | Inject permission denial, collision, a wrapped cancellation, a refusal joined with an independent I/O failure, and a lost rename reply. Each stops at that method. Check zero weaker submissions, including after cancellation between an eligible refusal and the next attempt. |
-| Coordinated copy and removal | Move a regular file across two mounted backends using owner-only creation. Compare bytes, observe the source still present during copy, and count one removal after both clean closes. An occupied name, including a dangling destination link or alias, retains its contents. Reject a directory or link source during fallback. Invalid security or replacement combined with copy gives zero operations. |
+| Coordinated copy and removal | Move a regular file across two mounted backends using owner-only creation. Compare bytes, observe the source still present during copy, and count one removal after both clean closes. An occupied name, including a dangling destination link or alias, retains its contents. Reject a directory or link source during fallback. Invalid security gives zero operations. Combine replacement with copy enabled. Verify replacement on both rename paths, then exercise fallback with a vacant and an occupied name. Only a vacant name permits copying and subsequent source removal. |
 | Failure after transfer starts | Fail a read, a short write, destination close and source close in separate runs. Check `CopyComplete == false` and zero source removals in each. A partial or unknown destination is left for recovery. After clean closes, inject cancellation before deletion, a denied delete and a lost delete reply. Each returns `CopyComplete == true`. The first two report a partial move and the last reports an unknown outcome. No rollback or retry is submitted. |
 | Reused name in a shared tree | Leave `CopyDelete` nil and replace the source after an effect-free cross-device refusal. Verify that the replacement survives and neither a copy nor removal was issued. This exercises the safe default where the caller cannot stabilize both slots. |
 | Preferred file barrier | Compare a successful sync, a confirmed unsupported sync and a real sync I/O failure, including a separate close failure. Verify the flag, error and whole-call effect. Count one open, no replay, exactly one close, and zero sync calls after a short write. |
@@ -3566,15 +4153,22 @@ weaker operation.
 
 | Group | Observations to assert |
 | --- | --- |
-| Removal, links and temp names | A missing entry satisfies `RemoveIfExists`. A nonempty directory survives. Only an unsupported remove can rename to the spare, preserving a pre-existing spare. Observe a known, unknown and dangling link. Link-to-copy uses the link’s parent and current view root, honors rejection of absolute targets, never replaces an occupied name, and keeps target failure separate from capability refusal. Race two temp creators. Exercise a collision, a final uncertain create and the 32-attempt bound. |
-| Coherent opens and overwrite | On an unsupported coherent open retain regular admission, access, exclusive create, append, security and truncate exactly as requested. No retry after potential creation. Validate every creation policy before lookup. Verify its returned index, unchanged flags, and zero retries on denial or uncertain creation. Disable open-time truncate, then handle truncate, then combined create/truncate. A shorter successful `WriteFilePortable` leaves no stale tail and preserves hard-link identity. |
+| Removal, links and temp names | A missing entry satisfies `RemoveIfExists`. A nonempty directory survives. Only an unsupported remove can rename to the spare, preserving a pre-existing spare. Observe a known, unknown and dangling link. Link-to-copy uses the link’s parent and current view root, honors rejection of absolute targets, never replaces an occupied name, and keeps target failure separate from capability refusal. Verify a nil policy requests owner-only access even on retries, an explicit zero policy requests backend defaults and an unsupported private creation never falls back. Race two temp creators. Exercise a collision and the 32-attempt bound. |
+| `SymlinkOrCopyFile` | A dangling target succeeds on a link-capable backend by default and fails on the copy branch. With `RequireRegularTarget`, missing, denied, directory and special targets stop before creation on both backends. Verify a relative regular target on both branches and preserve its spelling on link success. Remove the target after the check. Link creation may leave a dangling link. A failed source open leaves the copy slot vacant. |
+| Confirmed link or rename before an error | Inject a cleanup failure after `CreateSymlink` or a rename-aside is confirmed applied. Return true with the error, preserve its effect and cause, and issue no further mutation. Repeat with an unknown outcome and expect false with the error and zero retries. Successful copy or ordinary removal returns false with nil error. |
+| Temporary file recovery | After a collision, inject random-source failure or cancellation before submission. Verify zero name and nil handle there and on a final collision. For applied, partial and unknown failures after submission, return that attempt’s exact name and nil file, preserve the diagnostic and verify no retry or cleanup even after name reuse. |
+| Coherent opens and overwrite | With explicit `Coherent: true`, count one attempt on success and one on refusal with no weaker open. With the flag clear, verify coherent success or one eligible ordinary retry. Keep regular admission, access, exclusive create, append, security and truncate exactly as requested. No retry after potential creation. Validate every creation policy before lookup. Verify its returned index, unchanged flags, and zero retries on denial or uncertain creation. Disable open-time truncate, then handle truncate, then combined create/truncate. A shorter successful `WriteFilePortable` leaves no stale tail and preserves hard-link identity. |
 | Stream and bounded copy publication | Refuse after consuming a prefix, call `ReplaySource.Open` twice and verify a full replay from byte zero. A non-repeatable caller must use another API. Fail a source open, a source close or a destination close independently. Check zero ordinary writes after a mixed error. Copy a bounded source onto a hard-link alias and across identity domains. Oversize input and source close failure leave the destination untouched. |
 | Seek, ranges and measurement | Exercise native positioned I/O, seek-only and sequential-only handles. Poison the cursor on seek refusal. Check offset zero, exactly EOF, past EOF, empty ranges, positive counts with errors and write-only access on the read/write fallback. A payload prefix is never replayed. Test buffered decoders at and over their cap and compare native size with a stream count at a zero or finite limit. Rename an open file, measure it via its private cursor and verify the original position. Inject restoration failure and retain both errors. |
+| Measuring across a rename | Refuse size and disturb the cursor on a refused end seek. Replace the path. A successful reset counts the original object's bytes with one open. An unsupported reset permits one fresh open for `MeasureFile` and can count the replacement. A wrong reset offset, I/O error, cancellation or close failure stops without reopening. `SizeWithPrivateCursor` never reopens. |
+| Saving the borrowed cursor | Refuse `Size` and fail the initial current-position seek, once preserving position and once disturbing it. Report the failure, attempt no end seek, reset, scan or reopen, and leave ownership with the caller. A failed end seek after a successful save still requires restoration. |
 | Error on the final skipped byte | For a sequential-only file containing `abc`, request one byte at offset 3. Deliver the last prefix byte with EOF, then separately with a checksum error. Clean EOF lets the writer append and gives the reader zero bytes with EOF. The checksum error gives both callers zero transferred bytes, the original cause and no write. A short successful payload read must continue filling the range. |
+| Range positioning | Inject a seek that reports success at the wrong offset. Expect zero payload transfers, no fallback reopen and one close, with any close failure preserved. On a sequential-only backend, deny read access to a writer at a positive offset, then allow read access and request a start past EOF. Expect `ErrPermission` and `ErrNotSupported`, respectively, with no content changes. |
 | Identity and metadata | Compare same, different and incomparable IDs while both handles live, plus unsupported and denied probes. Apply all metadata, then refuse one field, deny the next and separately lose its reply. Check masks, enclosing effect and that the link target survives a refused link update. |
 | Metadata update that applied before an error | Confirm a mode change and return an `EffectApplied` cleanup error from that step. The mode bit is in `Applied`, the cause survives, and no later timestamp call is submitted. Repeat with an unknown outcome and keep mode out of both masks. |
 | Barriers and locking | File-sync refusal yields false. Preflight success followed by a real directory sync failure is an error. Exercise wrapper denial, unsupported locking, `ErrLocked`, ambiguous acquisition and successful acquisition until close. No fallback reports a completed barrier or grants exclusion. |
 | Coordinated writers | Compare native and guarded regular admission, append, exclusive creation, no-replace rename and resize with a serialized fixture. Include empty files, colliding links, hard-link aliases, shrink/grow with zeros, rewrite limit, read failure before truncate, partial write after truncate and commit uncertainty. For conditional replacement cover exact match, different bytes, missing source and cancellation before publication. Strict entry points on a shared fixture perform no guarded fallback. |
+| Guarded no-replace rename | Refuse no-replace without effect. On identical paths verify a replacement-capable rename validates a movable source and succeeds without mutation. Check missing, denied, protected and unsupported sources. Distinct aliases still collide. Never start a copy or retry after an uncertain result. |
 | Polling and core boundaries | Change a known field, swap two names, return duplicate names during enumeration and fail close. Retain the previous baseline on errors. Show that an entry created and removed between scans is unobservable. Verify a missing directory-creation primitive, an unsupported security policy and an unbindable root remain explicit where the goal requires them. |
 
 ### Identity, concurrency, and mounts
@@ -3588,9 +4182,10 @@ weaker operation.
 | Competing closes | Race two view closes while a child view and file are live. Count one release of the parent reference and one repeat-close `ErrClosed`. Inject a release error and verify it reaches the releasing caller. The child and file remain usable. If close prevents handoff after a confirmed exclusive creation, a nil handle comes with the creation effect. |
 | Concurrent namespace changes | After helper resolution, replace an intermediate directory. A symlink at the next traversal gives `ErrSymlink`. A replacement directory may be selected. An issued handle retains its rights if its directory moves. For a path operation still selecting an object or changing a slot, apply the [confinement rules](#subview-lifetime-and-confinement) to the receiving view. |
 | Concurrent claims | Race two exclusive creates, two no-replace renames from distinct sources, and a no-replace rename against an exclusive create. For each vacant destination, expect one success, one `ErrExist`, the winner’s contents, and preservation of a losing rename source. |
-| Rename collisions and support | Test an occupied destination, including a dangling link, and verify both entries after `ErrExist`. Expect `ErrExist` for identical names and occupied case aliases with no-replace. An identical, movable source succeeds with replacement enabled. For distinct hard links to one object, test both policies and verify both names survive. Check the exact errors for each direction of a file/directory mismatch. Exercise an unsupported-volume response and verify `ErrNotSupported` without mutation. With replacement requested, cover nonempty directories, moves below self, and protected roots. |
-| Wrappers and mounts | Trace every optional method through the allowlist. Verify rights on derived views and previously issued handles, mode denial, per-child capabilities, and translated operands. Ordinary and atomic renames of unprotected entries across mount instances give `ErrCrossDevice` even when both mounts share storage. |
-| Mutable mount ancestor | Mount a child at `/a/b` under a real backing directory `/a`. For a fresh selection or create, change the visible ancestor before the child selects or inserts. The route must be valid at that instant, or the operation must fail without acquiring the object or inserting the name. A guard may delay the change until the operation completes. Keep a handle opened before the change and verify it still reads the selected bytes. Repeat with a fixed synthetic `/a` and verify a shadowed backing entry has no effect. |
+| Rename collisions and support | Test an occupied destination, including a dangling link, and verify both entries after `ErrExist`. An identical existing movable path succeeds without changes under both policies. An identical missing path gives `ErrNotExist`. Occupied case aliases give `ErrExist` with no-replace. For distinct hard links to one object, test both policies and verify both names survive. Check the exact errors for each direction of a file/directory mismatch. Exercise an unsupported-volume response and verify `ErrNotSupported` without mutation. With replacement requested, cover nonempty directories, moves below self, and protected roots. |
+| Wrappers and mounts | Trace every core method and extension through the wrapper. Verify rights on derived views and previously issued handles, mode denial, per-child capabilities, and translated operands. Ordinary and atomic renames of unprotected entries across mount instances give `ErrCrossDevice` even when both mounts share storage. |
+| Mutable mount ancestor | Mount a child at `/a/b` under real `/a`. Exercise nested lookup, creation and both rename operands without a move guard. A change before the last check must follow the current traversal rules. A move afterwards can hide the route while the call finishes on the bound child. Verify no symlink redirection or mutation replay. Repeat with a guard, a fixed synthetic ancestor and an already-open handle. |
+| Mount removal | With a mount at `/work/cache`, attempt `RemoveAll` on the mount, an alias and its parent. Verify `ErrPermission / EffectNone`, no listing of the protected tree and intact siblings and children. Repeat through a wrapper, a rebased subview and a synthetic ancestor. Allow an ordinary subtree within the mount. With `CrossMounts` enabled, verify deletion of a writable child, preservation of the mount, `ErrPermission / EffectPartial` and unchanged view-root protection. |
 | Mount visibility | Verify whole-component matching, shadowed entries, aliases and a single listing for each synthetic ancestor. A real ancestor changed to a symlink gives `ErrSymlink` on direct descendant lookup. Construction fails when alias boundaries cannot be enforced. Close the supplied views after construction and confirm the composite and its independent subviews still reach the selected children. |
 | Construct nested mounts | Install mounts at `/a` and `/a/b/c` in both input orders. Give the hidden base and the visible child different entries for `b`. Classify the visible one. Check directory, link, non-directory, denied and missing cases. With a synthetic `b`, later install a backing `b`: only `c` is listed, creating a sibling fails, and a permitted create inside `c` succeeds. Reject an explicit root mount. Inject failure on the last acquired reference and verify all earlier owned references are released and every supplied view remains usable. |
 
@@ -3611,10 +4206,51 @@ empty directories. Adapter conformance still requires the observations below.
 | Tar dialect and framing | Use a ustar prefix, a GNU long name and a PAX override. Look up the effective name only. Exercise a collision introduced by an override, a truncated header or payload, missing end blocks, a bad gzip trailer after a valid inner tar, and a declined sparse or concatenated image. Check the specific error class. |
 | Hard and symbolic links | Include backward and forward hard links, a chain, a missing target, and a cycle. Accepted aliases return identical bytes, metadata and `FileID`, including after closing the view containing the target’s original name. For tar and Unix ZIP symlinks, check raw targets and `ErrSymlink` under core lookup. Follow relative, absolute, dangling and above-root targets through the helper. A listed FIFO or device refuses a stream open. |
 | ZIP framing and integrity | Exercise single-disk ZIP64, signed and unsigned data descriptors, an empty stored file and a Deflate-encoded empty directory. Refuse conflicting headers, invalid ranges and descriptors at construction. For a structurally valid record with a bad payload CRC, a ZIP symlink fails construction, a stored regular file fails its first open, and a deflated regular file fails while draining. `ReadFile` returns a nil slice on a late CRC error. Closing after a short read releases the decoder and need not detect damage in the unread suffix. |
-| Random and sequential reads | Interleave two opens of one member and one open of another. Check zero-length members, read at the last byte into a larger buffer, partial counts and EOF. `ReaderAt` and `Seek` are available on admitted tar and verified stored members. Check parallel positioned reads and an unchanged sequential cursor. Baseline Deflate handles fail both interface assertions and report unknown size. |
+| Random and sequential reads | Interleave two opens of one member and one open of another. Check zero-length members, read at the last byte into a larger buffer, partial counts and EOF. `ReaderAt` and `Seek` are available on admitted tar and verified stored members. Check parallel positioned reads and an unchanged sequential cursor. Baseline Deflate handles fail both interface assertions and return `ErrNotSupported` from `Size`. |
 | Source and reference lifetime | After construction, close the input or change its bytes in place. Close the parent while its child view, cursor and file are live. The child can reopen its file, the cursor can finish its listing, and the open file reads the original bytes. Cancel the constructor’s context after return. Close in different orders and check final backing release. A new mount of changed bytes sees its own image. |
-| Rights, copy and mounts | Validate invalid flags first. On a live image, try `Read + Create`, `Write`, a metadata change, an atomic write with a counting reader and a denied zero-length handle write. Expect `ErrPermission`, zero input consumed and unchanged bytes. Recheck through a mount and subview. Follow an absolute link from both the composite root and the image subview, with different contents at the two targets. Copy to a vacant writable slot, then to an existing file in a different identity domain. The second call returns `ErrNotSupported` and preserves the destination. |
+| Rights, copy and mounts | Validate invalid flags first. On a live image, try `Read + Create`, `Write`, a metadata change, an atomic write with a counting reader, handle truncation and a zero-length handle write. Expect `ErrPermission`, zero input consumed and unchanged bytes. Recheck through a mount and subview. Follow an absolute link from both the composite root and the image subview, with different contents at the two targets. Copy to a vacant writable slot, then to an existing file in a different identity domain. The second call returns `ErrNotSupported` and preserves the destination. |
 | Bounds and cleanup | Independently exhaust small input, inflated-spool, index-node, metadata, depth and decoded-byte limits. Count synthesized parents and extension records. Check out-of-range length fields before integer conversion or allocation. Inject a source I/O failure and cancellation during indexing. Expect the specified cause, no partial view and no leaked reservation. Reach the concurrent decoder limit, close one decoder, and open another successfully. |
+
+### Native regular-file tests
+
+Exercise the [fallback](#native-regular-file-opens) on each native backend
+that uses it. Force the stronger mechanisms to be unavailable. First check
+that a known special file is rejected before stream acquisition. Then replace
+a regular file after the preliminary check and before the data open.
+
+| Replacement or failure | Expected result |
+| --- | --- |
+| Another regular file | The verified handle selects the replacement. Truncate only that file. In a separate append run, verify normal blocking mode and append placement. |
+| A link or directory | Reject the entry without following the link or changing its target. Verify the original file also retains its contents. |
+| A FIFO or simulated special object | Exercise read, write and combined access. A native open may fail or briefly succeed. Return no handle, close any acquired descriptor and count zero reads, writes and truncations. Check FIFO behavior with a bounded deadline on Unix. |
+| Failed handle inspection or flag restoration | Preserve the error and close the handle. Leave the original length and bytes intact. Never treat these errors as a missing entry. |
+| Denial, I/O error or ambiguous failure on a stronger path | Preserve the failure. Count zero fallback opens and zero insertions. |
+
+### Nested path tests for macOS and Windows
+
+1. On a stable tree, create and read `/reports/daily/file.txt` through the
+   original view. Check exclusive collision, metadata, directory enumeration,
+   nested `Sub` and each supported mutation. Check a missing ancestor, a file
+   in a directory position and a link at each intermediate position. Verify
+   the error and inspect the target for unexpected changes.
+2. In a second process, move an intermediate directory outside the view and
+   reuse its old name. Give each directory a different marker. A call started
+   after the move must use the replacement or fail. Repeat with a symlink or
+   junction as the replacement and verify its target stays untouched.
+3. Pause a component walk after acquiring an intermediate directory. Attempt
+   the same move before the next step. A guard can block the move. A detected
+   move can cause a bounded restart or a conflict before effects. If the
+   operation continues through the moved directory, check which marker it
+   reads or where it changes a name against the documented behavior. Inspect
+   both directories. Verify a subsequent call starts at the original root.
+4. Repeat at each supported mutation, including moves of either rename parent
+   and moves during staging and cleanup. Verify exclusive creation, access
+   policy and link handling throughout. Inject an uncertain failure after
+   submission and check that the adapter does not replay the change.
+
+For a single native call, record the guarantees of the specific primitive
+and exercise concurrent moves. A stress run alone cannot establish that an
+ancestor stayed inside the tree throughout the call.
 
 ### Windows release cases
 
@@ -3629,22 +4265,24 @@ particular configuration and operation.
 
 | Baseline case | Required observation |
 | --- | --- |
-| Bind and use a local directory | Bind a drive root and an ordinary directory below it. `Lstat("/")` reports a directory. List it and read known bytes from a direct child. Open an existing file for ordinary write without truncation, close it without writing, and recover its original bytes. Create a vacant direct file and directory and read them back. Reject a constructor junction or symlink in either position. A drive-relative host spelling is invalid. A mapped network drive cannot qualify as local NTFS. |
-| Root lifetime and depth | Bind `data = view.Sub("/data")` and an independent `Sub("/")`. Close the parent, then read a known file through each applicable child. If another process moves `data` and reuses the old name, the child still reads the original marker. A host refusal to move the open directory is also valid. On the original view, exercise `/a/b` with an ordinary directory, missing entry, regular file and known link at `a`. Check the four [baseline outcomes](#windows-support-at-a-glance). |
+| Bind and use a local directory | Bind a drive root and an ordinary directory below it. `Lstat("/")` reports a directory. List it and read known bytes from a direct child. Open an existing file for ordinary write without truncation, close it without writing, and recover its original bytes. Create a vacant direct file and directory and read them back. Reject a constructor junction or symlink in either position. A drive-relative host spelling is invalid. For a mapped drive exercise the same binding rules and record any unavailable native operation. |
+| Root lifetime and nested paths | Run the [nested path tests](#nested-path-tests-for-macos-and-windows) on local NTFS. Bind `data = view.Sub("/data")` and an independent `Sub("/")`. Close the parent and read a known file through each applicable child. If another process moves `data` and reuses the old name, the child still reads the original marker. A host refusal to move the open directory is also valid. |
 | Virtual names | Round-trip a non-BMP character and a literal U+FFFD. Invalid UTF-8, a native unpaired surrogate on enumeration, reserved device names with extensions, stream syntax, backslash and trailing-dot/space spellings give `ErrInvalidName`. A refused create leaves the directory intact. Compare the stored spelling on case-insensitive NTFS and distinct names where case-sensitive directories are offered. |
 | Literal entries and cursors | Cover a file link, directory link, dangling link, junction and opaque tag fixture. Stat and listing agree on kind. A recognized link gives `ErrSymlink` on a stream or directory open, and `ErrExist` on exclusive create. Targets retain their marker bytes. Alternate reads from two root cursors with batch size one. Close the view and one cursor, then drain the other. Verify complete names, retained batches, terminal EOF and a latched conversion or I/O error. |
 | Creation and error precedence | Race two exclusive creates, including through case aliases on an insensitive directory. Exactly one claims the slot. Try `Read + Create` on an existing file with an otherwise valid, unsupported creation setting, then at a vacant name. The former opens the original with its metadata intact, and the latter declines without insertion. A denied write, incompatible share mode, confirmed collision and unknown post-submission outcome remain distinguishable. |
-| Wrappers and helpers | Through a restricted view check write denial before native acquisition. Run `WriteFile` at a vacant direct slot, and `MkdirAll("/a/b")` with both levels initially missing. The former writes the requested bytes. On the direct-child baseline the latter can create `a` before the deeper refusal. At a link, a helper opting to follow propagates the baseline's unavailability of `Readlink`. |
+| Wrappers and helpers | Through a restricted view check write denial before native acquisition. Starting with both levels missing, run `MkdirAll("/a/b")` and write a new `/a/b/file` with `WriteFile`. Verify both directories and the file contents. Follow a representable relative link through the wrapper. A junction with no portable target gives `ErrNotSupported`. |
+| Symlink targets | Create a relative file link with dot components and a dangling link. Round-trip both through the original view, a subview and a mount. Create a dangling directory link with the hint. Verify the native kind, unchanged stored target and zero target lookups. Read a native relative directory link. Test an unsupported junction target, an unrepresentable creation target, denied privilege, a collision and no visible placeholder after failure. |
+| Removal | Hold a compatible ordinary handle open, remove one hard-link name and immediately create a different file at that name. The old handle and other link retain their bytes. Race a move of the selected source before disposition and again before close. Check whether the move is blocked, detected before submission or carries the operation with the selected entry. Verify a replacement at the old name survives after selection without a restart. A nonempty directory gives `ErrNotEmpty`. Test an existing handle that denies delete sharing. |
+| Rename | Race two distinct sources to one vacant slot. One wins and the loser keeps its binding. Repeat both policies on an exact name, case alias, short-name alias and distinct hard link. Exact names are no-ops. Other known aliases give `ErrExist` for no-replace and a no-op for replacement. Install a same-object destination after the preliminary check and record the documented native alias race. A distinct competing entry must survive no-replace. Also cover file/directory mismatches, empty and nonempty destination directories, a source move before submission, and a cross-volume request. On a qualified move below self expect `ErrInvalidPath`. Test each advertised shape and its declared unsupported cases. |
+| Reparse changes | Change an intermediate directory’s reparse state during a walk. Ensure traversal never follows the new target. Exercise the literal walk when a whole-path no-reparse operation is unavailable. |
 
 | Additional capability | Evidence required before enabling it |
 | --- | --- |
-| Deeper paths and mount aliases | Pause after acquiring an intermediate directory. Attempt to move it or an ancestor outside the view. If the move succeeds, reuse the old name and place a distinct marker in the moved directory. Fresh selection and mutation must stay inside the root or fail without touching the moved directory. A guard may instead hold the move until the operation finishes. Exercise reparse-state changes on an already-open directory and point either rename parent outside the root. Through a mount, check case and enabled 8.3 aliases for lookup, listing, shadowing and both rename operands. Reject a configuration that cannot protect those aliases. |
-| Strict opens and copy | On the claimed admission path, overwrite a longer direct file with `WriteFile`, then copy between two distinct existing files. Check exact bytes, size and no stale tail. A link, directory or unsupported kind cannot be truncated or opened as a special stream. Without admission a refused overwrite preserves bytes. Two live hard-link handles agree on identity and overwrite copy gives `ErrSameFile`. Independent objects in the same domain compare distinct. |
-| Removal | Hold a compatible ordinary handle open, remove one hard-link name and immediately create a different file at that name. The old handle and other link retain their bytes. Race a move of the selected source before disposition and again before close. An entry moved outside and its replacement both survive unless the move was blocked and the original slot was removed in scope. A nonempty directory gives `ErrNotEmpty`. Test an existing handle that denies delete sharing. |
-| Rename | Race two distinct sources to one vacant slot. One wins and the loser keeps its binding. Repeat both policies on an exact name, case alias, short-name alias and distinct hard link. No-replace gives `ErrExist` and replacement leaves both bindings and stored spelling intact. Install a same-object destination after any preliminary check. Also cover file/directory mismatches, empty and nonempty destination directories, a source move before submission, and a cross-volume request. On a qualified move below self expect `ErrInvalidPath`. Test each advertised shape and its declared unsupported cases. |
-| Creation security and metadata | Race a second principal's open against private file creation under a permissive parent DACL. Observe the allowed access from the instant a name first appears. Use a directly bound directory for the child lookup on the baseline. Verify known-name access to a separately readable child and denial on a private child, with traversal bypass enabled. Exercise the effective impersonation token, unassignable SIDs, explicit mode zero and an inaccessible security descriptor. For offered `Chown` or `SetModTime`, verify selected fields on the literal entry, with other fields and the target of a link intact. |
-| File I/O, coherence and ownership | Interleave stream and positioned transfers, shrink then regrow, and run two appenders. Verify cursor preservation, zero-filled growth and the append-only method set. For coherent opens, read appended data from a second handle at its former EOF. On a dedicated coordination file contend in one process, a second process and through an alias. Test unrelated close, owner close and owner termination. Repeat across independent clients and disconnection before claiming remote support. |
-| Publication, durability and failures | On the baseline, strict publication refuses with the destination intact, and directory preflight stops a durable manifest update before staging. On a qualifying extension, tighten the destination ACL or change its kind during staging, hold an old reader across replacement, and inject failure before and after publication. Run the [durable manifest protocol](#syncing-file-contents-and-directory-entries) with recovery at the stated failure boundary before claiming durability. A lost reply or a failed post-publication barrier causes no replay. |
+| Mount aliases | Through a mount, check case and enabled 8.3 aliases for lookup, listing, shadowing and both rename operands. Reject a configuration that cannot protect those aliases. |
+| Regular files and copy | Overwrite longer direct and nested files with `WriteFile`. Check exact bytes and no stale tail. Run the [substitution cases](#native-regular-file-tests) with reparse points and unsupported kinds. With identity and handle truncation, copy between distinct files and expect `ErrSameFile` for a hard-link alias. Independent objects in the same domain compare distinct. |
+| Creation security and metadata | Race a second principal's open against private file creation under a permissive parent DACL. Observe the allowed access from the instant a name first appears. Test a nested lookup from the original root and a direct lookup through a subview. Verify known-name access to a separately readable child and denial on a private child, with traversal bypass enabled. Exercise the effective impersonation token, unassignable SIDs, explicit mode zero and an inaccessible security descriptor. For offered `Chown` or `SetModTime`, verify selected fields on the literal entry, with other fields and the target of a link intact. |
+| File I/O, coherence and ownership | Interleave stream and positioned transfers, shrink then regrow, and run two appenders. Verify cursor preservation, zero-filled growth and omission of `io.WriterAt` in append mode. Check that a resize on an append handle either preserves append placement or refuses without changing the file. For coherent opens, read appended data from a second handle at its former EOF. On a dedicated coordination file contend in one process, a second process and through an alias. Test unrelated close, owner close and owner termination. Repeat across independent clients and disconnection before claiming remote support. |
+| Publication, durability and failures | Test atomic destination visibility when supported, effect-free refusal otherwise, and directory preflight before staging a durable update. On a qualifying extension, tighten the destination ACL or change its kind during staging, hold an old reader across replacement, and inject failure before and after publication. Run the [durable manifest protocol](#syncing-file-contents-and-directory-entries) with recovery at the stated failure boundary before claiming durability. A lost reply or a failed post-publication barrier causes no replay. |
 
 For each optional feature keep a successful ordinary workload alongside its
 refusal and race cases. Identify the native operation or enforced guard that
@@ -3664,15 +4302,11 @@ each configuration being shipped.
 | Case | Required observation |
 | --- | --- |
 | Bind a directory and keep its identity | Bind a canonical host directory and reject an intermediate or final constructor link. Select `inbox = view.Sub("/inbox")`, move it where the volume permits, reuse its old name and close `view`. Root stat, listing and direct-child reads on `inbox` identify the original directory. Check both root rename positions and root removal. On a supported search-only anchor, a known accessible child opens while listing a search-only directory gives `ErrPermission` under unprivileged credentials. |
-| Direct and nested calls | On the original view, open and stat a direct file, create an exclusive file and run each offered direct mutation. For `/a/b` vary `a` among a directory, a link, an absent name and a regular file. Expect `ErrNotSupported`, `ErrSymlink`, `ErrNotExist` and `ErrNotDir` respectively on the baseline. A direct `Sub("/a")` followed by opening `/b` succeeds for the directory with an ordinary readable file. Check the file-as-directory rule for the Darwin resource-fork suffix. |
+| Direct and nested calls | Run the [nested path tests](#nested-path-tests-for-macos-and-windows) alongside direct operations. Exercise `MkdirAll("/a/b")` with both levels missing. Compare `Open("/a/b/file")` with opening `/file` on `Sub("/a/b")` on a stable tree. Check the file-as-directory rule for the Darwin resource-fork suffix. |
 | Literal and followed links | Cover live, dangling and cyclic links, and links to files and directories. Stream and directory opens reject a selected link. Stat, listing and readlink describe the link. Exclusive create and mkdir report occupancy. Remove, rename and offered metadata operations act on the entry. Check a target's data and metadata afterward. In a subview, an explicitly followed absolute link uses that view's root, an above-root target gives `ErrEscape` and the hop limit gives `ErrSymlinkLoop`. Repeat via restricted and mounted views. |
-| Selection, mutation and helper boundaries | For any deeper operation offered, cover ancestor moves during selection and through mutation, including both rename parents and staging cleanup. An already-selected object can move. A fresh lookup on the original view cannot select a child created only after its parent moved outside. A guard may hold the move until the operation completes. Run `Copy`, `Walk`, `RemoveAll` and `WriteFilePreferAtomic` through the original view. Verify the authorized effects of any completed helper steps and the sentinel from the first refused step. |
+| Helper boundaries | Run `Copy`, `Walk`, `RemoveAll` and `WriteFilePreferAtomic` on nested paths through the original view. Move a parent between helper steps and reuse its name. Verify that each new path call starts from the receiving root, previously issued handles keep their bindings, and completed effects survive a later failure. |
 | Cursor and close | Interleave two cursors with batch limit one. Close one, move the directory and reuse its former name. Finish the other and verify its metadata still comes from its selected directory. Keep a returned batch across close. Inject a read failure after a good batch and check the latched error. Exercise in-flight view close and fd reuse. Issued files, cursors and child views retain their independent rights. |
-| Deployment support | Simulate an absent syscall binding, a rejected flag and an ignored no-follow flag in a controlled fixture. A qualified bootstrap selects an ordinary directory and rejects a link. A direct-child call uses its basename route even when a whole-path extension is unavailable. Verify there is no retry with weaker constraints. |
-
-For a kernel-only operation, pair native concurrency tests with the documented
-kernel or filesystem guarantee. A stress test alone cannot establish which
-instant a single syscall protects.
+| Deployment support | Simulate an absent syscall binding, a rejected flag and an ignored no-follow flag in a controlled fixture. A qualified bootstrap selects an ordinary directory and rejects a link. With whole-path flags unavailable, exercise the directory-by-directory fallback on an ordinary nested path and one with a link. Verify no retry follows a link. |
 
 ### macOS capability and failure cases
 
@@ -3686,21 +4320,21 @@ and failure cases below.
 
 | Capability or workload | Positive case | Refusal or failure case |
 | --- | --- | --- |
-| Strict open and helpers | On the shared baseline, `WriteFile` creates a direct vacant file with the requested bytes. On a provider offering existing-file admission, overwrite a regular file and copy between distinct files. | Without admission, the same overwrite preserves the original bytes, and refusal on the copy source leaves a vacant destination absent. Check directory, symlink and FIFO classifications without opening a special file for strict I/O. A no-replace create on any occupied kind gives `ErrExist`. |
+| Regular files and helpers | On the shared baseline, create and overwrite direct and nested files with `WriteFile`. Copy an existing regular file to a vacant name. Exercise the [substitution cases](#native-regular-file-tests) without a native type check. | Reject a known FIFO before stream open. Fail the descriptor check or blocking-mode restoration and verify no truncation and no leaked fd. A refused copy source leaves a vacant destination absent. Exclusive creation on any occupied kind gives `ErrExist`. |
 | Nonexclusive create and late failure | With `Read + Create` and valid creation settings that the provider cannot apply to a new file, an existing readable file still opens and keeps its metadata. On confirmed absence the insertion path returns its own fd. | Simulate a claim between absence and insertion, then repeated confirmed collisions, cancellation, a denial, and an error after successful insertion or truncation. Repeated insertion collisions end in `ErrConflict`. Cancellation and denial retain their causes. Inspect the bytes and name after a late failure. Post-effect cleanup closes the fd and leaves any replacement name alone. |
 | Filename equivalence and mounts | Create a name in decomposed Unicode, look it up by its composed form where the volume aliases them, and inspect the exact enumerated bytes. On a case-sensitive volume verify distinct `A` and `a` where supported. | For alias spellings, replacing rename preserves the stored spelling or declines before change. No-replace reports an occupied slot on a qualified implementation. A mount appears once in a parent listing and stays protected through each alias. An unrepresentable APFS creation name gives `ErrInvalidName`. |
-| No-replace rename | Race two no-replace moves to a vacant name. On a qualified volume one wins, the other gets `ErrExist` and its source survives. | Vary the valid and supported capability bits independently. An unsupported no-replace preserves both names. Also check same-name, hard-link and dangling-link collisions. |
+| No-replace rename | Race two no-replace moves to a vacant name. One wins and the loser retains its source. Exercise `RenameAtomic` replacement without a destination gap. | Vary the valid and supported capability bits independently. An unsupported no-replace preserves both names. Also check exact-name no-ops and hard-link and dangling-link collisions. |
 | Creation security and metadata | Check default modes, explicit `0000`, literal link metadata and an offered two-principal assignment. Verify `SetModTime` leaves access time intact at the volume's reported precision. | Exercise file- and directory-inherited ACL grants under a second ordinary principal. An unqualified private create refuses before insertion. A supported mutation denied by credentials or an immutable flag gives `ErrPermission`. |
 | Handle I/O and identity | Check positioned reads/writes and size without disturbing the stream offset. Live hard-link handles compare equal through rename. An independent APFS clone has a distinct identity. | Omit `io.WriterAt` in append mode. Denied I/O transfers zero bytes. Overwrite copy to a hard-link alias returns `ErrSameFile` with both names and bytes intact on a configuration offering admission and identity. |
 | Ownership lock | Acquire on one writable handle. After its close or the owner's process exit, another independent open can acquire. | Reacquisition, another open in the same process, and an open in a second process give `ErrLocked` while held. Closing an unrelated fd or the originating view leaves ownership intact. |
-| Coherence, publication and barriers | On qualifying configurations, read newly appended bytes through a reader at its former EOF. Exercise the [durable manifest sequence](#syncing-file-contents-and-directory-entries) only when every operation it needs is offered. Verify recovered contents and bindings against the documented failure model. | Refuse unsupported coherence before create or truncate. An unsupported atomic write leaves the destination intact. For a qualified atomic writer, change the destination kind or tighten its ACL during staging and check the commit policy. Inject a failed file barrier before rename and a failed directory barrier after it. The first stops publication. The second reports visible publication with durability unknown. Neither replays the rename. |
+| Coherence, publication and barriers | On qualifying configurations, read newly appended bytes through a reader at its former EOF. Exercise the [durable manifest sequence](#syncing-file-contents-and-directory-entries) only when every operation it needs is offered. Verify recovered contents and bindings against the documented failure model. | Refuse unsupported coherence before create or truncate. Test atomic publication at a vacant name independently of replacement. An unsupported atomic write leaves the destination intact. For a qualified atomic writer, change the destination kind or tighten its ACL during staging and check the commit policy. Inject a failed file barrier before rename and a failed directory barrier after it. The first stops publication. The second reports visible publication with durability unknown. Neither replays the rename. |
 
-Keep the release record with its test run. Identify the admission mechanism for
-a claimed existing-file overwrite and the object-identity domain for overwrite
-copy. For deeper operations record which writers are covered and for how long.
-For a lock or barrier on shared storage, name the participating clients and the
-failure boundary. A baseline claim covers its direct successes and its specified
-refusals. An unverified extension stays disabled.
+Keep the release record with its test run. Record how the backend verified
+the opened file and which identity domain it used for overwrite copy.
+For nested operations record how each operation limits concurrent moves
+and which races remain. For a lock or barrier on shared storage, name the
+participating clients and the failure boundary. Record direct and nested
+successes and any capability refusals. An unverified extension stays disabled.
 
 ### Linux confinement cases
 
@@ -3715,10 +4349,11 @@ barriers. A stress loop alone cannot establish which ordering ran.
 | Initial and nested roots | `OpenLocal` succeeds on an ordinary directory and rejects an intermediate or final constructor symlink. Obtain a nested `Sub`, move it, reuse its old name, and close the parent. `Lstat("/")`, `OpenDir("/")`, `Sub("/")` and an ordinary read select the original child. Direct `Remove("/")` and both root rename positions give `ErrPermission`. |
 | View-relative inputs | Core parsing rejects `/../sibling`, dot aliases, NUL and duplicate separators. In a child, `/sibling/x` selects a child of that name or returns `ErrNotExist`. With explicit helper following, an absolute target restarts at the child’s root, and a relative target or input expression climbing above it gives `ErrEscape`. Repeat through a restricted view and a mounted subview. |
 | Final and intermediate links | Try live, dangling and directory links with reads, writable/truncating opens, directory opens, subviews and each supported mutation. Only literal-entry operations may accept a final link. Check occupied-slot precedence for exclusive creation. Verify source and destination links separately for rename, and verify that target metadata and bytes survive link removal, replacement and metadata calls. Where procfs is available include a magic link to a fixture fd. |
-| An intermediate directory leaves the view | Pause after a parent has been selected but before the leaf operation. Move that parent, or one of its ancestors, outside the view. For a lookup, a marker first created there after the move must never be returned. For create, mkdir, symlink, unlink and publication, the affected slot must still be inside the view at commit. A valid guard can hold the move until completion. The shared-tree implementation may refuse the nested mutation up front. |
-| Two rename parents and staging | Independently move the source and destination ancestry, testing each side separately. A success requires both parents inside the view when the names change. Repeat the parent move between staging and publication, and before cleanup. Inspect both directories and any staging slots. Neither failure nor cleanup may disturb a name beyond the caller’s boundary. |
+| An intermediate directory leaves the view | Pause after parent selection, move an ancestor outside the view and reuse the name. Scoped existing-object lookups must reject escape. For directory creation, link creation, removal and publication, exercise guards and the documented moved-parent case. Check both locations, no symlink traversal, and a fresh call from the original root. |
+| Nested regular-file creation | Create files with and without `Exclusive`. Move the parent outside the view after the parent lookup and before the create syscall. Reuse its name for a new directory, then repeat with a symlink instead. The replacement directory receives the new file, the symlink case fails, and the moved directory stays empty in both cases. This test does not cover a move during the syscall itself. |
+| Two rename parents and staging | Move each parent independently before submission and during staging or cleanup. A guard can block the move. Otherwise a change may follow the selected directory. Check that name reuse cannot redirect a held descriptor or cause cleanup to delete a replacement. No uncertain mutation is replayed. |
 | Helpers and later lookups | Change an intermediate directory into a link between helper resolution and the core call. Exercise `ReadFile`, `Copy` on each operand, `Walk`, `RemoveAll` and ordinary-write fallback. In default mode, check that no lookup or mutation reaches the target through the new component. An entry-wise removal may remove the link itself. |
-| Refusal and lifetime | On a shared tree demonstrate successful supported direct-child changes alongside refusal of unguarded nested changes. Verify that the Go types expose no raw fd, unwrapped backend or process-wide directory change. Simulate unavailable scoped lookup and denied lookup separately. Verify the documented errors and zero unscoped retries. Race view close with an active lookup and allocate other descriptors. The only allowed results are the selected object or an applicable error. Two root directory opens must advance independently. |
+| Refusal and lifetime | On a shared tree exercise direct and nested file, directory and link creation, removal and rename. Run `MkdirAll("/a/b")` with both components missing. Refuse only for an independent capability or policy reason. Verify that the Go types expose no raw fd, unwrapped backend or process-wide directory change. Simulate unavailable scoped lookup and denied lookup separately. Verify the documented errors and zero unscoped retries. Race view close with an active lookup and allocate other descriptors. The only allowed results are the selected object or an applicable error. Two root directory opens must advance independently. |
 
 ### Linux capability and failure cases
 
@@ -3729,15 +4364,16 @@ the guarantee is unavailable.
 
 | Scenario | Observation required of the Go adapter |
 | --- | --- |
-| Existing open, new create, occupied exclusive create | With all safe existing-file admission mechanisms unavailable, expect a regular-only refusal on an existing file, successful exclusive creation directly under the root, and `ErrExist` on a dangling link. Exercise nonexclusive create with valid creation settings unsupported on new entries. An existing file keeps its metadata. A refused vacant-slot create leaves no entry. |
-| Regular-only and coherent admission | Exercise a regular file, directory, FIFO and final symlink through each qualified admission mechanism and with every mechanism disabled. Use a bounded deadline for the FIFO case. Verify its device/stream open path is never invoked when admission fails. Withhold coherence on a regular target, request it with truncate, and verify bytes and length through an already-open handle. |
+| Existing open, new create, occupied exclusive create | Disable the kernel type check and pinned reopen. Verify a regular-only open and overwrite succeed, exclusive creation succeeds at a vacant name and an occupied dangling link gives `ErrExist`. Exercise nonexclusive create with valid creation settings unsupported on new entries. An existing file keeps its metadata. A refused vacant-slot create leaves no entry. |
+| Regular-only and coherent admission | Run the [substitution cases](#native-regular-file-tests) and exercise known regular files, directories, FIFOs and symlinks with each mechanism. Use a bounded deadline for FIFOs. Withhold coherence on a regular target, request it with truncate, and verify bytes and length through an already-open handle. |
 | Pinned-file reopen | Keep a regular file pinned, retire its old name and reuse the name for a second regular file. A successful reopen reads or truncates only the original. Verify independent offsets for two reopens. A mode-zero file under ordinary credentials gives a stream-access denial. Check that rejection of a link or FIFO issues zero stream opens. |
-| Failure at the reopen step | On `Open(Create)`, inject an unavailable procfs service, a permission denial and an internal `ENOENT` after selection. Check the classified error and count zero creation attempts in all three cases. A genuine missing virtual child under the bound root can still be created. Exhaust the nonexclusive retry budget with confirmed insert collisions and expect `ErrConflict`. |
+| Failure at the reopen step | On `Open(Create)`, inject an unavailable procfs facility and expect a checked open of the existing name. A permission denial, I/O failure or missing internal fd entry stops the call. Count zero insertions in all these cases. A genuine missing virtual child can still be created. Exhaust the nonexclusive retry budget with confirmed insert collisions and expect `ErrConflict`. |
 | Open and close lifetime | Hold an in-flight operation while closing the view. An unrelated newly opened descriptor must receive none of its operations. Inject a delayed close error, confirm one native close, and call a retained interface to check `ErrClosed`. A child view and file outlive their parent. On a provider with `WriteAtomic`, let the input reader close the view. The call must finish or report closure without deadlock. |
 | Cursor and metadata | Force `DT_UNKNOWN`, a vanished child, and an error after a partially decoded batch. Check raw names, kind, terminal error and independent positions. Exercise a link and its target separately for `Chown` and `SetModTime`. Check access time is preserved and the reported owner/group use the expected mapping. |
 | Owner-only creation | Exercise explicit mode zero, a nontrivial umask, a default ACL granting a second principal access, and a setgid parent. Check effective access by that principal from first publication. A request for an owner or group that cannot be established at creation must leave the slot vacant. |
-| File identity and modes | With two live hard-link handles, compare identity across views, then rename or unlink one name. Check `ReadAt` and `WriteAt` preserve stream position and that append handles omit `io.WriterAt` and cannot truncate. Where layer copy-up prevents reliable comparison, verify the copy destination is intact after refusal. |
-| Rename visibility | On the shared baseline show successful ordinary replacement and an unsupported strict `RenameAtomic` with both bindings intact. For any provider offering the strict operation, use distinct source/destination contents and an ordered observer that reads the new destination **before starting** its source lookup. With no intervening writer, that second lookup must get `ErrNotExist`. |
+| File identity and modes | With two live hard-link handles, compare identity across views, then rename or unlink one name. Check `ReadAt` and `WriteAt` preserve stream position and that append handles omit `io.WriterAt`. Resize a writable append handle on a supporting mount and check the next write lands at the new end. Where layer copy-up prevents reliable comparison, verify the copy destination is intact after refusal. |
+| Rename visibility | Run `RenameAtomic` for distinct occupied names under replacement and for a vacant name under no-replace. Observe the destination continually. During replacement both names may identify the source, but the destination must never disappear or expose a third object. After success the old name is gone absent a competing change. Verify a lost vacancy race leaves the winner intact. |
+| Atomic creation | Publish at a vacant name. Interrupt staging before EOF and race a competing creator before publication. Verify no partial bytes, no clobber and cleanup limited to owned staging objects. Independently check refusal of an unsupported replacement. |
 | Publication and error recovery | For the Linux manifest variant, inject staging, close, rename and directory-barrier failures separately. Check old/new manifest bytes, exactly one rename submission where publication is reached, and no second publish after a barrier error. Where storage can return an uncertain mutation, preserve the uncertainty even if an incidental error resembles a collision. |
 | Repeated barriers after writeback failure | Inject a reported writeback error followed by a clean native return. Two concurrent barrier callers on one file or one directory view must both observe the recorded failure when their intervals include the loss. Directory preflight then reports the failure. Bind both parents before testing a cross-parent rename. |
 | Storage-dependent capabilities | For a claimed sync, run the [recovery cases](#database-storage-contracts) on storage matching its failure model. For a claimed lock, test two opens in one process, a second process, same-handle reacquisition, unrelated close and owner termination. A volatile or unknown store must decline durability if it cannot meet the crash contract. |
@@ -3758,7 +4394,7 @@ a crash have separate release tests.
 | Directory binding and sync | After renaming the selected directory and reusing its old name, the bound fd still selected the original child's bytes. `fsync` returned `EBADF` on the `O_PATH` fd and succeeded on a fresh readable description of the same directory. |
 | File I/O and identity | Two hard-link fds had equal device/inode pairs. Positioned I/O and truncation preserved the ordinary file offset. A peer saw the updated bytes and length. `pwrite` at zero on an append fd appended. The original handle remained readable after unlink. |
 | Lock ownership | Reacquisition on the owning description succeeded in the kernel. An independent open in the same process and a second process both saw contention. Closing an unrelated handle left the lock held. The contender acquired after owner close and, in a separate run, after the owner process was killed while holding the lock. |
-| Rename and creation modes | No-replace refused occupied, identical and hard-link destinations. Replacing two aliases of the same file left both names intact. After replacement by a distinct file, an old handle retained its old bytes. In an isolated umask check, a request for `0666` with mask `0027` produced `0640`. Explicit `0000` remained zero. Under a parent default ACL with group access, `0600` produced an empty effective group mask and `0660` produced a read/write mask. |
+| Rename and creation modes | The raw no-replace syscall refused occupied, identical and hard-link destinations. The public API handles exact names before calling it. Replacing two aliases of the same file left both names intact. After replacement by a distinct file, an old handle retained its old bytes. In an isolated umask check, a request for `0666` with mask `0027` produced `0640`. Explicit `0000` remained zero. Under a parent default ACL with group access, `0600` produced an empty effective group mask and `0660` produced a read/write mask. |
 
 The earlier review also recorded scoped refusal of a procfs magic link and of an
 above-root lookup, preservation of link targets during entry mutations, and
@@ -3781,11 +4417,12 @@ and storage guarantees claimed.
 | Workload or interruption | Acceptance observation |
 | --- | --- |
 | Read an immutable WebDAV export | Bind revision A, list with batch size one, open a known file and keep a child view after closing the parent. Change the service's current revision to B, with different bytes at the same names. While A remains available, every A reference reads A. A newly bound B view reads B. A denied write through the read-only view returns `ErrPermission` without a mutating request. In a separate retirement case an old handle may fail or serve its pinned bytes, and never reads B. |
-| Rebind a mutable root, file or parent | Have the second client move and replace the original directory. A new lookup in the child selects from the originally bound directory or fails on genuine loss. Repeat direct lookup with stale positive and negative cache entries and under another principal. A cache hit cannot bypass the second principal's rights. During a deeper mutation move its parent outside the view. The mutation either wins while still confined or leaves the outside slot untouched. Reuse the old file URL with identical bytes and ETag before closing a dirty handle. The replacement survives. |
+| Rebind a mutable root, file or parent | Have the second client move and replace the original directory. A new lookup in the child selects from the originally bound directory or fails on genuine loss. Repeat direct lookup with stale positive and negative cache entries and under another principal. A cache hit cannot bypass the second principal's rights. Reuse the old file URL with identical bytes and ETag before closing a dirty handle. The replacement survives. |
+| Nested remote operations | Exercise direct and nested reads and every enabled mutation on a stable tree. Move a parent between selection and use, including either rename parent. Verify any promised guard. Without one, accept completion relative to the moved parent, fresh literal selection from the root or a genuine failure. Verify the next call starts at the bound root, rejects symlink traversal and never reuses the moved parent. Preserve collision rules and count submissions after a lost reply. |
 | Decode and list DAV names | Round-trip a literal percent, plus, space and non-ASCII name. Give two different hrefs the same display name. Include self last, a trailing collection slash, and a missing optional property. Expect each valid child once with accurate known flags. In separate runs return a foreign href, a decoded separator, a grandchild or a failed required property. Expect an error and zero requests to an unintended resource. |
-| Stream or page under failure | Deliver one batch, then truncate the XML, expire a continuation, or return the same continuation without progress. After any buffered entries are delivered, reads repeat the terminal error and the collecting helper returns no partial slice. An empty intermediate page with a fresh token continues. Early close releases the response and avoids fetching another page. |
+| Stream or page under failure | Deliver one batch, then truncate the XML, expire a continuation, or return the same continuation without progress. After any buffered entries are delivered, reads repeat the terminal error and the collecting helper returns the sorted completed entries with the error. An empty intermediate page with a fresh token continues. Early close releases the response and avoids fetching another page. |
 | Read ranges across replacement | For an adapter advertising `ReadAt`, change the URL binding between two range reads. The reader returns bytes from its selected object or an error. For a snapshot reader also change the revision of the same object. Exercise a wrong range start, a short body, and a full response to a nonzero offset. Change the content coding, supply only a weak validator for a mutable representation, and try a 416 both at a verified EOF and inside the bound length. Only the verified boundary yields EOF. Incorrect bytes stay out of the returned count and the stream offset is intact. |
-| Retain or cancel a live transfer | After a successful open or directory acquisition, cancel the opening context and read through the live handle. Then cancel a blocked directory read and verify terminal cancellation. Drop a session with two live file handles, a directory cursor and a subview. None may reopen the replacement path or splice in a new listing. Surviving independent views keep their own lifetimes. |
+| Retain or cancel a live transfer | After a successful open or directory acquisition, cancel the opening context and read through the live handle. Cancel a blocked directory read. Resume the same listing with a recoverable page position. With an unrecoverable lost reply, verify repeated terminal cancellation and no new request. Drop a session with two live file handles, a directory cursor and a subview. None may reopen the replacement path or splice in a new listing. Surviving independent views keep their own lifetimes. |
 | Reserve now, publish later | Race two exclusive opens with both callers paused before their first write or close. Exactly one succeeds and the slot is already occupied. For a nontruncating buffered writer, change the file from another client and close the first handle without writing. The second client's bytes survive. If append is offered, interleave two appenders and account for each successful write once. |
 | Remove or move one entry | Install a child after an empty listing and replace a file with a nonempty collection before deletion. A generic DAV profile sends zero unsafe deletes. For a collection move on a service capable only of recursive partial success, expect refusal and zero such moves. On a qualified implementation race a no-replace move with a competing create and check the losing source. |
 | Copy aliases on SSHFS | Create two hard links on the server, then copy from one name over the other via the mount. Expect `ErrSameFile` with proven equal IDs or `ErrNotSupported` with unresolved identity. Both names retain the original bytes and no truncate is submitted. Separately copy to a vacant name on a configuration offering exclusive create. |
@@ -3802,9 +4439,9 @@ backing store establishes which objects and names changed.
 | Fixture and interleaving | Required observation |
 | --- | --- |
 | DAV tree and file admission | Serve a collection with a readable GET body. A stream open on that collection gives `ErrIsDir`. Present a collection binding back to its ancestor. Qualification accepts an enforced tree projection or declines that export. A recursive walk must terminate on an admitted immutable tree. Retire the pinned revision during a lookup through `Walk` with `OnSkip`. Genuine revision loss ends the walk as an operational failure. |
-| SFTP cursor and metadata | Return a single `SSH_FXP_NAME` with multiple children, conflicting display text and structured attributes, and both unknown and known-zero sizes. Drain it with `ReadDir(ctx, 1)` on an unchanged tree. In a second run discard the next reply after the server advanced its cursor. The scan reports a terminal error, and `gofs.ReadDir` returns a nil slice. An independent cursor still returns the complete set while its session is healthy. |
+| SFTP cursor and metadata | Return a single `SSH_FXP_NAME` with multiple children, conflicting display text and structured attributes, and both unknown and known-zero sizes. Drain it with `ReadDir(ctx, 1)` on an unchanged tree. In a second run discard the next reply after the server advanced its cursor. The scan reports a terminal error, and `gofs.ReadDir` returns any completed entries in sorted order with the error. An independent cursor still returns the complete set while its session is healthy. |
 | SSHFS handle operations and local users | Keep a writable file open, rename it and place an unrelated file of a different size at its old name. If offered, `Size` returns the open object's length, and `Truncate` changes that object only. Test the configured fstat and truncate workarounds. Where `OwnerOnly` is offered on a multiuser mount, both an unauthorized local user and an unauthorized server principal must be denied the new file's contents from first exposure. |
-| 9P views, walks and moved parents | Attach, bind `Sub("/A")`, close the parent, list the bound directory, and read a known direct-child file. Then move `A/work` outside `A` between selection of `work` and a create of `/work/x`. When the move wins, the outside directory contains no new `x` from this call. Separately return a short multi-component `Rwalk`. Neither open nor create may use the unbound proposed fid. |
+| 9P views, walks and moved parents | Attach, bind `Sub("/A")`, close the parent, list the bound directory and read a known child. Create `/work/x` on a stable writable export. Move `work` after selection and before insertion. On an unguarded server the create may land in the moved directory. Replace `work` and confirm a fresh call uses the replacement. A short multi-component `Rwalk` must never supply an unbound fid for open or create. |
 | 9P directory dialect and identity | Put more records in one reply than the caller requests. On classic 9P check the next byte offset. On 9P2000.L supply distinct opaque cookies unrelated to record sizes and check the cookie on the next request. Two cursors enumerate independently. Where `Identity` is offered, change the qid version by writing, compare independent live opens and aliases, then rename the file and create a different file at its old name. Original aliases compare equal, and the replacement compares distinct in the same domain. |
 | 9P flush, release and reset | Deliver a successful create reply before `Rflush`, then repeat with only `Rflush` after a possibly effective create. The first run honors the known effect and the second reports uncertainty. Verify no premature tag reuse or second create. Force a failed classic `Tremove` and count one consumed fid. Reset the session and reuse old fid numbers for different objects. Old views, streams and cursors must never target the new objects. |
 | Split writes and session limits | Use a small payload limit so one Go write spans requests. Acknowledge the first chunk, apply the second and lose its reply. Inspect the authoritative bytes and count submissions. A synchronous writer reports the confirmed prefix with an error and leaves the next chunk's outcome uncertain. A buffered writer that already accepted the bytes reports the publication failure no later than close. Neither path resends the uncertain chunk. Run concurrent cursors at the buffer limit and close one early. Other healthy handles can proceed using the released capacity. |
@@ -3824,7 +4461,8 @@ exercised it. All remote profiles in this proposal await deployment testing.
 | --- | --- |
 | Coherent handles | Use two coherent handles, including one through a subview. Prime data, length and EOF caches. After an overwrite, append or truncate returns, check the existing reader’s bytes, EOF and any advertised size before sync or close. Repeat across independent clients that support coherence. |
 | Buffered backend | An ordinary open may stage a write until close. Verify its documented refresh behavior. Where coherence is unavailable, request it with create on a vacant slot and with truncate on an existing file. Expect `ErrNotSupported` with the slot or contents intact. |
-| File size | Change stream position, obtain size, then verify the next sequential read uses the original position. Where rebinding is allowed, replace the file's former name with a different-sized object and query the original handle again. On a size-capable handle `gofs.Size` returns `ErrClosed` after close. |
+| File size | Change stream position, obtain size, then verify the next sequential read uses the original position. Where rebinding is allowed, replace the file's former name with a different-sized object and query the original handle again. Even when exact length is unavailable, a valid `Size` call after close returns `ErrClosed`. |
+| Handle truncation | Shrink, regrow and verify zero-filled bytes with the original stream offset. A negative length gives `ErrInvalidOptions` even after close. For a valid length expect `ErrClosed` after close and `ErrPermission` on a read-only handle. On writable append handles verify preserved offset and placement at the new end or an effect-free `ErrNotSupported` when resizing is unavailable. Confirm every refusal preserves the file. |
 | File and directory sync | Exercise the [manifest protocol](#syncing-file-contents-and-directory-entries) at each interruption point. Failed preflight prevents staging. A staging write, file-sync or close failure prevents rename. After rename, verify the staging metadata and bytes. A directory-barrier error leaves durability uncertain with exactly one publication. After both barriers, recover the complete manifest by its new name. Repeat for durable deletion, cross-parent rename with both parents bound before mutation and both barriers completed, and a bound parent moved before sync. Cover an update through another view while the sync-capable view is live. |
 | Exclusive owner | Race independent handles to a stable lock file. One succeeds and the other gets `ErrLocked`. Try a subview, a second process on native storage, and aliases where supported. Close an unrelated handle, then the owner's view, and check exclusion still holds. After owner close and, separately, after owner process termination, another opener can acquire without unlinking the file. |
 | Middleware and remote refusal | Route coherent opens, size, both syncs, lock acquisition, and owner close through a wrapper. Verify errors reach the caller, an inaccessible guarantee is omitted or declined, and support on one mount never transfers to a different child. |
@@ -3836,16 +4474,18 @@ fault-injection configuration are implementation decisions for later work.
 
 | Case | Expected observation |
 | --- | --- |
-| Recursive helpers | Remove a final link and a tree containing links. Link targets survive. Check that a missing tree succeeds and an inaccessible tree reports its error. Check root refusal before deletion begins, the documented partial result at mount boundaries, walk cycles, and cancellation between entries. |
-| Atomic updates | Open the old file during staging and the complete new file after publication. Keep an old handle and hard link across replacement and check their old bytes. Install a symlink before commit and verify `ErrSymlink` with both entries intact. Fill a vacant slot with a regular file and verify its commit-time access policy survives. For `RenameAtomic`, exercise both policies. With distinct objects and no other writer, observing the new destination followed by a successful lookup of the old source violates atomic rename. Reject cross-mount moves. |
+| Recursive helpers | Remove a final link and a tree containing links. Link targets survive. Check that a missing tree succeeds and an inaccessible tree reports its error. Check root refusal before deletion begins, default mount protection and the partial result with explicit crossing, walk cycles, and cancellation between entries. |
+| Atomic updates | Open the old file during staging and the complete new file after publication. Keep an old handle and hard link across replacement and check their old bytes. Install a symlink before commit and verify `ErrSymlink` with both entries intact. Fill a vacant slot with a regular file and verify its commit-time access policy survives. For `RenameAtomic`, exercise both policies. Verify a gap-free destination switch and source removal by successful return. Allow overlap during the call. Reject cross-mount moves. |
+| Visitor controls | At a directory return `fs.SkipDir` and verify zero opens below it and continued sibling visits. At a file or link verify remaining siblings are skipped. Test both controls at the root and `fs.SkipAll` deep in a tree. Expect no skip reports, no leaked cursors and propagation of close errors. Wrapped controls and backend errors still fail the walk. |
 | Partial walks | Visit a readable sibling after a denied or vanished child only when `OnSkip` is set. Check the paths sent to both methods and link metadata. Inject late listing failures at a descendant and at the root. Root failure, visitor error (including `ErrPermission`), cancellation and close failure must terminate. A link to an ancestor exhausts the branch’s hop limit. Two sibling links can each use the last available hop. |
 | Best-effort publication | A supporting writer publishes once with zero ordinary opens. On confirmed unsupported refusal after consuming a prefix, the strict helper stops and the preferred helper writes the full original bytes. Include a wrapped refusal and a mixed failure containing a refusal and a transport error. Only the former permits fallback. During fallback, check observable truncation, partial bytes, owner-only creation, rejection of a new final symlink and close failure. After denial, cancellation or lost acknowledgement, expect zero ordinary opens. |
-| Handle truncation | Shrink and grow the opened file and check the offset after each call. Reject a negative length without mutation. Verify availability on writable, non-append handles only, `ErrClosed` after close, and denial through a read-only wrapper. |
+| Handle truncation | Shrink and grow the opened file and check the offset after each call. Reject a negative length without mutation. Include writable append handles, `ErrClosed` after close and denial through a read-only wrapper. |
 | Default copy | Create a missing file and overwrite a longer file with a shorter one. Default copy through a source or destination link gives `ErrSymlink`. Enable following explicitly and repeat both link cases. Verify exact bytes, no stale tail, preserved destination metadata and hard-link identity, and that the links survive. A dangling destination target stays absent under both default rejection and explicit following with `FollowExistingTarget`. Check source and destination directories and special files. |
-| Copy destination selection | Given a directory link `/out` to `/data`, explicit following can copy to vacant `/out/new`. Given a final link `/alias` to missing `/data/other`, the same options give `ErrNotExist`. Selecting `CreateDanglingTarget` creates `other` exclusively. Count destination opens, verify both link texts and include a competing insertion at the permitted create. |
+| Copy destination selection | Given a directory link `/out` to `/data`, explicit following can copy to vacant `/out/new`. Given a final link `/alias` to missing `/data/other`, the same options create `other` exclusively with the requested security. Selecting `FollowExistingTarget` instead gives `ErrNotExist` on a fresh dangling fixture. Count destination opens, verify both link texts and include a competing insertion at the permitted create. |
 | Copy stream termination | Supply a final nonempty read with exact EOF, then with a non-EOF error. The first copies the last bytes and succeeds after clean closes. The second returns the read error even at the advertised size. Fail the write of that final prefix and destination close in the same run. Verify all independent causes, the accepted byte count, both close counts and the effect on the destination. |
 | Wrapped stream transfer | Use `io.Copy` with nonempty input and a rights-limited source or destination. Check the result when optional transfer methods are omitted and when a wrapper forwards a permitted method. Denied or closed handles transfer zero bytes. In a separate `gofs.Copy` run using a delegated transfer, inject a terminal source error and count both closes owned by the helper. |
-| Copy variants | Race two no-clobber copies to a vacant name. Expect one success and one `ErrExist`. Check occupied and dangling links, each reject-link option, opt-in creation through a dangling link, exact-byte preservation of a dangling source link, and refusal to overwrite when preserving a link. Verify that a rejecting traversal policy also applies to intermediate links. |
+| Copy variants | Race two no-clobber copies to a vacant name. Expect one success and one `ErrExist`. Check occupied and dangling links, each reject-link option, creation through a dangling link with explicit following, exact-byte preservation of a dangling source link, and refusal to overwrite when preserving a link. Verify that a rejecting traversal policy also applies to intermediate links. |
+| Copying a native directory link | Copy a dangling directory symlink with `PreserveSourceLink` and `DestinationLinkDirectory: true`. On Windows verify the native directory kind and exact target bytes. With the hint clear verify a native file link with the same bytes. On a single-link-kind backend expect the same result with either hint. Count zero target lookups in each case. |
 | Same-file and copy failures | Use one path, hard-link aliases and aliases across views. Equal identities give `ErrSameFile` with all bytes intact. Install an alias before destination open, then separately rebind the path after comparison. Only the opened, proven-distinct object may be truncated. Different domains (even with equal object strings), unavailable identity and missing truncate must preserve bytes through close. A vacant cross-domain copy still succeeds by exclusive create. Inject read, write and close failures and verify both handles are released. |
 | Creation settings | Test zero-value defaults and explicit mode `0000`. On Unix test a supplied mode with a known umask in an isolated process. Opening an existing file with `Create` preserves its permissions and ownership. Verify explicit settings through `WriteFile`, `MkdirAll`, `Copy`, symlink creation, and a mounted child. |
 | Owner-only access | From first exposure, a second ordinary principal cannot list or add to the private directory, or remove or rename a child absent independently granted rights. Opening an owner-only child file by exact name is denied. For atomic replacement, verify private staging, a tightened ACL at commit, ownership preservation and refusal without exposure when unsupported. |
@@ -3878,18 +4518,19 @@ that an annotated declaration is distinguishable from a checked implementation.
 
 | Milestone | What to implement | How to tell it is complete |
 | --- | --- | --- |
-| **1. Values and errors** | Implement `Name`, `Path`, their parsers, navigation and display. Add `Kind`, `Info`, `Entry`, `Mode`, principal and creation-security values, the portable sentinels, `OpError`, `Effect` and `Classify`. | Valid byte strings round-trip, including invalid UTF-8. Invalid names and paths return their specified codes. Root and zero values stay distinct. Test wrapped and joined errors. Check the first parser bounds with Gobra and confirm that removing a bounds guard fails verification. [Paths and names](#paths-and-names) · [Error classification](#classifying-a-returned-error) |
-| **2. Core interfaces and memory** | Define the five `FS` methods, `File.Read/Write/Close` and the `Dir` cursor returned by `OpenDir`. Implement `NewMemory`, independent offsets, subviews, directory batches and close. `OpenOptions`, including `Exclusive`, `RegularOnly` and `Coherent`, belongs to the core contract. Honor the flags or return the specified refusal. Optional method interfaces enter in milestone 9. Seed directories and links using test fixtures. | A client using only the interfaces parses a path, opens and reads a file, consumes `p[:n]` on either read outcome and closes its handle. Run the Gobra client against the memory implementation. Test two independent opens, a child surviving parent close, terminal directory EOF and competing exclusive creates. [Core interfaces](#core-interfaces) · [Memory backend](#in-memory-reference) |
-| **3. Linux core** | Implement `OpenLocal` on Linux for the same interface set. Bind the root, select literal entries, stream file data, enumerate directories and qualify direct-child creation. Keep the syscall layer separate from Go validation and reference management. | Run the core workloads on a named Linux filesystem. Check file and subview lifetime across a rename by another actor, regular-file admission, and the prescribed refusal for an unsupported nested change. Record the kernel, filesystem and options exercised. [Linux profile](#linux-support-at-a-glance) |
-| **4. Reusable conformance suite** | Extract the shared memory and Linux assertions into a runner usable by any `FS` implementer. Provide a fixture adapter for each backend and a minimal implementation exposing only the required methods. | One suite invocation per backend runs the same core cases in CI on memory and Linux. Confirm the suite catches a deliberately broken fixture, such as two opens sharing a stream offset. A new backend can register its fixtures without copying the assertions. [Maintaining the conformance suite](#maintaining-the-conformance-suite) |
-| **5. Windows core** | Implement the shared-directory, local NTFS profile. Cover bound-root and direct-child operations, reparse points, share modes, independent directory cursors and file creation under the requested access policy. | Register the Windows fixture and run the shared suite on Windows. On NTFS, show a successful direct-child workload, the specified deeper-path refusals, and an issued handle remaining bound when its old name is reused. [Windows release cases](#windows-release-cases) |
-| **6. macOS core** | Implement the bound-directory profile on macOS. Cover direct-child access, no-follow selection, independent subviews and regular-file admission for the operations claimed on the target volume. | Register the macOS fixture and run the shared suite on macOS. Show a child view still reads its original directory after a move. Check the documented error when a requested nested operation cannot be confined. [macOS confinement cases](#macos-confinement-cases) |
-| **7. Tar and ZIP** | Implement `fsarchive.Open` with a bounded, pinned image and a shared read-only namespace. Deliver plain tar first, then single-member tar.gz and single-disk ZIP. Give each format its own decoder and qualification fixtures. | Each format passes the read-only core suite with two independent opens and a subview. Test traversal names, conflicting members, byte limits, truncated data and format-specific integrity checks. Verify denial of write opens. Record the accepted formats and limits separately. [Archive release cases](#archive-image-release-cases) |
-| **8. First remote backend — WebDAV** | Bind one immutable export revision in `webdav/`. Implement metadata, directory scans, file reads and independent subviews. Use a controlled service for faults and a named deployment for the support claim. | Bind revision A, open a file and a child view, switch the service’s current revision to B, and close the parent. While A remains available, both existing references still read A. After retirement they may serve pinned bytes or report the loss of A. Check exact EOF, interrupted listings, early close, and denial of writes before submission. [Remote release cases](#remote-release-cases) |
-| **9. FS extensions and restricted views** | Add optional operations in the batches below. For each batch update canonical dispatch, existing backend profiles, the read-only wrapper and the suite together. Keep `FS`, `File` and `Dir` small. | The same suite covers the new guarantee on an implementing backend, absence on a minimal backend, and denial through a restricted view. Every existing backend has a tested outcome for the applicable cases. [Optional dispatch](#dispatch-and-error-precedence) · [Wrapper policy](#wrapping-optional-operations) |
-| **10. Mount filesystem** | Implement `NewMountFS`, ownership of its input references, longest whole-component routing, protected mount points, synthetic parents, subview rebasing and routing of the extensions already delivered. | Run the suite on a composite of different profiles. `/cache` and `/cache-old` route independently. Closing original views leaves the composite usable. Check mount shadowing, cross-mount rename, and a guard or documented refusal when a backing ancestor can move. [Mounts and composite namespaces](#6-mounts-and-composite-namespaces) |
-| **11. High-level helpers** | Implement the v1 helper index in dependency order. Start with lexical and backend-aware resolution, then single-operation helpers, collecting reads and listings, recursive walk/removal, preferred atomic write, and copy. Keep traversal, retry and cleanup policy in the helpers. | Run each helper against a minimal backend, the memory backend and an applicable native or composite fixture. Exercise short I/O, a late close error, a symlink at the final slot and a failure of uncertain effect. Verify that only the documented refusal permits a weaker write. [Helper index](#public-helper-index) · [Failure cases](#mutations-and-failure-outcomes) |
-| **12. Remaining features and release qualification** | Reconcile every item in the release table and helper index against a working implementation, a named optional profile, or an explicit deferral. Qualify adopted additions and remaining workloads as described below. | Publish the backend/operation/configuration matrix with suite results, the scope of Gobra proofs, trusted assumptions and any outstanding work. Qualify the v1 baseline on its own release criteria. [V1 release scope](#10-v1-release-scope) |
+| **1. Values and errors** | Implement `Name`, `Path`, their parsers, navigation and display. Add opaque `LinkTarget` values and text and JSON codecs for all three types. Add `Kind`, `Info`, `Entry`, `Mode`, principal and creation-security values, the portable sentinels, `OpError`, `Effect` and `Classify`. | Valid byte strings round-trip, including invalid UTF-8. Invalid names and paths return their specified codes. Root and zero values stay distinct. Test wrapped and joined errors. Check the first parser bounds with Gobra and confirm that removing a bounds guard fails verification. [Paths and names](#paths-and-names) · [Error classification](#classifying-a-returned-error) |
+| **2. Core interfaces and memory** | Start with `Open`, `Lstat`, `OpenDir`, `Sub` and `Close` on `FS`, the `File` stream methods and the `Dir` cursor. Implement `NewMemory`, independent offsets, subviews, directory batches and close. `OpenOptions`, including `Exclusive`, `RegularOnly` and `Coherent`, belongs to the core contract. Honor the flags or return the specified refusal. Milestone 5 completes the core method sets. Seed directories and links using test fixtures. | A client using only the interfaces parses a path, opens and reads a file, consumes `p[:n]` on either read outcome and closes its handle. Run the Gobra client against the memory implementation. Test two independent opens, a child surviving parent close, terminal directory EOF and competing exclusive creates. [Core interfaces](#core-interfaces) · [Memory backend](#in-memory-reference) |
+| **3. Linux core** | Implement `OpenLocal` on Linux for the same interface set. Bind the root, select literal entries, stream file data, enumerate directories and qualify direct and nested file creation. Keep the syscall layer separate from Go validation and reference management. | Run the core workloads on a named Linux filesystem. Check file and subview lifetime across a rename by another actor, regular-file admission, and parent replacement before nested creation. Record the kernel, filesystem and options exercised. [Linux profile](#linux-support-at-a-glance) |
+| **4. Reusable conformance suite** | Extract the shared memory and Linux assertions into a runner usable by any `FS` implementer. Provide a fixture adapter for each backend and a minimal implementation exposing the core methods delivered so far. | One suite invocation per backend runs the same core cases in CI on memory and Linux. Confirm the suite catches a deliberately broken fixture, such as two opens sharing a stream offset. A new backend can register its fixtures without copying the assertions. [Maintaining the conformance suite](#maintaining-the-conformance-suite) |
+| **5. Complete the core interfaces** | Add `Mkdir`, `Remove` and `Rename` directly to `FS` on memory and Linux first. Then add `Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, and `Size` and `Truncate` to `File`. Extend the minimal backend and shared suite with each change. | Create a directory and file, rename the file and remove both. Test security at creation, nonempty directories, collisions, literal links, metadata, handle length and resize across name reuse. Check unsupported operations, root refusals and state after failure. [Core methods](#core-interfaces) · [Error precedence](#dispatch-and-error-precedence) · [Linux mutations](#linux-namespace-mutations) |
+| **6. Windows backend** | Implement the drive-qualified directory profile. Cover root, direct and nested operations, reparse points, share modes, independent directory cursors and file creation under the requested access policy. | Run the shared suite on Windows, including direct and nested `Mkdir`, `Remove`, `Rename` and representable symlink operations. Check operation-specific limitations and source moves. On NTFS, exercise direct and nested paths, concurrent ancestor moves and a handle that remains bound after name reuse. [Windows release cases](#windows-release-cases) |
+| **7. macOS backend** | Implement the bound-directory profile on macOS. Cover direct and nested access, no-follow selection, independent subviews and regular-file admission for the operations claimed on the target volume. | Run the shared suite on macOS, including namespace mutations and the supported rename policies. Show a child view still reads its original directory after a move. Exercise the fallback walk and check the documented outcomes of moves during nested operations. [macOS confinement cases](#macos-confinement-cases) |
+| **8. Tar and ZIP** | Implement `fsarchive.Open` with a bounded, pinned image and a shared read-only namespace. Deliver plain tar first, then single-member tar.gz and single-disk ZIP. Give each format its own decoder and qualification fixtures. | Each format passes the read-only core suite with two independent opens and a subview. Test traversal names, conflicting members, byte limits, truncated data and format-specific integrity checks. Verify denial of write opens. Record the accepted formats and limits separately. [Archive release cases](#archive-image-release-cases) |
+| **9. First remote backend — WebDAV** | Bind one immutable export revision in `webdav/`. Implement metadata, directory scans, file reads and independent subviews. Use a controlled service for faults and a named deployment for the support claim. | Bind revision A, open a file and a child view, switch the service’s current revision to B, and close the parent. While A remains available, both existing references still read A. After retirement they may serve pinned bytes or report the loss of A. Check exact EOF, interrupted listings, early close, and denial of writes before submission. [Remote release cases](#remote-release-cases) |
+| **10. Remaining extensions and restricted views** | Implement the read-only wrapper, denying every prohibited core mutation. Add the extensions below. For each batch update dispatch, existing backend profiles, the wrapper and the suite together. | The same suite covers the new guarantee on an implementing backend, absence on a minimal backend, and denial through a restricted view. Every existing backend has a tested outcome for the applicable cases. [Optional dispatch](#dispatch-and-error-precedence) · [Wrapper policy](#wrapping-optional-operations) |
+| **11. Mount filesystem** | Implement `NewMountFS`, ownership of its input references, longest whole-component routing, protected mount points, synthetic parents, subview rebasing and routing of the extensions already delivered. | Run the suite on a composite of different profiles. `/cache` and `/cache-old` route independently. Closing original views leaves the composite usable. Check mount shadowing, cross-mount rename, and protected-entry metadata and routing with and without a move guard. [Mounts and composite namespaces](#6-mounts-and-composite-namespaces) |
+| **12. High-level helpers** | Implement the v1 helper index in dependency order. Start with lexical and backend-aware resolution, then single-operation helpers, collecting reads and listings, recursive walk/removal, preferred atomic write, and copy. Keep traversal, retry and cleanup policy in the helpers. | Run each helper against a minimal backend, the memory backend and an applicable native or composite fixture. Exercise short I/O, a late close error, a symlink at the final slot and a failure of uncertain effect. Verify that only the documented refusal permits a weaker write. [Helper index](#public-helper-index) · [Failure cases](#mutations-and-failure-outcomes) |
+| **13. Remaining features and release qualification** | Reconcile every item in the release table and helper index against a working implementation, a named optional profile, or an explicit deferral. Qualify adopted additions and remaining workloads as described below. | Publish the backend/operation/configuration matrix with suite results, the scope of Gobra proofs, trusted assumptions and any outstanding work. Qualify the v1 baseline on its own release criteria. [V1 release scope](#10-v1-release-scope) |
 
 **Why WebDAV first.** For this read-only workload, HTTP GET serves file bytes
 and depth-zero/one PROPFIND supplies metadata and immediate children. A
@@ -3912,27 +4553,22 @@ interfaces. Retain platform-specific setup and observations in each fixture.
 
 | When | What the runner does |
 | --- | --- |
-| A backend joins | Run the mandatory interface cases for validation, nil results on failed acquisition, I/O bounds, EOF, cursor independence, subview lifetime and close. Exercise supported workloads and the specified refusals for the declared profile. A read-only backend must reject a write with the prescribed error. A backend claiming writable access must demonstrate a successful write. |
+| A backend joins | Run all core method cases, including validation, nil results on failed acquisition, I/O bounds, EOF, cursor independence, subview lifetime, close, namespace changes, metadata, size and truncation. Exercise supported workloads and the specified refusals for the declared profile. A read-only backend must reject a write with the prescribed error. A backend claiming writable access must demonstrate a successful write. |
 | A feature is added | Add success, refusal, invalid-input and post-failure cases alongside the feature. Give each existing backend an expectation based on its profile, including receiver, mode or path shape where they matter. Run the expanded suite across the full matrix. An unexpected `ErrNotSupported` fails a claimed capability. Missing test infrastructure leaves a profile unqualified. |
 | A failure needs precise timing | Use recording backends or controlled transports to inject a short read, close failure, cancellation or lost reply at a known step. Assert the observed code, effect, final state and resource releases. Use a real second actor on the target filesystem for claims about the kernel or service. Keep each reproduced contract regression as a shared case wherever it applies. |
 
 #### Extension batches and remaining work
 
-1. **Namespace and metadata.** Add `Mkdir`, `Remove`, `Rename`, `Readlink`,
-   `CreateSymlink`, `Chmod`, `Chown` and `SetModTime`. Exercise literal final
-   entries, no-replace collisions, read-only denial and creation security. A
-   backend can support reading link text while denying its creation.
-2. **Opened-file capabilities.** Add `Seek`, `ReadAt`, `WriteAt`, `Identity`,
-   `Size` and `Truncate`. Test the interfaces actually exposed in each open
-   mode. In particular, positioned I/O preserves the stream cursor, and identity
-   refers to the opened object across name reuse.
-3. **Atomicity, durability and ownership.** Add `WriteAtomic`, `RenameAtomic`,
+1. **Opened-file extensions.** Add `Seek`, `ReadAt`, `WriteAt` and `Identity`.
+   Test the interfaces exposed in each open mode. Positioned I/O preserves
+   the stream cursor. Identity refers to the opened object across name reuse.
+2. **Atomicity, durability and ownership.** Add `WriteAtomic`, `RenameAtomic`,
    `Sync`, `CheckDirSync`, `SyncDir` and `TryLockExclusive`. Qualify each
    guarantee independently. Test competing operations, ambiguous outcomes and
    cleanup. Use the manifest workload to check file and directory barriers on
    profiles that offer them.
    [Database storage contracts](#database-storage-contracts)
-4. **Follow-on work.** Use the appendix’s **Proposed additions** as the backlog
+3. **Follow-on work.** Use the appendix’s **Proposed additions** as the backlog
    for bounded reads, reusable views, streaming and fallback helpers,
    single-writer operations, copy/delete moves and polling. Qualify each adopted
    helper separately. Remaining backend candidates include writable WebDAV,
@@ -4092,8 +4728,8 @@ operands. Running either instance with Z3 should print `unsat`.
 
 | Method | Implementation trigger and first use | Evidence obtained |
 | --- | --- | --- |
-| TLA+ with TLC | When concurrent view close and acquisition first share references, model two clients, one parent and one child handle. Extend the model when atomic publication or a durability protocol lands in milestone 9. Add staging and published slots, commit, lost reply, file sync, directory sync and crash. Track the actual namespace separately from what the caller knows. Check for a released reference still in use and a second submission after an unknown first result. Under the manifest protocol’s assumptions, check that an acknowledged durable update survives a crash before any later update. | Exhaustive exploration of the configured finite model, with an event trace on failure. State the bounds and crash assumptions. Link transitions to Go operations before drawing conclusions about an implementation. [TLC documentation](https://docs.tlapl.us/using:tlc:start) |
-| Linearizability checking with Porcupine | Once the in-memory exclusive create can run concurrently and its call and return events can be recorded, check successful and refused creates on one slot. Check histories against a sequential slot model. Later add `RenameAtomic` with both names in the same model. | A passing result applies to the recorded history. A failing history identifies an observable contract violation or a model mismatch. Limit the model to operations with atomic semantics. For remote runs, explicitly model an ambiguous result or start with definitive outcomes. [Porcupine](https://github.com/anishathalye/porcupine) |
+| TLA+ with TLC | When concurrent view close and acquisition first share references, model two clients, one parent and one child handle. Extend the model when atomic publication or a durability protocol lands in milestone 10. Add staging and published slots, commit, lost reply, file sync, directory sync and crash. Track the actual namespace separately from what the caller knows. Check for a released reference still in use and a second submission after an unknown first result. Under the manifest protocol’s assumptions, check that an acknowledged durable update survives a crash before any later update. | Exhaustive exploration of the configured finite model, with an event trace on failure. State the bounds and crash assumptions. Link transitions to Go operations before drawing conclusions about an implementation. [TLC documentation](https://docs.tlapl.us/using:tlc:start) |
+| Linearizability checking with Porcupine | Once the in-memory exclusive create can run concurrently and its call and return events can be recorded, check successful and refused creates on one slot. Check histories against a sequential slot model. For `RenameAtomic`, model the destination transition and check source removal separately after success. | A passing result applies to the recorded history. A failing history identifies an observable contract violation or a model mismatch. Limit the model to operations with atomic semantics. For remote runs, explicitly model an ambiguous result or start with definitive outcomes. [Porcupine](https://github.com/anishathalye/porcupine) |
 | Bit-vector SMT | When archive extent calculations, positioned I/O or a bounded-read loop lands, use the arithmetic check above as a template and match the production widths and casts. Reject overlarge offsets before narrowing to a Go `int`. | An arithmetic theorem over every value of the chosen width. Connect each formula to production expressions, conversions and guards. [Z3 guide](https://microsoft.github.io/z3guide/docs/theories/Bitvectors/) |
 
 Run Gobra from milestone 1. Introduce each additional method in the change that
@@ -4139,21 +4775,23 @@ and named remote deployments have separate gates below.
 
 A release claim names the configuration, operation, path shape and access mode
 that passed. For example, a successful create of `/ready` under a bound
-directory establishes direct-child creation on that configuration. A refusal for
-`/data/ready` can pass the deeper-path confinement test. Claiming nested
-creation requires a successful nested workload as well.
+directory establishes direct-child creation on that configuration. Native
+and remote profiles offering creation must also demonstrate nested
+creation at `/data/ready`
+and record the outcomes of concurrent parent moves.
 
 | Release target | What qualifies it | Qualification references and recorded observations |
 | --- | --- | --- |
 | Memory, helpers, restricted views and fixed mounts | Run the core suite and the advertised optional operations, including the same calls through wrappers and mounts. | [Reference behavior](#in-memory-reference) and [acceptance cases](#paths-handles-and-resolution) |
-| Linux shared tree | Exercise scoped lookups, direct-child mutations and the published limits on nested paths. Identify how the backend admits an existing regular file before claiming overwrite support. | [Recorded ext4 syscall observations](#recorded-linux-observations) and [remaining capability cases](#linux-capability-and-failure-cases) |
-| macOS shared tree | Exercise root and direct-child workloads, the specified deeper-path refusals and every enabled extension on its target volume. | [Confinement cases](#macos-confinement-cases) and [capability cases](#macos-capability-and-failure-cases) |
-| Windows local NTFS | Exercise root and direct-child workloads, deeper-path refusals and independent handle lifetimes. Qualify guarded paths, source-slot mutations, ACLs, storage guarantees and network shares individually. | [Baseline and extension cases](#windows-release-cases) |
+| Linux shared tree | Exercise scoped lookups, direct and nested creation, and the published limits on other nested changes. Identify how the backend admits an existing regular file before claiming overwrite support. | [Recorded ext4 syscall observations](#recorded-linux-observations) and [remaining capability cases](#linux-capability-and-failure-cases) |
+| macOS shared tree | Exercise direct and nested workloads, ancestor moves and every enabled extension on its target volume. | [Confinement cases](#macos-confinement-cases) and [capability cases](#macos-capability-and-failure-cases) |
+| Windows shared tree | Exercise direct and nested workloads, concurrent moves and independent handle lifetimes. Qualify source-link mutations, ACLs, storage guarantees and network shares individually. | [Baseline and extension cases](#windows-release-cases) |
 | Optional archive and remote adapters | Qualify each archive format or named deployment on its own workload. A named remote service gates the core release only by release-owner decision. | [Archive fixtures and release cases](#archive-image-release-cases) and [remote release cases](#remote-release-cases) |
 
-On each native target, overwriting an existing file with `WriteFile` requires
-demonstrated regular-file admission. Overwrite copy additionally requires live
-handle identity comparison and truncation. Strict publication is a separate
+On each writable native baseline, demonstrate `WriteFile` overwriting an
+existing regular file, including the [fallback cases](#native-regular-file-tests).
+Overwrite copy additionally requires live handle identity comparison and
+truncation. Strict publication is a separate
 optional capability. The public operations below can vary by filesystem, path,
 rights and open mode. The
 [fallback coverage table](#fallback-coverage-by-feature) records the alternative
@@ -4163,10 +4801,11 @@ for each v1 capability and the limits on each substitute.
 | --- | --- |
 | Constructors | `NewMemory`, `OpenLocal`, `ReadOnly` and `NewMountFS`. See [view ownership](#acquiring-the-first-view). |
 | Public helpers | The [complete helper index](#public-helper-index) marks each declaration as baseline or proposed. |
-| V1, bound to a path | `Mkdir`, `Remove`, `Rename`, `Readlink`, `CreateSymlink`, `WriteAtomic`, `RenameAtomic`, `Chmod`, `Chown`, `SetModTime` |
-| V1, bound to a view root | `SyncDir` |
-| V1, bound to an open file | `Seek`, `ReadAt`, `WriteAt`, `Identity`, `Truncate`, `Size`, `Sync`, `TryLockExclusive` |
-| V1, advance checks | `CheckDirSync` on the bound directory, Go I/O interface assertions on the opened file |
+| Core `FS` | `Open`, `Lstat`, `OpenDir`, `Sub`, `Mkdir`, `Remove`, `Rename`, `Readlink`, `CreateSymlink`, `Chmod`, `Chown`, `SetModTime`, `Close` |
+| Core `File` | `Read`, `Write`, `Size`, `Truncate`, `Close` |
+| Core `Dir` | `ReadDir`, `Close` |
+| View extensions | `WriteAtomic`, `RenameAtomic`, `CheckDirSync` and `SyncDir` |
+| File extensions | `Seek`, `ReadAt`, `WriteAt`, `Identity`, `Sync`, `TryLockExclusive` |
 | V1, selectable open guarantees | `RegularOnly`, `Coherent`, exclusive creation and creation security. Each successful open must satisfy all requested options. |
 | Deferred | `TempCreate` (temporary file creation), `ConditionalWrite`, `Watch` |
 
@@ -4189,9 +4828,9 @@ additionally needs evidence for root binding under replacement and each write
 mode or namespace operation enabled. Release owners may make a named profile a
 v1 gate once its configuration, successful workloads and
 [remote release results](#remote-release-cases) are available. Direct SFTP and
-9P are separate adapter candidates. Start a direct 9P qualification with the
-fid-bound, direct-child read workload, then add deeper paths and mutations only
-where their confinement and failure cases pass. SSHFS, Linux v9fs and NFS claims
+9P are separate adapter candidates. Exercise both direct and nested reads on a
+fid-bound 9P root, then test each offered mutation and its documented move
+and failure cases. SSHFS, Linux v9fs and NFS claims
 each qualify the named native mount configuration for the operations exercised.
 
 ### Deferred operations
@@ -4232,17 +4871,30 @@ func Root() Path
 func (p Path) String() string
 func (n Name) String() string
 func (p Path) IsRoot() bool
-func (p Path) Display() string
-func (n Name) Display() string
-func (p Path) ASCII() string
-func (n Name) ASCII() string
+func (p Path) Display() (string, error)
+func (n Name) Display() (string, error)
+func (p Path) ASCII() (string, error)
+func (n Name) ASCII() (string, error)
+func (p Path) MarshalText() ([]byte, error)
+func (p *Path) UnmarshalText(text []byte) error
+func (n Name) MarshalText() ([]byte, error)
+func (n *Name) UnmarshalText(text []byte) error
+func (p *Path) UnmarshalJSON(data []byte) error
+func (n *Name) UnmarshalJSON(data []byte) error
+
+func NewLinkTarget(raw string) LinkTarget
+func (t LinkTarget) String() string
+func (t LinkTarget) ASCII() (string, error)
+func (t LinkTarget) MarshalText() ([]byte, error)
+func (t *LinkTarget) UnmarshalText(text []byte) error
+func (t *LinkTarget) UnmarshalJSON(data []byte) error
 func (p Path) Base() (Name, bool)
 func (p Path) Parent() Path
 func (p Path) Child(name Name) (Path, error)
 func (p Path) Join(names ...Name) (Path, error)
-func (p Path) Components() []Name
+func (p Path) Components() ([]Name, error)
 func (p Path) HasPrefix(prefix Path) bool
-func (p Path) RelativeTo(base Path) ([]Name, bool)
+func (p Path) RelativeTo(base Path) ([]Name, bool, error)
 func (p Path) IsValid() bool
 func (n Name) IsValid() bool
 func (n Name) SplitExt() (stem, ext string)
@@ -4251,15 +4903,27 @@ func ParseName(s string) (Name, error)
 func MustName(s string) Name // Caller must establish a valid component.
 func ParsePath(s string) (Path, error)
 func MustPath(s string) Path // Caller must establish canonical spelling.
+func WithMode(mode Mode) OptionalMode
+func WithPrincipal(id PrincipalID) OptionalPrincipal
+func (p PrincipalID) MarshalJSON() ([]byte, error)
+func (p *PrincipalID) UnmarshalJSON(data []byte) error
+func (m OptionalMode) MarshalJSON() ([]byte, error)
+func (m *OptionalMode) UnmarshalJSON(data []byte) error
+func (p OptionalPrincipal) MarshalJSON() ([]byte, error)
+func (p *OptionalPrincipal) UnmarshalJSON(data []byte) error
+func (i Info) IsRegular() bool
+func (i Info) IsDir() bool
+func (i Info) IsSymlink() bool
+func (e OpError) MarshalJSON() ([]byte, error)
 func Classify(err error) (code error, effect Effect)
 func ResolveLexically(cwd Path, input string) (Path, error)
 ```
 
 #### Direct dispatch and single-call checks
 
-Open-file dispatch uses the supplied handle. Canonical-path dispatch shares
-missing-method probes and validation, and directory barriers act on the bound
-root. The proposed support checks classify one dispatcher result.
+Call the [core methods](#core-interfaces) directly. These functions dispatch
+extensions on the supplied view or handle. Directory barriers act on the
+bound root. The proposed support checks classify one dispatcher result.
 [Direct dispatch](#direct-helpers-in-package-gofs) ·
 [Error precedence](#dispatch-and-error-precedence) ·
 [Directory sync checks](#when-to-check-support-in-advance) ·
@@ -4269,24 +4933,14 @@ root. The proposed support checks classify one dispatcher result.
 
 ```go
 func Identity(ctx context.Context, file File) (FileID, error)
-func Size(ctx context.Context, file File) (int64, error)
 func Sync(ctx context.Context, file File) error
 func TryLockExclusive(ctx context.Context, file File) error
 func ReadAt(file File, p []byte, off int64) (int, error)
 func WriteAt(file File, p []byte, off int64) (int, error)
-func Truncate(ctx context.Context, file File, size int64) error
 func Seek(file File, offset int64, whence int) (int64, error)
 func CheckDirSync(ctx context.Context, dir FS) error
 func SyncDir(ctx context.Context, dir FS) error
-func Remove(ctx context.Context, view FS, path Path) error
-func Mkdir(ctx context.Context, view FS, path Path, security CreateSecurity) error
-func Readlink(ctx context.Context, view FS, path Path) (LinkTarget, error)
-func SetModTime(ctx context.Context, view FS, path Path, modTime time.Time) error
-func Chmod(ctx context.Context, view FS, path Path, mode Mode) error
-func Chown(ctx context.Context, view FS, path Path, owner, group OptionalPrincipal) error
-func CreateSymlink(ctx context.Context, view FS, path Path, target LinkTarget, security CreateSecurity) error
 func WriteAtomic(ctx context.Context, view FS, path Path, src io.Reader, security CreateSecurity) error
-func Rename(ctx context.Context, view FS, oldPath, newPath Path, opts RenameOptions) error
 func RenameAtomic(ctx context.Context, view FS, oldPath, newPath Path, opts RenameOptions) error
 ```
 
@@ -4318,7 +4972,7 @@ func Lstat(ctx context.Context, view FS, cwd Path, input string, opts Options) (
 func ReadlinkAt(ctx context.Context, view FS, cwd Path, input string, opts Options) (LinkTarget, error)
 func RemoveAt(ctx context.Context, view FS, cwd Path, input string, opts Options) error
 func MkdirAt(ctx context.Context, view FS, cwd Path, input string, security CreateSecurity, opts Options) error
-func CreateSymlinkAt(ctx context.Context, view FS, cwd Path, input string, target LinkTarget, security CreateSecurity, opts Options) error
+func CreateSymlinkAt(ctx context.Context, view FS, cwd Path, input string, target LinkTarget, link SymlinkOptions, opts Options) error
 func Open(ctx context.Context, view FS, cwd Path, input string, open OpenOptions, opts Options) (File, error)
 func RenameAt(ctx context.Context, view FS, cwd Path, oldInput, newInput string, rename RenameOptions, opts Options) error
 func WriteFileAtomic(ctx context.Context, view FS, cwd Path, input string, data []byte, security CreateSecurity, opts Options) error
@@ -4377,7 +5031,7 @@ effects, compare observations or restore a borrowed cursor.
 ##### Specified in the v1 design
 
 ```go
-func WriteFilePreferAtomic(ctx context.Context, view FS, cwd Path, input string, data []byte, security CreateSecurity, opts Options) error
+func WriteFilePreferAtomic(ctx context.Context, view FS, cwd Path, input string, data []byte, security CreateSecurity, opts Options) (atomic bool, err error)
 func MkdirAll(ctx context.Context, view FS, cwd Path, input string, security CreateSecurity, opts Options) error
 ```
 
@@ -4390,7 +5044,7 @@ func SameFileIfKnown(ctx context.Context, a, b File) (same, known bool, err erro
 func OpenPreferCoherent(ctx context.Context, view FS, path Path, open OpenOptions) (file File, coherent bool, err error)
 func OpenReadPreferCoherent(ctx context.Context, view FS, cwd Path, input string, opts Options) (file File, coherent bool, err error)
 func OpenWithCreationPolicies(ctx context.Context, view FS, path Path, open OpenOptions, alternatives []CreateSecurity) (file File, policyIndex int, err error)
-func CreateTempFileIn(ctx context.Context, dir FS, prefix string, security CreateSecurity) (Name, File, error)
+func CreateTempFileIn(ctx context.Context, dir FS, prefix string, security *CreateSecurity) (Name, File, error)
 func WriteFilePreferSync(ctx context.Context, view FS, cwd Path, input string, data []byte, security CreateSecurity, opts Options) (synced bool, err error)
 func SizeWithPrivateCursor(ctx context.Context, file File) (int64, error)
 
@@ -4416,7 +5070,7 @@ func ApplyMetadataIfSupported(ctx context.Context, view FS, path Path, want Meta
 func PollDir(ctx context.Context, view FS, path Path, previous []Entry) (current []Entry, changed []Name, err error)
 func OpenRegularSingleWriter(ctx context.Context, view FS, path Path, open OpenOptions) (File, error)
 func WriteFileExclusiveSingleWriter(ctx context.Context, view FS, path Path, data []byte, security CreateSecurity) error
-func CopyFilePreferAtomic(ctx context.Context, src FS, srcPath Path, dst FS, dstPath Path, maxBytes int64, security CreateSecurity) error
+func CopyFilePreferAtomic(ctx context.Context, src FS, srcPath Path, dst FS, dstPath Path, maxBytes int64, security CreateSecurity) (atomic bool, err error)
 ```
 
 #### Tree traversal and multi-step I/O
@@ -4431,7 +5085,7 @@ failure conditions, or coordinate several acquisitions and mutations.
 ##### Specified in the v1 design
 
 ```go
-func RemoveAll(ctx context.Context, view FS, cwd Path, input string, opts Options) error
+func RemoveAll(ctx context.Context, view FS, cwd Path, input string, opts RemoveAllOptions) error
 func Walk(ctx context.Context, view FS, root Path, visitor WalkVisitor, opts WalkOptions) error
 ```
 
@@ -4479,7 +5133,13 @@ func Copy(ctx context.Context, src FS, srcPath Path, dst FS, dstPath Path, opts 
 ##### Proposed additions
 
 ```go
-func SymlinkOrCopyFile(ctx context.Context, view FS, link Path, target LinkTarget, security CreateSecurity, opts Options) (linked bool, err error)
+type SymlinkOrCopyOptions struct {
+    Resolution           Options
+    Security             CreateSecurity
+    RequireRegularTarget bool
+}
+
+func SymlinkOrCopyFile(ctx context.Context, view FS, link Path, target LinkTarget, opts SymlinkOrCopyOptions) (linked bool, err error)
 func RemoveOrRenameAside(ctx context.Context, view FS, path, aside Path) (movedAside bool, err error)
 func RenameNoReplaceSingleWriter(ctx context.Context, view FS, oldPath, newPath Path) error
 
@@ -4542,10 +5202,11 @@ acquires an independent object.
 
 **`Lookup`** answers “is there an entry here, and what kind is it?” For an
 ordinary final name, use the observation that `Lstat` would return. A dangling
-final link yields its own `Info` and `true`. Resolve a terminal dot component as
-a directory under the usual rules. A confirmed missing component while looking
-up the operand gives `Info{}, false, nil`, including a missing ancestor. For
-relative input, first resolve the configured CWD as a directory. Failure at that
+final link yields its own `Info` and `true`. A terminal dot component or
+trailing slash requires directory resolution under the usual link policy.
+A confirmed missing component in the operand gives `Info{}, false, nil`,
+including a missing ancestor. For relative input, first resolve the
+configured CWD as a directory. Failure at that
 stage, including a missing CWD, is an error. Suppress only a lookup's own
 `ErrNotExist / EffectNone` while resolving the operand. A denied parent, a
 regular-file parent, a rejected link and a mixed error all return
@@ -4628,9 +5289,9 @@ through the configured value return `ErrClosed`.
 
 ### Best-effort helpers
 
-The [coverage table](#fallback-coverage-by-feature) lists every optional v1
-operation, the selectable open guarantees and the narrower substitutes for
-deferred operations. Use a best-effort helper when the caller can use either
+The [coverage table](#fallback-coverage-by-feature) covers core refusals,
+extensions, selectable open guarantees and substitutes for deferred
+operations. Use a best-effort helper when the caller can use either
 successful outcome. Each helper specifies which guarantee it may relax. A
 fallback still enforces the view’s rights, confinement, final-link policy,
 creation security and collision rules. The
@@ -4639,7 +5300,7 @@ creation security and collision rules. The
 | Caller needs to… | First choice | Permitted fallback | What success tells the caller |
 | --- | --- | --- | --- |
 | Move an entry, including a regular file between mounts | `Move` tries `RenameAtomic`. | Ordinary `Rename`, then an explicitly enabled copy and source removal under the conditions below. | `MoveResult.Method` identifies the operation that completed. |
-| Publish a byte slice even on a backend that lacks atomic writes | The existing `WriteFilePreferAtomic` tries `WriteAtomic`. | Write the original bytes from the beginning to the literal slot. | The write completed. Its existing error-only signature promises ordinary visibility as the minimum. |
+| Publish a byte slice even on a backend that lacks atomic writes | `WriteFilePreferAtomic` tries `WriteAtomic`. | Write the original bytes from the beginning to the literal slot. | `atomic` records whether atomic publication was confirmed. |
 | Write a file and flush its contents when the backend supports a barrier | `WriteFilePreferSync` writes once and calls `Sync` on that writable handle. | Finish the ordinary write by closing the same handle. | `synced` records whether the file barrier succeeded. |
 | Read a regular file, preferring visibility of concurrent coherent writes | `OpenReadPreferCoherent` requests a coherent read handle. | Open for ordinary regular-file reads. | `coherent` identifies the guarantee granted to the returned handle. |
 
@@ -4666,7 +5327,7 @@ rename paths.
 
 | Result of the current step | Next action |
 | --- | --- |
-| `RenameAtomic` succeeds | Return `MoveAtomicRename`. Both bindings changed in a single namespace operation, subject to the existing same-object no-op rule. |
+| `RenameAtomic` succeeds | Return `MoveAtomicRename`. The destination changed atomically and the move completed, subject to the existing no-op rules. |
 | `RenameAtomic` returns `ErrNotSupported / EffectNone` | Try `Rename` once. Success returns `MoveRename` with ordinary rename visibility. |
 | Either rename returns `ErrCrossDevice / EffectNone` | Go directly to the copy option. Both rename methods have the same mount boundary. |
 | Ordinary `Rename` returns `ErrNotSupported / EffectNone` | Use the copy option if enabled. When it is disabled, return the refusal from the last attempted rename. The same rule applies after a cross-device refusal. |
@@ -4695,10 +5356,11 @@ rechecking the names immediately before deletion leaves that race open. Keep
 primitives can still provide either rename method in that setting.
 
 Validate both paths, the copy security and the options before dispatch.
-Combining `Rename.Replace` with `CopyDelete` gives `ErrInvalidOptions`. An
-in-place copy over an existing file would modify its other hard links, while
-replacement rename rebinds a name. Validation failure leaves `Method` at
-`MoveNotStarted`.
+Validation failure leaves `Method` at `MoveNotStarted`. Callers can combine
+`Rename.Replace` with `CopyDelete`. Both rename methods honor replacement.
+The copy branch always requires a vacant destination, even with replacement
+enabled for rename. If occupied, return `ErrExist` and keep the source.
+In-place overwrite could change other hard links to the destination.
 
 1. On entering the copy branch, set `Method` to `MoveCopyDelete`. Run `Copy`
    through the original view with `NoClobber: true`,
@@ -4787,23 +5449,23 @@ proposals in the [helper index](#public-helper-index).
 | `Remove` | `RemoveIfExists` for single-entry absence, `RemoveAll` for explicit tree removal, or `RemoveOrRenameAside` if retention elsewhere is acceptable. | The last helper can vacate a name while retaining the entry at a caller-specified name. Permanent deletion requires removal authority. |
 | `RenameAtomic`, `Rename`, `RenameOptions.Replace` and no-replace | `Move` tries atomic then ordinary rename, with opt-in copy/delete. `RenameNoReplaceSingleWriter` can use replacement-capable rename at a proven vacant slot under external coordination. | `MoveResult` identifies the method and a completed copy. Occupied destinations keep the documented collision policy. |
 | `Readlink` and link following | `ReadlinkIfSupported` for an inspector. `Lstat` or default `Walk` can describe a link as a leaf. | Link kind can be known while target bytes remain unknown. Resolving through that link still requires its actual text. |
-| `CreateSymlink` | `SymlinkOrCopyFile` when a consumer can read either a live link or a regular-file copy. | A vacant slot contains the link or the bytes of the resolved regular file. The result identifies which. |
-| `WriteAtomic` | `WriteFilePreferAtomic` for bytes, `WriteStreamPreferAtomic` for a repeatable stream, `CopyFilePreferAtomic` for bounded regular-file contents. | Atomic publication is preferred. The caller accepts an observable, potentially partial ordinary write on fallback. |
+| `CreateSymlink` | `SymlinkOrCopyFile` with optional `RequireRegularTarget`. | A vacant slot contains a link or a regular-file copy. The default permits dangling links. The optional check observes a regular target before creation. |
+| `WriteAtomic` | `WriteFilePreferAtomic` for bytes, `WriteStreamPreferAtomic` for a repeatable stream, `CopyFilePreferAtomic` for bounded regular-file contents. | Each returns `atomic` for confirmed atomic publication. Ordinary fallback can expose partial contents and affect aliases. |
 | `Chown`, `Chmod`, `SetModTime` | `ApplyMetadataIfSupported` for fields the caller treats as optional. | The result identifies applied and unsupported fields separately. A required access policy still uses strict operations. |
 | `Seek`, `ReadAt` | `OpenSeekableRead` for a decoder making repeated requests, `ReadFileAt` for a single range. | Either random access to an open object or a bounded local capture. One range can instead stream past a prefix. |
-| `WriteAt` | `WriteFileAt` positions a privately opened cursor. | Only the requested range is written. A sequential-only fallback requires a readable cursor to reach a nonzero offset. |
+| `WriteAt` | `WriteFileAt` positions a privately opened cursor. | A sequential-only fallback for a positive offset also needs read permission and returns `ErrNotSupported / EffectNone` if the offset is beyond EOF. |
 | `Size`, unknown `Info.Size` | `MeasureFile` tries handle size, seek to end, then a bounded count. `SizeWithPrivateCursor` stays on an already-open object. | The caller learns whether the result counted bytes over time. Other unknown metadata stays unknown. |
 | `Identity`, incomparable identity domains | `SameFileIfKnown` for comparisons. `Copy` to a vacant name needs no comparison. `CopyFilePreferAtomic` can publish captured contents when alias semantics are acceptable. | Unknown identity is explicit. Strict overwrite copy still requires proof of distinct live objects. |
 | Handle `Truncate`, open-time `Truncate` | `WriteFilePortable` can select either mechanism for an ordinary overwrite. `ResizeFileSingleWriter` also offers a bounded rewrite for an arbitrary length. | Ordinary overwrite preserves the selected object. The resize helper reports if it published a replacement object. |
 | `Sync` | `SyncIfSupported` for a borrowed handle, `WriteFilePreferSync` for a whole-file write. | An unconfirmed file barrier is visible in the return value. |
 | `CheckDirSync`, `SyncDir` | `DirSyncSupported` for planning and `SyncDirIfSupported` for the actual barrier on the pre-bound directory. | A skipped or refused directory barrier leaves namespace durability unconfirmed. |
 | `TryLockExclusive` | `TryLockIfSupported` lets the caller select a read-only or independently coordinated workload. | Only `locked == true` grants exclusion. Actual contention remains an error. |
-| `Coherent` on readable or writable opens | `OpenPreferCoherent` for any valid open mode, or `OpenReadPreferCoherent` for a read-only expression. | The returned flag identifies actual coherence. All other requested open guarantees still apply. |
+| `Coherent` on readable or writable opens | `OpenPreferCoherent` for any valid open mode, or `OpenReadPreferCoherent` for a read-only expression. | An explicit `Coherent: true` requires coherence. Otherwise the returned flag identifies the guarantee obtained. All other requested open guarantees still apply. |
 | `Append` | `AppendFile` for enforced append. `AppendFileSingleWriter` can position at EOF under external coordination. | With a sole writer, data starts at the previous end. Concurrent appenders require the backend append primitive. |
 | `Create`, `Exclusive`, `Read` and `Write` access | `WriteFilePortable` can overwrite an existing writable file even if the combined create/truncate mode is unsupported. `WriteFileExclusiveSingleWriter` can reserve a vacant name in a serialized namespace. | Creating a missing file still needs a supported creation operation. An open requiring both directions needs the requested rights on one object. |
 | `RegularOnly` | `OpenRegularSingleWriter` can check kind and open an entry whose binding the caller independently stabilizes. | Admission on an uncontrolled, changeable name requires the backend to check the selected object. |
 | `OpenOptions.Security` and `CreateSecurity` (`Access`, `OwnerOnly`, `Perm`, `Owner`, `Group`) | `OpenWithCreationPolicies` tries only complete policies the caller explicitly accepts for first exposure. | The backend enforces the chosen policy at creation. Later chmod/chown cannot repair an earlier exposure. |
-| Stable `Sub`, deeper path confinement and fixed mount routing | `NewView` supplies a working directory for fresh name lookups. Explicit `Sub` can select the parent for supported direct-child work. | A configured CWD is a convenience on the original authority. An independently bound root, a safe nested mutation, and a protected mount route still need backend support. |
+| Stable `Sub`, deeper path confinement and fixed mount routing | `NewView` supplies a working directory for fresh name lookups. Explicit `Sub` can select the parent for supported direct-child work. | A configured CWD is a convenience on the original authority. Stable root binding still needs backend support. A concurrent move can carry a nested operation outside the view or hide a configured route. |
 | Directory enumeration, optional `Info` fields, `io.WriterTo` and `io.ReaderFrom` | `ReadDir` collects a cursor, `Walk` can report omissions under its documented policy, and `Copy` can use the normal read/write loop. | Child discovery needs an actual listing. Keep the per-field known bits. Select the transfer algorithm before consuming input. |
 | Deferred `TempCreate`, `ConditionalWrite`, `Watch` | `CreateTempFileIn` reserves a name in an explicitly bound directory. `ReplaceIfContentsMatchSingleWriter` compares under external serialization. `PollDir` compares successive observations. | These narrower workflows are possible today. General version-guarded publication, crash cleanup and a lossless event stream have separate contracts. |
 
@@ -4855,49 +5517,90 @@ for every change made by the whole call.
 - **`RemoveOrRenameAside`** accepts a non-root source and a distinct non-root
   spare path in the same view. Try ordinary removal first. On its own
   unsupported refusal, use `Move` with zero options to rename to the spare path.
-  Copy/delete is disabled. Only rename success yields `movedAside == true`;
-  check the error before interpreting false. The spare may retain an entire
-  directory. A reported `ErrNotEmpty`, an occupied spare, a protected mount or
-  an uncertain remove is terminal. The caller owns any later disposal.
+  Copy/delete is disabled. Return `movedAside=true` on confirmed rename,
+  including a rename that reports `EffectApplied` with a cleanup error.
+  Return false after ordinary removal or whenever the rename is unconfirmed.
+  Check the error and effect before acting on either path. The spare may retain
+  an entire directory. A reported `ErrNotEmpty`, an occupied spare, a protected
+  mount or an uncertain remove is terminal. The caller owns any later disposal.
 - **`ReadlinkIfSupported`** returns the exact link text and `known=true` on
   success. On an eligible unsupported refusal, inspect the literal entry with
   `Lstat`. A symlink yields unknown text, another kind gives `ErrNotSymlink`,
   and a failed lookup propagates. The second observation may see a replacement.
-- **`SymlinkOrCopyFile`** first calls `CreateSymlink` with the original target
-  bytes and creation security. Only on its own unsupported refusal interpret the
-  target at the proposed link’s parent in the original view. Use the stored-link
-  grammar, absolute-target policy and root confinement. The proposed link was
-  never installed. Under default options a target naming a regular file directly
-  can be copied. An actual link encountered in its path requires explicit
-  following and spends a hop. An invalid or dangling target, directory or
-  special file cannot yield a regular-file copy. Use `Copy` on the resolved
-  source with fresh no-follow selection, literal destination, `NoClobber` and
-  the same security. A link can succeed even when dangling. A copied file
-  reflects the bytes read and does not track later target changes. On error the
-  copy can be partial.
+- **`SymlinkOrCopyFile`** validates `SymlinkOrCopyOptions` at entry.
+  By default call `CreateSymlink` without looking up the target. Pass the
+  original bytes and `SymlinkOptions{Security: opts.Security}`. Success
+  returns `true, nil` even for a dangling link. If link creation reports
+  `EffectApplied` with a cleanup error, return `true` with that error.
+  Return false whenever link creation is unconfirmed, including an unknown
+  outcome, and when the copy branch runs. With `RequireRegularTarget`,
+  first resolve and check the target as described below. A failed check
+  stops before either creation attempt.
+
+  Interpret the stored target relative to the proposed link's parent or,
+  for an allowed absolute target, the original view root. Apply the
+  [stored-link grammar](#resolution-order) and `opts.Resolution`. Only
+  actual links encountered during resolution require explicit following
+  and spend hops. Require a regular file. A missing target gives
+  `ErrNotExist`, a directory gives `ErrIsDir` and a special file gives
+  `ErrNotSupported`. Propagate traversal and policy failures. Check as
+  close to creation as possible. A concurrent rename or removal can
+  still redirect the link or leave it dangling. Callers needing a stable
+  target must coordinate changes to the target and its parent routes.
+
+  Only `CreateSymlink`'s own `ErrNotSupported / EffectNone` with a live
+  context permits copying. Resolve and check the target now if the option
+  was clear. Otherwise use the canonical path from the check. Invoke
+  `Copy` with fresh no-follow source selection, a literal destination,
+  `NoClobber` and `opts.Security`. This can select a replacement regular
+  file. A missing source fails without creating a copy. Successful copying
+  returns `false, nil` and captures the bytes read. Later changes to the
+  source leave the copy unchanged. On failure check the error and effect
+  before interpreting the destination. A copy can be partial.
 - **`CreateTempFileIn`** takes a caller-bound directory and returns one
   direct-child `Name` plus its independently owned, open file. Validate the
   prefix as bytes of a single name fragment, allowing empty and rejecting slash
   or NUL. Append the hexadecimal spelling of 16 fresh bytes from `crypto/rand`
-  per attempt. Use `Write + Read + Create + Exclusive + RegularOnly` and apply
-  the supplied security on the creating open. Make at most 32 attempts and
+  per attempt. With nil security use `CreateSecurity{Access: OwnerOnly}`.
+  To explicitly request backend defaults pass `&CreateSecurity{}`. Copy a
+  supplied policy at entry and validate it before generating a name. Apply
+  the selected policy at insertion on every attempt with
+  `Write + Read + Create + Exclusive + RegularOnly`. Propagate refusal of
+  owner-only creation without weakening it. Make at most 32 attempts and
   choose another name only on that exclusive open’s confirmed collision and a
   live context. Propagate random-source failure, the final collision or any
-  other error. On error return a zero name and nil handle, and identify any
-  possibly created slot in the diagnostic. The caller closes the file and
-  removes a still-owned name when appropriate. Mount routing stays relative to
-  the supplied root.
+  other error. Mount routing stays relative to the supplied root.
+
+On success `CreateTempFileIn` transfers the name and file to the caller.
+On error the file is always nil. Return the name according to the final
+attempt, using the effect of the exclusive open at that slot.
+
+| Failure | Returned name |
+| --- | --- |
+| Before submitting a create, including validation, cancellation or random-source failure | Zero `Name`, even after earlier confirmed collisions. |
+| The create had `EffectNone`, including a final collision | Zero `Name`. No slot was claimed by the helper. |
+| The create had `EffectApplied`, `EffectPartial` or `EffectUnknown` | The attempted direct-child `Name`. Preserve its virtual path, the effect and the failure cause in the diagnostic. Stop without retry or automatic cleanup. |
+
+The name identifies a slot for reconciliation. Another actor may have
+reused it, and an uncertain create may never have claimed it. Close any
+successfully acquired file once. Remove a name only when ownership of the
+current binding is established, including after a successful create.
 
 #### Copying, opening and overwriting regular files
 
-**`OpenPreferCoherent`** validates the supplied open flags, then requests them
-with `Coherent` and `RegularOnly` set. On an eligible refusal from the open
-itself, retry once with only `Coherent` cleared. `RegularOnly`, access
-directions, `Create`, `Exclusive`, `Append`, `Truncate` and security remain in
-force. The second open selects the canonical path afresh. A create or truncation
-with any possible effect prevents retry. On failure return `nil, false, err`.
-The proposed `OpenReadPreferCoherent` shares this dispatch after resolving its
-read operand.
+**`OpenPreferCoherent`** validates the supplied open flags. First open with
+`Coherent` and `RegularOnly` set. Success returns the file and `true`.
+If the caller supplied `Coherent: true`, that guarantee is mandatory.
+Propagate any failure from this single attempt, including `ErrNotSupported`.
+
+With the caller's `Coherent` flag clear, only that open's own
+`ErrNotSupported / EffectNone` and a live context permit one more attempt.
+Clear only `Coherent`. Keep `RegularOnly`, access directions, creation,
+collision, append, truncation and security settings. Select the canonical
+path afresh. Ordinary success returns the file and `false`. Any possible
+creation or truncation prevents retry. On failure return `nil, false, err`.
+`OpenReadPreferCoherent` uses this preference after resolving its read
+operand.
 
 **`OpenWithCreationPolicies`** requires `Create`. The primary policy is
 `open.Security` (index zero), followed by each caller-supplied alternative in
@@ -4948,7 +5651,9 @@ publication even if later source cleanup fails.
 regular file. Open the source once with `Read + RegularOnly`, gather at most
 `maxBytes` with the `ReadFileLimit` rules, and confirm source close before
 touching the destination. Publish the captured bytes with
-`WriteFilePreferAtomic` at the canonical literal destination. Capturing before
+`WriteFilePreferAtomic` at the canonical literal destination. Return its
+publication flag and error. A source failure returns `false, err` before
+any publication attempt. Capturing before
 truncation handles aliases and incomparable identity domains. The call can
 republish bytes to the same object or sever a hard-link relationship through
 replacement. Use strict `Copy` where the application needs `ErrSameFile`,
@@ -4969,14 +5674,21 @@ can still report an operational error at invocation. Do not switch a live caller
 to a different byte sequence mid-read.
 
 **`ReadFileAt` and `WriteFileAt`** serve one range of an existing regular file.
+For a nonempty range, a `WriteFileAt` fallback on a sequential-only backend
+needs read permission to reach a positive offset. If clean EOF comes before
+the requested offset, the fallback returns `ErrNotSupported / EffectNone`.
+
 Open a private handle with the relevant direction, without create, append or
 truncate. First use positioned I/O. If absent, or on its own zero-count
-unsupported refusal, try `Seek(off, io.SeekStart)` and use sequential I/O. A
-zero offset can use the fresh cursor directly. A seek refusal need not preserve
-cursor position. Before a sequential fallback that needs a known offset, close
-cleanly and reopen at zero unless the implementation can establish the original
-cursor is still at zero. A new open can select a replacement. Never reopen after
-any payload bytes were transferred.
+unsupported refusal, try `Seek(off, io.SeekStart)` and use sequential I/O.
+Require a successful seek to return exactly `off`. If it returns a different
+position, close the handle and report a positioning error with nil code
+and `EffectNone`. Retain any close failure. Transfer no payload and end
+the call. A zero offset can use the fresh cursor directly. A seek refusal
+may disturb the cursor. Before a sequential fallback that needs a known
+offset, close cleanly and reopen at zero unless the implementation can
+establish the original cursor is still at zero. A new open can select a
+replacement. Never reopen after any payload bytes were transferred.
 
 For a sequential read, discard exactly `off` bytes with a bounded scratch
 buffer, then fill `p` across short successful reads. For a sequential write at a
@@ -5002,20 +5714,39 @@ other independent close failure. A helper using `io.ReadFull` or `io.CopyN`
 directly for the prefix could lose a read error delivered with its last byte.
 [Go counted reads and copies](https://go.dev/src/io/io.go)
 
-**`MeasureFile`** opens a regular file for reading and first asks `Size` on that
-same handle. If unsupported, try a private seek to the end. If neither operation
-is available, stream to EOF and count under `maxScanBytes`, starting from a
-confirmed zero position as above. Return `scanned=true` on success only for the
-count. Native size reports an observation of the live object. A count measures
-the sequence delivered during a scan. An empty file can measure zero by either
-route. Check close in every case and return a zero result on error.
+**`MeasureFile`** opens a regular file for reading and asks `Size` on
+that handle. On a confirmed unsupported refusal, try `Seek(0, io.SeekEnd)`
+on the same handle if available. If seeking is absent or definitively
+unsupported, count bytes through EOF under `maxScanBytes`. Keep the
+original handle for the scan whenever possible.
 
-**`SizeWithPrivateCursor`** is for a caller holding a regular file that may have
-been renamed. The caller grants exclusive use of its cursor for this call and
+With no seeker or a known unchanged cursor, scan directly from offset
+zero. If a refused end seek leaves the cursor uncertain, try
+`Seek(0, io.SeekStart)` on the same handle. Require a successful reset
+to return zero. Only an effect-free unsupported reset with a live context
+permits one fresh open, after a clean close and before consuming any
+bytes. Open the original canonical path with `Read + RegularOnly` and
+scan directly. A rename can cause this scan to measure a replacement.
+Propagate other failures, including an incorrect reset offset, without
+reopening. Never combine bytes from different handles.
+
+Return `scanned=true` on success only for a count. Native size reports
+an observation of the live object. A count measures the sequence delivered
+during a scan. Check close in every case and return a zero result on error.
+Use `SizeWithPrivateCursor` when the measurement must stay on one object.
+
+**`SizeWithPrivateCursor`** stays on the borrowed handle even after rename.
+Never reopen by path. The caller grants exclusive use of its cursor and
 retains ownership of the handle. Try `Size` first. On a confirmed refusal, use a
-seeker on the same handle to save the current position, seek to end, and restore
-the saved position before returning. Once the position is saved, attempt
-restoration even on cancellation or a failed end seek. A restore error,
+seeker on the same handle to save the current position with
+`Seek(0, io.SeekCurrent)`, seek to end and restore the saved position
+before returning. Backends should preserve the cursor on failed seeks
+whenever possible. If the initial save fails, stop immediately and report
+that failure. The position may already be uncertain, even on an unsupported
+refusal with `EffectNone`. There is no saved offset to restore. Callers
+requiring an undisturbed cursor should use `Size` directly. Once the
+position is saved, attempt restoration even on cancellation or a failed
+end seek. A restore error,
 including a wrong returned offset, makes the call fail and the cursor position
 uncertain. Join it with any measurement error. No seeker leaves the original
 refusal in force. A path lookup or a destructive scan of a borrowed stream could
@@ -5050,9 +5781,10 @@ restrictions belong on creation or on a strict, checked update.
 `TryLockIfSupported`** each call their corresponding dispatcher once. Success
 gives `true, nil`. The individual operation’s own unsupported refusal on a live
 context gives `false, nil`. A denied, canceled, mixed or indeterminate operation
-returns an error. The file arguments are borrowed. An absent file method has no
-independent lifetime probe, so false supplies no evidence that the handle is
-still open. Directory preflight uses `CheckDirSync` and confirms only support
+returns an error. The file arguments are borrowed. An absent file extension
+returns an unsupported result without probing the handle. A false result
+therefore supplies no evidence that the file is still open.
+Directory preflight uses `CheckDirSync` and confirms only support
 observed at that instant. For a barrier use the original bound directory
 acquired before the covered changes. Ordinary close, upload acknowledgement and
 a barrier on a newly opened parent cannot stand in for it.
@@ -5079,9 +5811,17 @@ view. A partial or ambiguous mutation ends the call.
 | `OpenRegularSingleWriter` | Request the supplied valid flags with `RegularOnly` set. | On refusal, inspect the literal name under the guard. A regular file can be opened with the admission flag cleared. A vacant slot permits the requested regular-file creation. Preserve `Exclusive`, `Coherent`, security, access directions and no-follow lookup. Apply occupied-slot precedence and the core kind errors. If any actor can rebind the entry, use the strict open. |
 | `AppendFileSingleWriter` | Native regular-file append with the normal create settings. | Open the existing regular file without truncation. Position a private writable cursor at EOF with `Seek`, or use a private read/write cursor and drain it to exact EOF. Then write the payload once. An established vacant leaf can be created under the stated serialization and security. An open that already created a file contributes to the effect if positioning later fails. |
 | `WriteFileExclusiveSingleWriter` | Exclusive creation of a regular file at the literal slot. | Establish the parent, then check the literal name with `Lstat`. Every occupied entry, including a dangling link, gives `ErrExist`. Only confirmed leaf absence permits ordinary `Write + Create + RegularOnly` with the same security while the guard holds. |
-| `RenameNoReplaceSingleWriter` | `Move` with no replace and copying disabled. | Only after an unsupported rename, establish source and destination parents and confirm the literal destination is vacant. While both slots remain guarded, invoke `Move` with `Replace: true` and copying disabled. Cross-device, collision and permission errors stay terminal. An occupied alias remains a collision. |
+| `RenameNoReplaceSingleWriter` | `Move` with no replace and copying disabled. | On its own unsupported refusal, apply the identical-path rule below. For different paths establish both parents and confirm the literal destination is vacant. While both slots remain guarded invoke `Move` with `Replace: true` and copying disabled. Cross-device, collision and permission errors stay terminal. An occupied alias remains a collision. |
 | `ResizeFileSingleWriter` | Open the existing regular file for writing and call handle `Truncate(size)`. | For zero length, try an existing-only truncating open. For growth, prefer extending the same handle with explicit zeros. Shrink or unavailable in-place resize can use the bounded rewrite below. |
 | `ReplaceIfContentsMatchSingleWriter` | Compare the existing regular file’s bytes with `expected` while the caller holds the guard. | On an exact match, use `WriteFilePreferAtomic` to publish `data` to the same literal slot. Return `matched=false, nil` for an observed difference and `matched=true` if the comparison passed, including when publication later fails. |
+
+For `RenameNoReplaceSingleWriter` with byte-identical paths, skip the
+vacancy check after an eligible refusal. Under the guard, try `Move` with
+`Replace: true` and copying disabled on the same operands. Both policies
+require an authorized, existing movable source and give the same no-op
+on success. Let the backend check those conditions. Never infer success
+from path equality or `Lstat` alone. Propagate a second refusal. Different
+spellings, including hard-link aliases, still require vacancy.
 
 For append, prefer an existing-only open during positioning so a failed attempt
 does not create a name. If no seeker is available or an effect-free seek refuses
@@ -5117,7 +5857,9 @@ For conditional replacement, compare at most the expected length plus a one-byte
 probe. An early difference establishes mismatch after a clean close. Preserve a
 real read error received with compared bytes, a close error, and every
 permission or lookup error, including an absent source. Equality requires exact
-EOF. External serialization prevents a competing update between compare and
+EOF. On a match propagate the publication error. The `matched` result
+records the successful comparison regardless of the publication flag.
+External serialization prevents a competing update between compare and
 publish. This helper compares contents and carries no revision token or version
 history.
 
@@ -5130,10 +5872,12 @@ entries before I/O and reject invalid or duplicate raw names with
 `ErrInvalidOptions`. Return the new listing and the sorted union of names added,
 removed or observed with different reported fields. Compare kinds, known bits
 and known values, including the full principal triples by value and modification
-times by instant. Ignore field payloads marked unknown. A duplicate current name
+times by instant. Include `MountProtected` in the comparison. Ignore field
+payloads marked unknown. A duplicate current name
 from a changing directory gives `ErrConflict`. A read or close failure
-propagates. On error return nil slices so the caller can retain its last
-complete baseline. The caller chooses its polling interval and cancellation.
+propagates. Discard any partial `ReadDir` result and return nil slices on
+error so the caller can retain its last complete baseline. The caller
+chooses its polling interval and cancellation.
 Creation and deletion between polls can disappear entirely, metadata can stay
 unchanged across a content write, and a rename can look like removal plus
 addition. Consumers that need every event still require a qualified event

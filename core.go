@@ -11,7 +11,9 @@ import "context"
 //
 // A nil context, including a typed nil, gives ErrInvalidOptions. When
 // cancellation causes an operation to fail, the error matches ctx.Err()
-// through [errors.Is]. Classify reports the effect with a nil portable code.
+// through [errors.Is]. The returned error also preserves a cause supplied to
+// [context.WithCancelCause], including a non-comparable cause. Classify reports
+// the effect with a nil portable code.
 // Canceling an acquisition context after success leaves the returned handle
 // usable. Valid path operations on a closed view return ErrClosed.
 type FS interface {
@@ -19,23 +21,30 @@ type FS interface {
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
-	// @ ensures err == nil ==> f != nil && (opts.Read || opts.Write) && f.fileState(opts.Read, opts.Write)
+	// @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
 	// @ ensures err != nil ==> f == nil
 
-	// Open selects a file with the requested access. Create can add only the
+	// Open defaults to read-only access. Write alone selects write-only access.
+	// Set both Read and Write to request both. Create can add only the
 	// final component under an existing directory. Exclusive creation reserves
 	// the name atomically and returns ErrExist for any occupied slot. Otherwise
 	// a final directory gives ErrIsDir and a final symlink gives ErrSymlink.
-	// Non-append opens of regular files start at offset zero. Existing content
-	// is preserved at open unless Truncate is set.
-	// RegularOnly and Coherent require a regular file. If the backend cannot
-	// provide a requested guarantee, it returns ErrNotSupported before mutation.
+	// Regular-file cursors start at offset zero, even in append mode.
+	// Reads and writes share one cursor. After a nonempty append, the next
+	// read starts just past the appended bytes and can return [io.EOF].
+	// Open preserves content unless Truncate is set. With Truncate and Append,
+	// truncate once at open, then place every write at the current end.
+	// RegularOnly, Truncate and Coherent require a regular file. A native
+	// backend may briefly open a concurrently substituted special file.
+	// The open itself can have side effects, but the backend never returns,
+	// reads, writes or truncates that file. If a requested guarantee is
+	// unavailable, Open returns ErrNotSupported before creation or truncation.
 	Open(ctx context.Context, path Path, opts OpenOptions /*@ , ghost q perm @*/) (f File, err error)
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
 
-	// Lstat describes the named entry, including a final symlink.
+	// Lstat describes the entry, including a final link. Errors return zero Info.
 	Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) (Info, error)
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
@@ -104,25 +113,41 @@ type File interface {
 	Close( /*@ ghost read bool, ghost write bool @*/ ) error
 }
 
+// Go guarantees that make returns a non-nil slice even at length zero.
+// Gobra's slice model does not distinguish that case from a nil slice.
+//
+// @ ensures entries != nil && len(entries) == 0 && cap(entries) == 0
+// @ trusted
+func emptyEntries() (entries []Entry) { return make([]Entry, 0) }
+
 // Dir is an independently owned directory cursor. Serialize reads and close.
 type Dir interface {
 	// @ pred dirState(closed bool)
 
 	// @ requires dirState(closed)
 	// @ ensures dirState(closed) && entryBuffer(entries)
-	// @ ensures err == nil ==> 0 < len(entries) && len(entries) <= maxEntries
-	// @ ensures err != nil ==> len(entries) == 0
-	// @ ensures closed ==> err != nil
+	// @ ensures maxEntries <= 0 && err == nil ==> entries != nil
+	// @ ensures maxEntries > 0 && err == nil ==> 0 < len(entries) && len(entries) <= maxEntries
+	// @ ensures maxEntries > 0 && err != nil ==> len(entries) == 0
+	// @ ensures closed ==> err != nil && len(entries) == 0
 
-	// ReadDir returns 1 through maxEntries immediate children on success and
-	// exact [io.EOF] at the end of the directory. A nonpositive limit or a nil
-	// context, including a typed nil, gives ErrInvalidOptions and leaves the
-	// cursor in place.
-	// EOF, cancellation and other operational failures return no entries and
-	// repeat on subsequent valid reads until close. A cancellation error matches
-	// ctx.Err() through [errors.Is]. Valid reads after close return ErrClosed.
-	// The caller owns each returned batch and may keep it after later reads
-	// and close.
+	// ReadDir reads immediate children in cursor order. A positive maxEntries
+	// returns 1 through maxEntries entries on success, or no entries and an
+	// error. At the end it returns exact [io.EOF]. A short successful batch
+	// can be followed by more entries, including after cancellation.
+	//
+	// With maxEntries <= 0, ReadDir collects all remaining entries. Reaching
+	// the end succeeds with a non-nil slice, even when already exhausted. On
+	// failure it returns completed entries together with the error.
+	//
+	// A nil context, including a typed nil, gives ErrInvalidOptions without
+	// advancing. Cancellation errors match ctx.Err() through [errors.Is].
+	// Resume with a fresh context after the last entry returned. Cancellation
+	// is terminal only if the backend loses the next position. NewMemory and
+	// Linux OpenLocal always preserve it.
+	//
+	// Terminal failures repeat until close. Valid reads after close return
+	// ErrClosed. The caller owns returned entries across later reads and close.
 	ReadDir(ctx context.Context, maxEntries int /*@ , ghost closed bool @*/) (entries []Entry, err error)
 
 	// @ requires dirState(closed)

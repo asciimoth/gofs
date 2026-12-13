@@ -1,0 +1,4 @@
+package pathrs
+import "os"
+requires f != nil
+func Reopen(f *os.File, flags int) (*os.File, error)

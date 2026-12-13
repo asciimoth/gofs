@@ -1,18 +1,22 @@
 package gofs
 
 // OpenOptions specifies access, creation policy and guarantees at selection.
-// Set Read or Write. Exclusive requires Create. Append and Truncate each
-// require Write and are mutually exclusive. An explicit creation policy
-// requires Create.
+// The zero value opens for reading. Exclusive and an explicit creation policy
+// each require Create. Append and Truncate each require Write. Together they
+// truncate once at open and append each subsequent write.
 type OpenOptions struct {
-	Read, Write bool // Request these stream directions.
+	Read  bool // Request read access. Implied when Write is false.
+	Write bool // Request write access. Set both flags for read/write.
 
 	Create    bool // Create a regular file if the final name is vacant.
 	Exclusive bool // Require a vacant name at creation.
 	Truncate  bool // Empty an existing regular file on successful open.
 	Append    bool // Position each write at the current end of the file.
 
-	RegularOnly bool // Require a regular file.
+	// RegularOnly requires a regular file for all stream I/O. When false,
+	// backends may still refuse special files. See [FS.Open]
+	// for the race when another process substitutes a special file.
+	RegularOnly bool
 
 	// Coherent requires a regular file with live cross-handle visibility.
 	// Set it on each participating reader and writer. A read begun after a
@@ -27,6 +31,12 @@ type OpenOptions struct {
 	Security CreateSecurity
 }
 
+// @ decreases
+// @ pure
+func (o OpenOptions) readable() bool {
+	return o.Read || !o.Write
+}
+
 // @ requires ErrInvalidOptions != nil && isComparable(ErrInvalidOptions)
 // @ ensures (err == nil) == (validFlags(o) && validSecurity(o.Security))
 // @ ensures err != nil ==> err == ErrInvalidOptions
@@ -35,10 +45,8 @@ type OpenOptions struct {
 // policy.
 func (o OpenOptions) Validate() (err error) {
 	switch {
-	case !o.Read && !o.Write,
-		o.Exclusive && !o.Create,
+	case o.Exclusive && !o.Create,
 		(o.Truncate || o.Append) && !o.Write,
-		o.Truncate && o.Append,
 		!o.Create && !o.Security.Equal(CreateSecurity{}):
 		return ErrInvalidOptions
 	}

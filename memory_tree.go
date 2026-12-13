@@ -10,7 +10,9 @@ import (
 // NewMemory returns an independent, empty, volatile filesystem. File reads
 // see completed writes across handles. Directory cursors snapshot names and
 // metadata at open and enumerate by ascending raw name bytes. Modification
-// times and principal identities are unknown.
+// times and principal identities are unknown. OpenDir uses memory proportional
+// to the entire directory, even if the caller only reads one entry.
+// Retaining a partial batch keeps only that batch's entries alive.
 //
 // All views act as the same owner. The root directory has permissions 0700
 // and files default to 0600. Explicit permission bits apply to subsequent
@@ -51,7 +53,7 @@ type memoryNode struct {
 // @ ensures acc(&node.kind, 1/2) && acc(&node.mode, 1/2)
 // @ ensures node.kind == old(node.kind) && node.mode == old(node.mode)
 // @ ensures opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
-// @ ensures (err == nil) == (!opts.Exclusive && node.kind == KindFile && (!opts.Read || node.mode & 0400 != 0) && (!opts.Write || node.mode & 0200 != 0))
+// @ ensures (err == nil) == (!opts.Exclusive && node.kind == KindFile && (!opts.readable() || node.mode & 0400 != 0) && (!opts.Write || node.mode & 0200 != 0))
 // @ ensures err == nil ==> selected == node
 // @ ensures err != nil ==> selected == nil
 // @ ensures err == nil && opts.Truncate ==> len(node.data) == 0
@@ -66,7 +68,7 @@ func (node *memoryNode) openExisting(opts OpenOptions) (selected *memoryNode, er
 		return nil, ErrSymlink
 	case node.kind != KindFile:
 		return nil, ErrNotSupported
-	case opts.Read && node.mode&0400 == 0, opts.Write && node.mode&0200 == 0:
+	case opts.readable() && node.mode&0400 == 0, opts.Write && node.mode&0200 == 0:
 		return nil, ErrPermission
 	}
 	if opts.Truncate {

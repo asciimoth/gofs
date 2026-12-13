@@ -1,0 +1,37 @@
+package gofs
+
+// Stable inputs allow Classify to read an operation boundary's two public fields.
+// Foreign Unwrap methods provide the same access for the next link in the chain.
+pred readableBoundary(e error) {
+    typeOf(e) == type[*OpError] && e.(*OpError) != nil ==>
+        acc(&e.(*OpError).Code, 1/2) && acc(&e.(*OpError).Effect, 1/2)
+}
+
+// A nil code carries the boundary's effect without a reflection check.
+// For a non-nil code the reflection adapter may conservatively reject it.
+ghost
+requires e != nil ==> acc(&e.Code, _) && acc(&e.Effect, _)
+decreases
+pure func boundaryResult(e *OpError, code error, effect Effect) bool {
+    return e == nil || e.Effect > EffectApplied ? code == nil && effect == EffectUnknown :
+        e.Code == nil ? code == nil && effect == e.Effect :
+        code == nil ? effect == EffectUnknown :
+        isComparable(e.Code) && typeOf(code) == typeOf(e.Code) && effect == e.Effect
+}
+
+// Only dynamic interface detection is opaque. Allow either kind of wrapper
+// or neither. Unwrap results and the number of children are unconstrained.
+func errorWrappers(err error) (singleUnwrapper, multiUnwrapper)
+
+// The Go package initializes each core sentinel with a comparable pointer.
+ghost
+decreases
+pure func classifierSentinels() bool {
+    return isComparable(ErrInvalidPath) && isComparable(ErrInvalidName) && isComparable(ErrNameTooLong) && isComparable(ErrInvalidLink) &&
+        isComparable(ErrInvalidOptions) && isComparable(ErrNotExist) && isComparable(ErrExist) &&
+        isComparable(ErrNotDir) && isComparable(ErrIsDir) && isComparable(ErrNotEmpty) &&
+        isComparable(ErrNotSymlink) && isComparable(ErrSameFile) && isComparable(ErrSymlink) &&
+        isComparable(ErrSymlinkLoop) && isComparable(ErrEscape) && isComparable(ErrPermission) &&
+        isComparable(ErrNotSupported) && isComparable(ErrCrossDevice) && isComparable(ErrConflict) &&
+        isComparable(ErrLocked) && isComparable(ErrClosed)
+}

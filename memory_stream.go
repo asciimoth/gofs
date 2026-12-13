@@ -14,15 +14,15 @@ type memoryFile struct {
 //
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-// @ ensures err == nil ==> f != nil && (opts.Read || opts.Write) && f.fileState(opts.Read, opts.Write)
+// @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
 // @ ensures err != nil ==> f == nil
 func (v *memoryFS) Open(ctx context.Context, path Path, opts OpenOptions /*@ , ghost q perm @*/) (f File, err error) {
 	node, err := v.selectFile(ctx, path, opts) // @ with: q
 	if err != nil {
 		return nil, err
 	}
-	f = &memoryFile{node: node, readable: opts.Read, writable: opts.Write, appendMode: opts.Append}
-	// @ fold f.fileState(opts.Read, opts.Write)
+	f = &memoryFile{node: node, readable: opts.readable(), writable: opts.Write, appendMode: opts.Append}
+	// @ fold f.fileState(opts.readable(), opts.Write)
 	return f, nil
 }
 
@@ -32,9 +32,11 @@ func (v *memoryFS) Open(ctx context.Context, path Path, opts OpenOptions /*@ , g
 // @ requires f.fileState(read, write) && buffer(p)
 // @ ensures f.fileState(read, write) && buffer(p)
 // @ ensures 0 <= n && n <= len(p)
+// @ ensures (unfolding f.fileState(read, write) in f.node) == old(unfolding f.fileState(read, write) in f.node)
+// @ ensures (unfolding f.fileState(read, write) in f.appendMode) == old(unfolding f.fileState(read, write) in f.appendMode)
 // @ ensures !read ==> n == 0 && err != nil
-// @ ensures !read ==> (unfolding f.fileState(read, write) in f.offset) == old(unfolding f.fileState(read, write) in f.offset)
-// @ ensures !read ==> (unfolding buffer(p) in forall i int :: 0 <= i && i < len(p) ==> p[i] == old(unfolding buffer(p) in p[i]))
+// @ ensures (unfolding f.fileState(read, write) in f.offset) == old(unfolding f.fileState(read, write) in f.offset) + n
+// @ ensures unfolding buffer(p) in forall i int :: n <= i && i < len(p) ==> p[i] == old(unfolding buffer(p) in p[i])
 func (f *memoryFile) Read(p []byte /*@ , ghost read bool, ghost write bool @*/) (n int, err error) {
 	// @ unfold f.fileState(read, write)
 
@@ -58,8 +60,13 @@ func (f *memoryFile) Read(p []byte /*@ , ghost read bool, ghost write bool @*/) 
 // @ ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
 // @ ensures forall i int :: 0 <= i && i < len(p) ==> p[i] == old(p[i])
 // @ ensures 0 <= n && n <= len(p) && (n < len(p) ==> err != nil)
+// @ ensures (unfolding f.fileState(read, write) in f.node) == old(unfolding f.fileState(read, write) in f.node)
+// @ ensures (unfolding f.fileState(read, write) in f.appendMode) == old(unfolding f.fileState(read, write) in f.appendMode)
 // @ ensures !write ==> n == 0 && err != nil
-// @ ensures !write ==> (unfolding f.fileState(read, write) in f.offset) == old(unfolding f.fileState(read, write) in f.offset)
+// @ ensures err != nil ==> n == 0
+// @ ensures n == 0 || old(unfolding f.fileState(read, write) in !f.appendMode) ==>
+// @     (unfolding f.fileState(read, write) in f.offset) == old(unfolding f.fileState(read, write) in f.offset) + n
+// @ ensures old(unfolding f.fileState(read, write) in !f.appendMode && f.offset + len(p) > maxMemoryLen) ==> err != nil
 func (f *memoryFile) Write(p []byte /*@ , ghost q perm, ghost read bool, ghost write bool @*/) (n int, err error) {
 	// @ unfold f.fileState(read, write)
 

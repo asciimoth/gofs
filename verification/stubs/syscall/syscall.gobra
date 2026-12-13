@@ -1,0 +1,40 @@
+package syscall
+
+const PathMax = 4096
+
+type Errno uintptr
+
+pred (e Errno) ErrorMem()
+
+ghost
+requires e.ErrorMem()
+decreases
+pure func (e Errno) IsDuplicableMem() bool { return false }
+
+ghost
+preserves e.ErrorMem()
+decreases
+func (e Errno) Duplicate() {}
+
+preserves e.ErrorMem()
+decreases
+func (e Errno) Error() string
+
+(Errno) implements error {}
+
+var ENOENT Errno
+var ENOTDIR Errno
+var ELOOP Errno
+var EXDEV Errno
+var ENOSYS Errno
+var EINVAL Errno
+var EBADF Errno
+var EEXIST Errno
+var EAGAIN Errno
+var EISDIR Errno
+var EACCES Errno
+var EPERM Errno
+var EROFS Errno
+var ENAMETOOLONG Errno
+var EOPNOTSUPP Errno
+var ENXIO Errno

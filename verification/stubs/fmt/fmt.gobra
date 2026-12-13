@@ -1,0 +1,5 @@
+package fmt
+
+// The formatter passes one error to fmt.Sprint.
+decreases
+func Sprint(err error) string

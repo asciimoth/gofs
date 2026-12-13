@@ -1,5 +1,7 @@
 package gofs
 
+import "strings"
+
 ghost
 requires 0 <= start && start <= len(s)
 ensures 0 <= count && count <= len(s) - start
@@ -34,3 +36,33 @@ requires len(s) <= maxPathLen
 requires separatorCount(s, 0) > 0
 ensures index == firstSlash(s)
 func firstSeparator(s string) (index int)
+
+// The runtime may reject a slice whose element count fits in int. Model
+// both results of the make/recover boundary, including for a valid path.
+requires count > 0
+ensures err == nil ==> names != nil && len(names) == count && acc(names)
+ensures err != nil ==> names == nil
+func allocateNames(count int) (names []Name, err error)
+
+ghost
+requires 0 <= i && i <= len(names) && acc(names, 1/2)
+ensures size >= 0 && (i == len(names) ==> size == 0)
+decreases len(names)-i
+pure func joinTailBytes(names []Name, i integer) (size integer) {
+    return i == len(names) ? 0 : joinTailBytes(names, i+1) + 1 + len(names[i].component)
+}
+
+// The first n names in caller order. Root already supplies the first slash.
+ghost
+requires 0 <= n && n <= len(names) && acc(names, 1/2)
+ensures n > 0 ==> len(text) > 0
+decreases n
+pure func joinSpelling(base string, names []Name, n integer) (text string) {
+    return n == 0 ? base :
+        (n == 1 ? (base == "/" ? "/" : base + "/") : joinSpelling(base, names, n-1) + "/") + names[n-1].component
+}
+
+// The caller passes a fresh builder. A successful Grow reserves at least size bytes.
+requires acc(path) && *path == strings.Builder{} && size >= 0
+ensures ok ==> acc(path) && path.remaining == size && path.text == ""
+func reserveString(path *strings.Builder, size int) (ok bool)

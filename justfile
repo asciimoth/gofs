@@ -10,6 +10,11 @@ test *args:
 test-min:
     nix develop path:.#go122 --command just test
 
+# Exercise OpenLocal on fresh Linux mounts in a private mount namespace.
+[linux]
+test-mounts:
+    sh scripts/test-mounts.sh
+
 test-race:
     go test -race -count=1 ./...
 
@@ -33,7 +38,7 @@ coverage:
 govulncheck:
     govulncheck ./...
 
-# Verify value and memory contracts and reject the negative controls.
+# Verify value, memory and Linux contracts and reject the negative controls.
 verify:
     sh verification/check.sh
 

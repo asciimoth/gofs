@@ -2,3 +2,6 @@ package time
 
 // Timestamps are copied as opaque, comparable values.
 type Time struct { wall uint64; ext int64; location *int }
+
+func Unix(sec, nsec int64) Time
+func (t Time) Before(other Time) bool

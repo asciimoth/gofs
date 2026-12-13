@@ -58,6 +58,7 @@ func checkNameHelpers(t *testing.T, s string) {
 }
 
 func TestPathHelpers(t *testing.T) {
+	checkRelative(t, gofs.Path{}, gofs.Path{}, false, nil)
 	for _, s := range spellings {
 		checkPathHelpers(t, s, "/a")
 		checkPathHelpers(t, "/"+s, "/a")
@@ -70,8 +71,14 @@ func TestPathHelpers(t *testing.T) {
 	p, base := gofs.MustPath("/a/b/c"), gofs.MustPath("/a")
 	want := []gofs.Name{gofs.MustName("b"), gofs.MustName("c")}
 	checkRelative(t, p, base, true, want)
-	names, _ := p.RelativeTo(base)
-	saved, _ := p.RelativeTo(base)
+	names, _, err := p.RelativeTo(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _, err := p.RelativeTo(base)
+	if err != nil {
+		t.Fatal(err)
+	}
 	names[0] = gofs.Name{}
 	if !slices.Equal(saved, want) {
 		t.Fatalf("mutating one RelativeTo result changed the other to %q", saved)
@@ -146,8 +153,8 @@ func checkPathHelpers(t *testing.T, s, base string) {
 		t.Fatal("unexpected prefix match for zero path")
 	}
 	if parseErr != nil {
-		if p.Components() != nil {
-			t.Fatal("zero path has components")
+		if names, err := p.Components(); names != nil || !errors.Is(err, gofs.ErrInvalidPath) {
+			t.Fatalf("zero path components = %v, %v", names, err)
 		}
 		joined, err := p.Join()
 		checkJoinError(t, joined, err, gofs.ErrInvalidPath)
@@ -165,7 +172,10 @@ func checkPathHelpers(t *testing.T, s, base string) {
 	if s != "/" {
 		parts = strings.Split(s[1:], "/")
 	}
-	components := p.Components()
+	components, err := p.Components()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(components) != len(parts) || len(parts) == 0 && components != nil {
 		t.Fatalf("Components(%q) = %q, want %q", s, components, parts)
 	}
@@ -212,7 +222,10 @@ func checkPathHelpers(t *testing.T, s, base string) {
 	}
 
 	if len(components) != 0 {
-		saved := p.Components()
+		saved, err := p.Components()
+		if err != nil {
+			t.Fatal(err)
+		}
 		components[0] = zeroName
 		if saved[0].String() != parts[0] {
 			t.Fatal("mutating one Components result changed the other")
@@ -230,7 +243,16 @@ func checkJoinError(t *testing.T, p gofs.Path, err, want error) {
 
 func checkRelative(t *testing.T, p, base gofs.Path, wantMatch bool, want []gofs.Name) {
 	t.Helper()
-	names, match := p.RelativeTo(base)
+	names, match, err := p.RelativeTo(base)
+	if !p.IsValid() || !base.IsValid() {
+		if names != nil || match || !errors.Is(err, gofs.ErrInvalidPath) {
+			t.Fatalf("RelativeTo(%q, %q) = %v, %v, %v", p, base, names, match, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	if p.HasPrefix(base) != wantMatch || match != wantMatch || !slices.Equal(names, want) ||
 		len(want) == 0 && names != nil {
 		t.Fatalf("RelativeTo(%q, %q) = (%q, %v), want (%q, %v)", p, base, names, match, want, wantMatch)

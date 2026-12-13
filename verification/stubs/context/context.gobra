@@ -1,5 +1,11 @@
 package context
 
+type Signal = <-chan struct{}
+
 type Context interface {
+    Done() Signal
     Err() error
 }
+
+requires ctx != nil
+func Cause(ctx Context) error

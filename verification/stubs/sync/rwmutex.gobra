@@ -1,3 +1,42 @@
 package sync
 // Only the pointer identity is used in the checked stream methods.
 type RWMutex struct { state int }
+type Mutex struct { state int }
+
+// Initializing a zero mutex transfers the protected location to the lock.
+// A borrower can take it out only between a matched Lock and Unlock.
+pred (m *Mutex) LockP(inv pred())
+pred (m *Mutex) UnlockP(inv pred())
+
+ghost
+requires acc(m) && *m == Mutex{} && inv()
+ensures m.LockP(inv)
+decreases
+func (m *Mutex) SetInv(ghost inv pred())
+
+requires 0 < q && q <= 1 && acc(m.LockP(inv), q)
+ensures acc(m.LockP(inv), q) && m.UnlockP(inv) && inv()
+func (m *Mutex) Lock(ghost inv pred(), ghost q perm)
+
+requires m.UnlockP(inv) && inv()
+func (m *Mutex) Unlock(ghost inv pred())
+
+// All handles for a node share the same lock invariant. Each concurrent
+// reader receives its own positive fraction, returned by the matching unlock.
+pred (m *RWMutex) LockP(inv pred())
+pred (m *RWMutex) UnlockP(inv pred())
+pred (m *RWMutex) RUnlockP(inv pred(), readPerm perm)
+
+preserves acc(m.LockP(inv), _)
+ensures m.UnlockP(inv) && inv()
+func (m *RWMutex) Lock(ghost inv pred())
+
+requires m.UnlockP(inv) && inv()
+func (m *RWMutex) Unlock(ghost inv pred())
+
+preserves acc(m.LockP(inv), _)
+ensures 0 < readPerm && readPerm < 1 && m.RUnlockP(inv, readPerm) && acc(inv(), readPerm)
+func (m *RWMutex) RLock(ghost inv pred()) (ghost readPerm perm)
+
+requires 0 < readPerm && readPerm < 1 && m.RUnlockP(inv, readPerm) && acc(inv(), readPerm)
+func (m *RWMutex) RUnlock(ghost inv pred(), ghost readPerm perm)

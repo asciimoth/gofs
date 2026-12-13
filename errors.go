@@ -2,18 +2,18 @@ package gofs
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"reflect"
-	"strings"
 )
 
 // Portable codes identify conditions established at an operation boundary.
 var (
 	// ErrInvalidPath reports an invalid virtual path.
-	ErrInvalidPath = errors.New("invalid path")
+	ErrInvalidPath = errors.New(invalidPathText)
 	// ErrInvalidName reports an invalid or unrepresentable component.
-	ErrInvalidName = errors.New("invalid name")
+	ErrInvalidName = errors.New(invalidNameText)
+	// ErrNameTooLong reports a backend length limit on a component or path.
+	ErrNameTooLong = errors.New("name too long")
 	// ErrInvalidLink reports a forbidden or unrepresentable link target.
 	ErrInvalidLink = errors.New("invalid link target")
 	// ErrInvalidOptions reports a malformed operation argument.
@@ -52,109 +52,52 @@ var (
 	ErrClosed = fs.ErrClosed
 )
 
-// Effect describes what a failed operation changed on its public target.
-type Effect uint8
-
-const (
-	EffectUnknown Effect = iota // The outcome on the target remains uncertain.
-	EffectNone                  // The operation made no change to the target.
-	EffectPartial               // Some requested changes are confirmed and others did not occur.
-	EffectApplied               // The requested change occurred before failure.
-)
-
-// OpError describes a failed public operation. Code is nil or a documented
-// sentinel safe to compare by value that describes the whole call. Err
-// retains the underlying cause, which can be a join of multiple errors.
-type OpError struct {
-	Op, Stage     string // Public operation and failing step.
-	Path, NewPath Path   // Operands in caller order.
-	Component     Path   // Failing virtual prefix, if known.
-	Code          error
-	Effect        Effect
-	Err           error
+// Gobra does not model structural interface cases in a Go type switch.
+func errorWrappers(err error) (singleUnwrapper, multiUnwrapper) {
+	switch e := err.(type) {
+	case singleUnwrapper:
+		return e, nil
+	case multiUnwrapper:
+		return nil, e
+	default:
+		return nil, nil
+	}
 }
 
-// Error formats the operation, virtual operands and available failure details.
-func (e *OpError) Error() string {
-	if e == nil {
-		return "<nil *gofs.OpError>"
+func comparableError(err error) bool {
+	return err != nil && comparableValue(reflect.ValueOf(err))
+}
+
+// Check the type even for an empty array: it can have a non-comparable
+// element type without containing any non-comparable values to inspect.
+// Interface fields need the same check on their dynamic values.
+func comparableValue(v reflect.Value) bool {
+	if !v.Type().Comparable() {
+		return false
 	}
-	var parts []string
-	if e.Op != "" {
-		parts = append(parts, e.Op)
-	}
-	for _, p := range []Path{e.Path, e.NewPath} {
-		if p.IsValid() {
-			parts = append(parts, p.Display())
+	switch v.Kind() {
+	case reflect.Interface:
+		return v.IsNil() || comparableValue(v.Elem())
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !comparableValue(v.Field(i)) {
+				return false
+			}
+		}
+	case reflect.Array:
+		// A comparable zero-sized element cannot contain an interface
+		// value. Even a very long array then needs no element checks.
+		if v.Type().Elem().Size() == 0 {
+			return true
+		}
+		switch v.Type().Elem().Kind() {
+		case reflect.Interface, reflect.Struct, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				if !comparableValue(v.Index(i)) {
+					return false
+				}
+			}
 		}
 	}
-	if e.Component.IsValid() {
-		parts = append(parts, "at "+e.Component.Display())
-	}
-	if e.Stage != "" {
-		parts = append(parts, e.Stage)
-	}
-	if e.Code != nil {
-		parts = append(parts, fmt.Sprint(e.Code))
-	}
-	if e.Err != nil && !e.Is(e.Err) {
-		parts = append(parts, fmt.Sprint(e.Err))
-	}
-	if len(parts) == 0 {
-		return "filesystem operation failed"
-	}
-	return strings.Join(parts, ": ")
-}
-
-// Is matches the explicit code by identity. [errors.Is] also explores the cause.
-func (e *OpError) Is(target error) bool {
-	return e != nil && e.Code != nil && target != nil &&
-		reflect.ValueOf(e.Code).Comparable() && reflect.ValueOf(target).Comparable() &&
-		e.Code == target
-}
-
-// Unwrap returns the original cause for use with [errors.Is] and [errors.As].
-func (e *OpError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Err
-}
-
-// Classify follows single-cause wrappers and one-child joins. The first
-// OpError determines the result. A core sentinel reached through that chain
-// yields its code and EffectNone. A join with multiple children needs an
-// enclosing OpError to classify the call. A nil input, an unrecognized leaf,
-// or an OpError with an uncomparable code or invalid effect yields
-// (nil, EffectUnknown).
-// Unwrap methods along the chain must be safe to call and form a finite,
-// stable chain.
-func Classify(err error) (code error, effect Effect) {
-	for err != nil {
-		switch e := err.(type) {
-		case *OpError:
-			if e == nil || e.Effect > EffectApplied || (e.Code != nil && !reflect.ValueOf(e.Code).Comparable()) {
-				return nil, EffectUnknown
-			}
-			return e.Code, e.Effect
-		case interface{ Unwrap() error }:
-			err = e.Unwrap()
-		case interface{ Unwrap() []error }:
-			causes := e.Unwrap()
-			if len(causes) != 1 {
-				return nil, EffectUnknown
-			}
-			err = causes[0]
-		default:
-			switch err {
-			case ErrInvalidPath, ErrInvalidName, ErrInvalidLink, ErrInvalidOptions,
-				ErrNotExist, ErrExist, ErrNotDir, ErrIsDir, ErrNotEmpty, ErrNotSymlink,
-				ErrSameFile, ErrSymlink, ErrSymlinkLoop, ErrEscape, ErrPermission,
-				ErrNotSupported, ErrCrossDevice, ErrConflict, ErrLocked, ErrClosed:
-				return err, EffectNone
-			}
-			return nil, EffectUnknown
-		}
-	}
-	return nil, EffectUnknown
+	return true
 }

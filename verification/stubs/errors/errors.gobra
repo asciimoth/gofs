@@ -1,0 +1,17 @@
+package errors
+
+import "os"
+
+// Every verified call passes exactly two errors.
+ensures (err == nil) == (a == nil && b == nil)
+func Join(a, b error) (err error)
+
+// The only As target is a pointer to a *os.PathError variable. A custom As
+// method may report success while leaving the matched pointer nil.
+requires target != nil && acc(target)
+ensures acc(target)
+ensures ok && *target != nil ==> acc(*target, 1/2)
+func As(err error, target **os.PathError) (ok bool)
+
+ensures err != nil
+func New(text string) (err error)

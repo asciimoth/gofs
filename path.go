@@ -1,5 +1,7 @@
 package gofs
 
+import "strings"
+
 // Name is one nonempty virtual path component. It is comparable by its exact
 // bytes and may contain invalid UTF-8. Its zero value is invalid.
 type Name struct{ component string }
@@ -139,7 +141,7 @@ func (p Path) joinPrefix() (prefix string) {
 }
 
 // @ requires len(p.value) <= maxPathLen && len(name.component) <= maxPathLen
-// @ ensures (err == nil) == (len(p.value) != 0 && name.component != "" &&
+// @ ensures err == nil ==> (len(p.value) != 0 && name.component != "" &&
 // @     (p.value == "/" ? 0 : len(p.value)) + 1 + len(name.component) <= maxPathLen)
 // @ ensures err != nil ==> child.value == ""
 // @ ensures len(child.value) <= maxPathLen
@@ -147,8 +149,8 @@ func (p Path) joinPrefix() (prefix string) {
 // @ ensures err == nil && p.value != "/" ==> child.value == p.value + "/" + name.component
 
 // Child appends one name, preserving its exact bytes. It returns a zero path
-// and an error matching ErrInvalidPath for a zero receiver or a result too
-// long for a Go string, or ErrInvalidName for a zero name on a valid receiver.
+// and an error matching ErrInvalidPath for a zero receiver or an unallocatable
+// result, or ErrInvalidName for a zero name on a valid receiver.
 func (p Path) Child(name Name) (child Path, err error) {
 	if !p.IsValid() {
 		return Path{}, invalidPath(p.value)
@@ -157,13 +159,18 @@ func (p Path) Child(name Name) (child Path, err error) {
 		return Path{}, invalidName(name.component)
 	}
 	prefix := p.joinPrefix()
-	if appendedLen(len(prefix), len(name.component)) < 0 {
+	size := appendedLen(len(prefix), len(name.component))
+	if size < 0 {
 		return Path{}, pathTooLong()
 	}
-	if prefix == "" {
-		return Path{"/" + name.component}, nil
+	var path strings.Builder // @ addressable: path
+	if !reserveString(&path, size) {
+		return Path{}, pathTooLong()
 	}
-	return Path{prefix + "/" + name.component}, nil
+	path.WriteString(prefix)
+	path.WriteByte('/')
+	path.WriteString(name.component)
+	return Path{path.String()}, nil
 }
 
 // @ ghost
@@ -193,17 +200,23 @@ func (p Path) HasPrefix(prefix Path) (found bool) {
 }
 
 // @ requires len(p.value) <= maxPathLen
-// @ ensures (names == nil) == (len(p.value) == 0 || p.value == "/")
+// @ ensures err != nil ==> names == nil && p.value != "/"
+// @ ensures len(p.value) == 0 ==> err != nil
+// @ ensures err == nil ==> (names == nil) == (p.value == "/")
 // @ ensures names != nil ==> len(names) == separatorCount(p.value[1:], 0) + 1
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> acc(&names[i])
 // @ ensures names != nil ==> forall i int :: { &names[i] } 0 <= i && i < len(names) ==>
 // @     names[i].component == componentSpellings(p.value[1:])[i]
 
 // Components returns the names in p from root toward the leaf. Each call
-// returns an independent slice. Root and the zero path return nil.
-func (p Path) Components() (names []Name) {
-	if !p.IsValid() || p.IsRoot() {
-		return nil
+// returns an independent slice. Root returns nil, nil. A zero path or an
+// unallocatable slice gives a nil slice and an error matching ErrInvalidPath.
+func (p Path) Components() (names []Name, err error) {
+	if !p.IsValid() {
+		return nil, invalidPath(p.value)
+	}
+	if p.IsRoot() {
+		return names, err
 	}
 	return splitNames(p.value[1:])
 }
@@ -211,13 +224,16 @@ func (p Path) Components() (names []Name) {
 // splitNames splits a slash-separated list without an initial slash.
 //
 // @ requires len(s) < maxPathLen
-// @ ensures names != nil
-// @ ensures len(names) == separatorCount(s, 0) + 1
+// @ ensures (err != nil) == (names == nil)
+// @ ensures err == nil ==> len(names) == separatorCount(s, 0) + 1
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> acc(&names[i])
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> names[i].component == componentSpellings(s)[i]
-func splitNames(s string) (names []Name) {
+func splitNames(s string) (names []Name, err error) {
 	count := countSeparators(s)
-	names = make([]Name, count+1)
+	names, err = allocateNames(count + 1)
+	if err != nil {
+		return nil, err
+	}
 	rest := s
 	// @ ghost parsed := seq[string]{}
 	// @ invariant 0 <= i && i <= count && len(names) == count+1
@@ -233,12 +249,14 @@ func splitNames(s string) (names []Name) {
 		rest = rest[end+1:]
 	}
 	names[count] = Name{rest}
-	return names
+	return names, nil
 }
 
 // @ requires len(p.value) <= maxPathLen && len(base.value) <= maxPathLen
 // @ ensures ok == componentPrefix(p.value, base.value)
-// @ ensures (names == nil) == (!ok || p == base)
+// @ ensures (names == nil) == (!ok || p == base || err != nil)
+// @ ensures len(p.value) == 0 || len(base.value) == 0 ==> err != nil
+// @ ensures err != nil && len(p.value) != 0 && len(base.value) != 0 ==> ok && p != base
 // @ ensures names != nil && base.value == "/" ==> len(names) == separatorCount(p.value[1:], 0) + 1
 // @ ensures names != nil && base.value != "/" ==> len(names) == separatorCount(p.value[len(base.value)+1:], 0) + 1
 // @ ensures forall i int :: { &names[i] } 0 <= i && i < len(names) ==> acc(&names[i])
@@ -248,19 +266,27 @@ func splitNames(s string) (names []Name) {
 // @     names[i].component == componentSpellings(p.value[len(base.value)+1:])[i]
 
 // RelativeTo returns an independent slice of names to append to base to
-// obtain p. Equal valid paths yield nil, true. For a zero operand or a
-// base that does not match a whole-component prefix, it returns nil, false.
-func (p Path) RelativeTo(base Path) (names []Name, ok bool) {
+// obtain p. Equal valid paths yield nil, true, nil. A zero operand yields
+// nil, false and an error matching ErrInvalidPath. A prefix mismatch between
+// valid paths yields nil, false, nil. If the matched suffix exceeds
+// the runtime slice allocation limit, it returns nil, true and an error
+// matching ErrInvalidPath.
+func (p Path) RelativeTo(base Path) (names []Name, ok bool, err error) {
+	if !p.IsValid() || !base.IsValid() {
+		return nil, false, invalidPath("")
+	}
 	if !p.HasPrefix(base) {
-		return nil, false
+		return names, false, err
 	}
 	if p == base {
-		return nil, true
+		return names, true, err
 	}
 	if base.IsRoot() {
-		return p.Components(), true
+		names, err = p.Components()
+	} else {
+		names, err = splitNames(p.value[len(base.value)+1:])
 	}
-	return splitNames(p.value[len(base.value)+1:]), true
+	return names, true, err
 }
 
 // @ requires len(n.component) <= maxPathLen
@@ -287,4 +313,18 @@ func (n Name) SplitExt() (stem, ext string) {
 func (n Name) Ext() (ext string) {
 	_, ext = n.SplitExt()
 	return ext
+}
+
+// These strings also initialize the parser sentinels wrapped by fmt.Errorf.
+const invalidNameText = "invalid name"
+const invalidPathText = "invalid path"
+
+// @ ensures err != nil
+func invalidName(s string) (err error) {
+	return wrapInvalidOperand(ErrInvalidName, quoteDiagnostic(s, len(invalidNameText)+len(diagnosticSeparator)))
+}
+
+// @ ensures err != nil
+func invalidPath(s string) (err error) {
+	return wrapInvalidOperand(ErrInvalidPath, quoteDiagnostic(s, len(invalidPathText)+len(diagnosticSeparator)))
 }

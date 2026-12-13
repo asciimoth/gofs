@@ -1,0 +1,12 @@
+package utf8
+
+ghost
+requires len(s) > 0
+ensures 0 < w && w <= 4 && w <= len(s)
+decreases
+pure func FirstWidth(s string) (w int)
+
+requires len(s) > 0
+ensures w == FirstWidth(s)
+decreases
+func DecodeRuneInString(s string) (r rune, w int)

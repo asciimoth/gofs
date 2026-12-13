@@ -1,0 +1,1236 @@
+package gofs
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
+	"golang.org/x/sys/unix"
+)
+
+func expectLinuxFailure(t *testing.T, err, errorCode, errorCause error, effect Effect) {
+	t.Helper()
+	code, got := Classify(err)
+	if err == nil || code != errorCode || got != effect || errorCause != nil && !errors.Is(err, errorCause) {
+		t.Fatalf("got %v classified (%v,%v), want (%v,%v) with cause %v", err, code, got, errorCode, effect, errorCause)
+	}
+}
+
+func TestLocalCancellationWhileWaitingForView(t *testing.T) {
+	view, err := OpenLocal(t.TempDir(), LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	v := view.(*localFS)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	observed := &signalContext{Context: ctx, observed: make(chan struct{})}
+	result := make(chan error, 1)
+	v.mu.Lock()
+	go func() {
+		_, err := v.Lstat(observed, Root())
+		result <- err
+	}()
+	cause := errors.New("canceled before retaining the view")
+	select {
+	case <-observed.observed:
+		cancel(cause)
+	case <-time.After(5 * time.Second):
+		v.mu.Unlock()
+		t.Fatal("Lstat did not consult the context before waiting for the view")
+	}
+	v.mu.Unlock()
+	err = <-result
+	expectLinuxFailure(t, err, nil, context.Canceled, EffectNone)
+	if !errors.Is(err, cause) {
+		t.Fatal(err)
+	}
+}
+
+func TestLinuxOpenOperandBounds(t *testing.T) {
+	root, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{linuxRelative(Path{}), ErrInvalidPath},
+		{strings.Repeat("a", unix.PathMax), syscall.ENAMETOOLONG},
+	} {
+		fd, err := linuxOpenat2(root, tc.name, linuxPath, 0)
+		if fd != nil || err != tc.want {
+			t.Fatalf("open operand of length %d = (%v, %v), want (nil, %v)", len(tc.name), fd, err, tc.want)
+		}
+	}
+}
+
+func TestLinuxStreamDiagnosticQuotesOperand(t *testing.T) {
+	host := t.TempDir()
+	const name = "line\nraw\xff"
+	if err := os.WriteFile(host+"/"+name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	// Read on a metadata descriptor deterministically produces a PathError.
+	fd, err := linuxOpenat2(root, name, linuxLstatFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := MustPath("/" + name)
+	f := localFile{file: fd, path: p, read: true}
+	defer f.Close()
+	_, err = f.Read(make([]byte, 1))
+	expectLinuxFailure(t, err, nil, syscall.EBADF, EffectNone)
+	var native *os.PathError
+	if !errors.As(err, &native) || !strings.Contains(err.Error(), strconv.Quote(p.String())) || strings.Contains(err.Error(), name) {
+		t.Fatalf("expected quoted operand and native cause, got %q", err)
+	}
+}
+
+func TestLinuxProbeFailures(t *testing.T) {
+	for _, tc := range []struct {
+		errno syscall.Errno
+		code  error
+	}{
+		{syscall.ENOSYS, ErrNotSupported}, {syscall.EINVAL, ErrNotSupported}, {syscall.EACCES, ErrPermission},
+		{syscall.EIO, nil}, {syscall.ENOENT, nil}, {syscall.EXDEV, nil},
+	} {
+		count := 0
+		fd, err := bindLocal(Root(), func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+			count++
+			if name != "." || flags != linuxPath|syscall.O_DIRECTORY || mode != 0 {
+				t.Fatal(name, flags, mode)
+			}
+			return nil, tc.errno
+		})
+		if fd != nil || count != 1 {
+			t.Fatal(fd, count)
+		}
+		expectLinuxFailure(t, err, tc.code, tc.errno, EffectNone)
+	}
+}
+
+// A failed descriptor handoff must never publish a view backed by a nil file.
+func TestLinuxBindMissingDescriptor(t *testing.T) {
+	fd, err := bindLocal(Root(), func(*os.File, string, uint64, uint32) (*os.File, error) {
+		return nil, nil
+	})
+	if fd != nil || !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("bindLocal returned (%v, %v), want nil and EBADF", fd, err)
+	}
+}
+
+func TestLinuxBindFailedDescriptor(t *testing.T) {
+	probe, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = probe.Close() })
+	fd, err := bindLocal(Root(), func(*os.File, string, uint64, uint32) (*os.File, error) {
+		return probe, syscall.EIO
+	})
+	if fd != nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("bindLocal returned (%v, %v), want nil and EIO", fd, err)
+	}
+	if probe.Fd() != ^uintptr(0) {
+		t.Fatal("failed handoff left the probe descriptor open")
+	}
+}
+
+func TestLinuxBindReleasesProbeBeforeLookup(t *testing.T) {
+	host := t.TempDir()
+	var probe *os.File
+	fd, err := bindLocal(MustPath(host), func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+		if name == "." {
+			var err error
+			probe, err = linuxOpenat2(dir, name, flags, mode)
+			return probe, err
+		}
+		if probe == nil || probe.Fd() != ^uintptr(0) {
+			t.Fatalf("probe must be released before selecting %q", name)
+		}
+		return linuxOpenat2(dir, name, flags, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	info, err := fd.Stat()
+	if err != nil || !info.IsDir() {
+		t.Fatal(info, err)
+	}
+}
+
+func TestLinuxFailureCodes(t *testing.T) {
+	for _, tc := range []struct{ cause, code error }{
+		{syscall.EXDEV, ErrEscape}, {syscall.EROFS, ErrPermission}, {syscall.ENAMETOOLONG, ErrNameTooLong},
+		{syscall.ENOENT, ErrNotExist}, {syscall.EEXIST, nil}, {syscall.ENOTDIR, ErrNotDir},
+		{syscall.EISDIR, nil}, {syscall.ELOOP, ErrSymlink}, {syscall.EBADF, nil},
+	} {
+		expectLinuxFailure(t, linuxLookupFailure("Open", Root(), "lookup", tc.cause), tc.code, tc.cause, EffectNone)
+	}
+	for _, err := range []error{syscall.EXDEV, syscall.ELOOP, syscall.ENOENT, syscall.EEXIST, syscall.ENOTDIR, syscall.EISDIR, syscall.ENAMETOOLONG} {
+		cause := &os.PathError{Op: "read", Path: "entry", Err: err}
+		expectLinuxFailure(t, linuxFailure("Read", Root(), "read", cause, EffectNone), nil, err, EffectNone)
+	}
+}
+
+func TestLinuxComponentLengthRefusal(t *testing.T) {
+	// Simulate a backend component limit independent of the full path limit.
+	open := func(_ *os.File, name string, _ uint64, _ uint32) (*os.File, error) {
+		if name == "." {
+			return nil, linuxWrongType()
+		}
+		return nil, syscall.ENAMETOOLONG
+	}
+	for _, opts := range []OpenOptions{{}, {Create: true, Exclusive: true}} {
+		root, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := openLocalStream(context.Background(), root, MustPath("/long"), opts, open, pathrs.Reopen)
+		if f != nil {
+			f.Close()
+			t.Fatal("length refusal returned a file")
+		}
+		expectLinuxFailure(t, err, ErrNameTooLong, syscall.ENAMETOOLONG, EffectNone)
+	}
+}
+
+func TestLinuxOpenKeepsConfirmationFailure(t *testing.T) {
+	for _, confirmErr := range []syscall.Errno{syscall.ENOENT, syscall.EIO} {
+		t.Run(confirmErr.Error(), func(t *testing.T) {
+			root, err := os.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+				switch {
+				case name == ".":
+					return nil, linuxWrongType()
+				case flags&linuxRegular != 0:
+					return nil, syscall.ENOTDIR
+				case flags&linuxPath != 0:
+					return nil, confirmErr
+				default:
+					t.Fatal("unexpected insertion after conflicting observations")
+					return nil, nil
+				}
+			}
+			f, err := openLocalStream(context.Background(), root, MustPath("/file"),
+				OpenOptions{Read: true, Create: true}, open, pathrs.Reopen)
+			if f != nil {
+				t.Fatal(f)
+			}
+			expectLinuxFailure(t, err, nil, syscall.ENOTDIR, EffectNone)
+			if !errors.Is(err, confirmErr) {
+				t.Fatalf("missing confirmation error %v in %v", confirmErr, err)
+			}
+		})
+	}
+}
+
+func TestLinuxOpenConfirmsEntryKind(t *testing.T) {
+	host := t.TempDir()
+	if err := os.Mkdir(host+"/dir", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir", host+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(host+"/fifo", 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Another process can replace the entry between the stream failure
+	// and the literal lookup. Only a compatible observation confirms it.
+	for _, tc := range []struct {
+		name  string
+		cause syscall.Errno
+		want  error
+	}{
+		{"dir", syscall.EISDIR, ErrIsDir},
+		{"link", syscall.ELOOP, ErrSymlink},
+		{"fifo", linuxWrongType(), ErrNotSupported},
+		{"dir", syscall.ENOENT, nil},
+		{"link", syscall.EISDIR, nil},
+		{"fifo", syscall.ELOOP, nil},
+		{"fifo", syscall.EXDEV, nil},
+	} {
+		t.Run(tc.name+"/"+tc.cause.Error(), func(t *testing.T) {
+			root, err := os.Open(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+				switch {
+				case name == ".":
+					return nil, linuxWrongType()
+				case flags&linuxRegular != 0:
+					return nil, tc.cause
+				case flags == linuxLstatFlags:
+					return linuxOpenat2(dir, name, flags, mode)
+				default:
+					t.Fatal("unexpected stream open or insertion")
+					return nil, nil
+				}
+			}
+			opts := OpenOptions{Write: true, Create: true, Truncate: true}
+			f, err := openLocalStream(context.Background(), root, MustPath("/"+tc.name), opts, open, pathrs.Reopen)
+			if f != nil {
+				f.Close()
+				t.Fatal("failed open returned a handle")
+			}
+			expectLinuxFailure(t, err, tc.want, tc.cause, EffectNone)
+		})
+	}
+}
+
+func TestLinuxDirectoryOpenFailure(t *testing.T) {
+	host := t.TempDir()
+	if err := os.Mkdir(host+"/present", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path  string
+		cause syscall.Errno
+		want  error
+	}{
+		{"/present", syscall.ENOENT, nil},
+		{"/present", syscall.ENOTDIR, nil},
+		{"/present", syscall.ELOOP, nil},
+		{"/present", syscall.EXDEV, nil},
+		{"/absent", syscall.ENOENT, ErrNotExist},
+		{"/absent", syscall.ELOOP, nil},
+	} {
+		root, err := os.Open(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := MustPath(tc.path)
+		f, err := openLocalDirectory(root, p, func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+			if flags&linuxPath == 0 {
+				return nil, tc.cause
+			}
+			return linuxOpenat2(dir, name, flags, mode)
+		})
+		if f != nil {
+			t.Fatalf("OpenDir(%q) returned a descriptor after %v", p, tc.cause)
+		}
+		expectLinuxFailure(t, err, tc.want, tc.cause, EffectNone)
+		if tc.path == "/absent" && !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("OpenDir(%q) lost the lookup error: %v", p, err)
+		}
+	}
+}
+
+// Exercise the actual Open control flow with deterministic syscall outcomes.
+// In particular a metadata failure must never authorize a creating syscall.
+func FuzzLinuxOpenFailures(f *testing.F) {
+	lateLookupErrors := []syscall.Errno{syscall.ENOENT, syscall.ENOTDIR, syscall.EISDIR, syscall.ELOOP, syscall.EXDEV, syscall.EEXIST}
+	const lateLookupStart = 12
+	scenarios := lateLookupStart + len(lateLookupErrors)
+	for i := range scenarios {
+		f.Add(uint8(i), false)
+		if i > lateLookupStart {
+			f.Add(uint8(i), true)
+		}
+	}
+	f.Fuzz(func(t *testing.T, input uint8, vanished bool) {
+		scenario := int(input) % scenarios
+		host := t.TempDir()
+		if err := os.WriteFile(host+"/file", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.Open(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var selections, inserts int
+		open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+			if flags&syscall.O_CREAT != 0 {
+				inserts++
+				switch scenario {
+				case 0:
+					return nil, syscall.EEXIST
+				case 1:
+					return nil, syscall.EAGAIN
+				case 2:
+					return nil, syscall.EIO
+				case 3:
+					return nil, syscall.EROFS
+				}
+				t.Fatalf("unexpected insertion in scenario %d", scenario)
+			}
+			if name == "." && flags&linuxRegular != 0 {
+				switch scenario {
+				case 6, 9:
+					return nil, syscall.EINVAL
+				case 8:
+					return os.Open(host) // Linux 5.6 silently ignores the flag
+				default:
+					return nil, linuxWrongType()
+				}
+			}
+			if flags&syscall.O_NONBLOCK != 0 {
+				if scenario != 6 {
+					t.Fatal("unexpected fallback")
+				}
+				return nil, syscall.ENOENT // The following literal lookup still finds the entry.
+			}
+			if flags&linuxRegular != 0 && name == "file" {
+				selections++
+				if scenario >= lateLookupStart {
+					return nil, lateLookupErrors[scenario-lateLookupStart]
+				}
+				switch scenario {
+				case 0, 1, 2, 3:
+					return nil, syscall.ENOENT
+				case 4:
+					return nil, syscall.EAGAIN
+				case 5:
+					cancel()
+					return nil, syscall.EAGAIN
+				case 7:
+					return nil, syscall.EINVAL
+				case 10:
+					return nil, linuxWrongType()
+				case 11:
+					return nil, syscall.EPERM
+				default:
+					t.Fatal("unchecked stream acquisition")
+				}
+			}
+			if flags&linuxPath != 0 {
+				if vanished && scenario > lateLookupStart {
+					return nil, syscall.ENOENT
+				}
+				switch scenario {
+				case 0, 1, 2, 3:
+					return nil, syscall.ENOENT
+				case 6, 8, 9:
+					selections++
+				}
+				if scenario == 9 {
+					return nil, syscall.EACCES
+				}
+			}
+			return linuxOpenat2(dir, name, flags, mode)
+		}
+		opts := OpenOptions{Read: true, Create: true}
+		h, err := openLocalStream(ctx, root, MustPath("/file"), opts, open, func(*os.File, int) (*os.File, error) {
+			if scenario == 8 {
+				cancel()
+			}
+			return nil, ErrNotSupported
+		})
+		if h != nil {
+			t.Fatal(h)
+		}
+		expectedSelections, expectedInserts := 1, 0
+		var code, cause error
+		effect := EffectNone
+		switch scenario {
+		case 0:
+			cause = syscall.EEXIST
+			code = ErrConflict
+			expectedSelections = localOpenAttempts
+			expectedInserts = localOpenAttempts
+		case 1:
+			cause = syscall.EAGAIN
+			effect = EffectUnknown
+			expectedInserts = 1
+		case 2:
+			cause = syscall.EIO
+			effect = EffectUnknown
+			expectedInserts = 1
+		case 3:
+			code = ErrPermission
+			cause = syscall.EROFS
+			effect = EffectUnknown
+			expectedInserts = 1
+		case 4:
+			cause = syscall.EAGAIN
+			expectedSelections = localOpenAttempts
+		case 5:
+			cause = context.Canceled
+		case 6:
+			expectedSelections = 2
+			cause = syscall.ENOENT
+		case 8:
+			cause = context.Canceled
+		case 7:
+			cause = syscall.EINVAL
+		case 9:
+			code = ErrPermission
+			cause = syscall.EACCES
+		case 10:
+			cause = linuxWrongType()
+			code = ErrConflict
+			expectedSelections = localOpenAttempts
+		case 11:
+			code = ErrPermission
+			cause = syscall.EPERM
+		default:
+			// A late stream error stays operational if the file is still
+			// present or if a different refusal preceded the observed absence.
+			cause = lateLookupErrors[scenario-lateLookupStart]
+		}
+		expectLinuxFailure(t, err, code, cause, effect)
+		if selections != expectedSelections || inserts != expectedInserts {
+			t.Fatalf("scenario %d selected %d inserted %d", scenario, selections, inserts)
+		}
+	})
+}
+
+func TestLinuxFailureAfterInsertion(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EACCES, syscall.EAGAIN, syscall.ENOENT, syscall.EROFS} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			host := t.TempDir()
+			root, err := os.Open(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inserts := 0
+			open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+				if flags&syscall.O_CREAT == 0 {
+					return linuxOpenat2(dir, name, flags, mode)
+				}
+				inserts++
+				f, err := linuxOpenat2(dir, name, flags, mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return nil, errno
+			}
+			h, err := openLocalStream(context.Background(), root, MustPath("/new"), OpenOptions{Write: true, Create: true}, open, pathrs.Reopen)
+			if h != nil {
+				h.Close()
+				t.Fatal("failed insertion returned a handle")
+			}
+			var code error
+			if errno == syscall.EACCES || errno == syscall.EROFS {
+				code = ErrPermission
+			}
+			expectLinuxFailure(t, err, code, errno, EffectUnknown)
+			if inserts != 1 {
+				t.Fatalf("submitted insertion %d times", inserts)
+			}
+			if st, err := os.Stat(host + "/new"); err != nil || st.Size() != 0 {
+				t.Fatalf("expected the published empty file, got %v, %v", st, err)
+			}
+		})
+	}
+}
+
+func TestLinuxOpenRetriesScopedChecks(t *testing.T) {
+	host := t.TempDir()
+	if err := os.Mkdir(host+"/dir", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stage, name string
+		exclusive   bool
+		want        error
+	}{
+		{"type probe", ".", false, ErrNotExist},
+		{"nested parent", "dir", true, ErrNotSupported},
+		{"occupied slot check", "dir/file", true, ErrNotSupported},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			for _, failures := range []int{1, localOpenAttempts} {
+				root, err := os.Open(host)
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+					if flags&syscall.O_CREAT != 0 {
+						t.Fatal("unexpected insertion")
+					}
+					if name == tc.name {
+						calls++
+						if calls <= failures {
+							return nil, syscall.EAGAIN
+						}
+					}
+					return withoutRegularFlag(dir, name, flags, mode)
+				}
+				p := MustPath("/dir/file")
+				o := OpenOptions{Read: true, Create: tc.exclusive, Exclusive: tc.exclusive}
+				if tc.exclusive {
+					// Exercise the occupied-slot check for an unsupported policy.
+					o.Security.Owner = OptionalPrincipal{Set: true, Value: PrincipalID{Authority: "test", Scheme: "id", ID: "7"}}
+				}
+				f, err := openLocalStream(context.Background(), root, p, o, open, pathrs.Reopen)
+				if f != nil {
+					t.Fatal("lookup returned a file")
+				}
+				if calls != min(failures+1, localOpenAttempts) {
+					t.Fatalf("after %d injected failures, observed %d attempts", failures, calls)
+				}
+				if failures == localOpenAttempts {
+					expectLinuxFailure(t, err, nil, syscall.EAGAIN, EffectNone)
+				} else {
+					expectLinuxFailure(t, err, tc.want, tc.want, EffectNone)
+				}
+			}
+		})
+	}
+}
+
+func TestLinuxNestedCreateAfterParentMove(t *testing.T) {
+	for _, replacement := range []string{"directory", "symlink"} {
+		t.Run(replacement, func(t *testing.T) {
+			for _, exclusive := range []bool{false, true} {
+				host := t.TempDir()
+				view := host + "/view"
+				if err := os.MkdirAll(view+"/parent", 0700); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.Open(view)
+				if err != nil {
+					t.Fatal(err)
+				}
+				moved := false
+				open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+					if flags&syscall.O_CREAT != 0 && (dir != root || name != "parent/new" || flags&syscall.O_EXCL == 0) {
+						t.Fatalf("unexpected insertion: dir=%v name=%q flags=%#x", dir, name, flags)
+					}
+					fd, err := withoutRegularFlag(dir, name, flags, mode)
+					if err == nil && name == "parent" && !moved {
+						if err := os.Rename(view+"/parent", host+"/moved"); err != nil {
+							t.Fatal(err)
+						}
+						if replacement == "symlink" {
+							err = os.Symlink("../moved", view+"/parent")
+						} else {
+							err = os.Mkdir(view+"/parent", 0700)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						moved = true
+					}
+					return fd, err
+				}
+				opts := OpenOptions{Write: true, Create: true, Exclusive: exclusive}
+				f, err := openLocalStream(context.Background(), root, MustPath("/parent/new"), opts, open, pathrs.Reopen)
+				if !moved {
+					t.Fatal("did not move the parent")
+				}
+				if replacement == "symlink" {
+					if f != nil || !errors.Is(err, syscall.ELOOP) {
+						t.Fatalf("create through replacement symlink = %v, %v", f, err)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := f.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.Stat(view + "/parent/new"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if entries, err := os.ReadDir(host + "/moved"); err != nil || len(entries) != 0 {
+					t.Fatalf("moved directory changed: %v %v", entries, err)
+				}
+			}
+		})
+	}
+}
+
+// After a native release fails, every ordering of subsequent calls must
+// observe a retired handle. A cleanup failure during handoff must dispose
+// of the prospective result and preserve the original operation's effect.
+func FuzzLinuxDescriptorFailures(f *testing.F) {
+	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, []byte("x"))
+	f.Add([]byte{4, 2, 3, 5, 1}, []byte{})
+	f.Add([]byte{0}, make([]byte, syscall.PathMax-2))
+	f.Add([]byte{0}, make([]byte, syscall.PathMax-1))
+	f.Fuzz(func(t *testing.T, ops, data []byte) {
+		ctx := context.Background()
+		host := t.TempDir()
+		fd, err := os.Open(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = fd.Close(); err != nil {
+			t.Fatal(err)
+		}
+		view := &localFS{root: fd}
+		stream := &localFile{file: fd, read: true, write: true}
+		cursor := &localDir{file: fd}
+		for _, op := range ops[:min(len(ops), 64)] {
+			switch op % 13 {
+			case 0:
+				operand := string(data) + "\x00"
+				want := syscall.EINVAL
+				if len(operand) >= syscall.PathMax {
+					want = syscall.ENAMETOOLONG
+				}
+				if _, err = linuxOpenat2(fd, operand, linuxPath, 0); err != want {
+					t.Fatalf("operand length %d: got %v, want %v", len(operand), err, want)
+				}
+			case 1:
+				_, err = view.Sub(ctx, Root())
+				if view.root == nil {
+					expectLinuxFailure(t, err, ErrClosed, ErrClosed, EffectNone)
+				} else {
+					expectLinuxFailure(t, err, nil, syscall.EBADF, EffectNone)
+				}
+			case 2, 3:
+				oper := stream.Read
+				if op%13 == 3 {
+					oper = stream.Write
+				}
+				n, err := oper(data)
+				if n != 0 || !errors.Is(err, os.ErrClosed) {
+					t.Fatal(n, err)
+				}
+			case 4:
+				if err = stream.Close(); err == nil || stream.file != nil {
+					t.Fatal(err)
+				}
+			case 5:
+				_, err = cursor.ReadDir(ctx, 1)
+				if err == nil || err != cursor.terminal {
+					t.Fatal(err)
+				}
+			case 6, 7:
+				// Vary a successful acquisition vs. a refused operation and
+				// check which effect survives failure to release the call fd.
+				var result *os.File
+				var failure error
+				wantEffect := EffectApplied
+				if op%13 == 6 {
+					result, err = os.Open(host)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					failure = ErrNotSupported
+					wantEffect = EffectNone
+				}
+				finishLocal(fd, &result, &failure, "Open", Root(), EffectApplied)
+				if result != nil {
+					t.Fatal("failed handoff retained file")
+				}
+				expectLinuxFailure(t, failure, nil, os.ErrClosed, wantEffect)
+				if op%13 == 7 && !errors.Is(failure, ErrNotSupported) {
+					t.Fatal(failure)
+				}
+			case 8:
+				if err = view.Close(); err == nil || view.root != nil {
+					t.Fatal(err)
+				}
+			case 9:
+				_, err = statLocalAt(fd, "")
+				if err != syscall.EBADF {
+					t.Fatal(err)
+				}
+			case 10:
+				_, err = admitLocal(ctx, fd, Root(), OpenOptions{Write: true, Truncate: true})
+				if !errors.Is(err, os.ErrClosed) {
+					t.Fatal(err)
+				}
+			case 11:
+				_, err = linuxDup(fd)
+				if err != syscall.EBADF {
+					t.Fatal(err)
+				}
+			case 12:
+				if _, err = view.Open(ctx, Path{}, OpenOptions{Truncate: true}); err != ErrInvalidOptions {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+}
+
+func TestLinuxDirectoryKeepsBothReadErrors(t *testing.T) {
+	host := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(host+"/"+name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.Open(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := localDir{file: dir, path: Root()}
+	defer cursor.Close()
+	if _, err := dir.Readdirnames(1); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the buffered names in dir, but make the next getdents fail.
+	file, err := os.Open(host + "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := unix.Dup3(int(file.Fd()), int(dir.Fd()), unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var failedName string
+	entries, err := cursor.readDir(ctx, 10, func(_ *os.File, name string, _ *localIDs) (Info, error) {
+		failedName = name
+		return Info{}, syscall.EACCES
+	})
+	expectLinuxFailure(t, err, nil, syscall.EACCES, EffectNone)
+	var op *OpError
+	if !errors.As(err, &op) || op.Component != MustPath("/"+failedName) {
+		t.Fatalf("missing child %q from combined failure: %v", failedName, err)
+	}
+	if len(entries) != 0 || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("ReadDir returned %v, %v, want the getdents failure too", entries, err)
+	}
+	if _, again := cursor.ReadDir(ctx, 1); again != err {
+		t.Fatalf("ReadDir after failure returned %v, want the latched error %v", again, err)
+	}
+}
+
+func TestLinuxDirectoryCancellationBetweenChildren(t *testing.T) {
+	host := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(host+"/"+name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fd, err := os.Open(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := localDir{file: fd, path: Root()}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+		if d.pending != nil || d.terminal != nil || d.path.IsValid() {
+			t.Error("closed directory retained names, error or path")
+		}
+	})
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	cause := errors.New("inspection canceled")
+	batch, err := d.readDir(ctx, 3, func(dir *os.File, name string, ids *localIDs) (Info, error) {
+		if ctx.Err() != nil {
+			t.Fatal("inspected another child after cancellation")
+		}
+		info, err := statLocalOnThread(dir, name, ids)
+		cancel(cause)
+		return info, err
+	})
+	if len(batch) != 1 || batch[0].Info.Kind != KindFile || err != nil {
+		t.Fatal(batch, err)
+	}
+	first := batch[0]
+	if batch, err := d.ReadDir(ctx, 1); len(batch) != 0 || !errors.Is(err, cause) {
+		t.Fatal(batch, err)
+	} else {
+		expectLinuxFailure(t, err, nil, context.Canceled, EffectNone)
+	}
+	remaining := map[string]bool{"a": true, "b": true, "c": true}
+	delete(remaining, first.Name.String())
+	for range 2 {
+		next, err := d.ReadDir(context.Background(), 1)
+		if err != nil || len(next) != 1 || !remaining[next[0].Name.String()] {
+			t.Fatalf("resumed scan got %v, %v, remaining %v", next, err, remaining)
+		}
+		delete(remaining, next[0].Name.String())
+	}
+	if next, err := d.ReadDir(context.Background(), 1); len(next) != 0 || err != io.EOF || len(remaining) != 0 || batch[0] != first {
+		t.Fatal(next, err, remaining, batch)
+	}
+}
+
+func TestLinuxDirectoryCancellationWithPendingFailure(t *testing.T) {
+	for _, closeEarly := range []bool{false, true} {
+		fd, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Model Readdirnames returning names and a later enumeration error.
+		failure := linuxFailure("ReadDir", Root(), "enumerate", syscall.EIO, EffectNone)
+		d := localDir{file: fd, path: Root(), pending: []string{"gone", "kept"}, terminal: failure}
+		ctx, cancel := context.WithCancel(context.Background())
+		entries, err := d.readDir(ctx, 2, func(*os.File, string, *localIDs) (Info, error) {
+			cancel()
+			return Info{}, syscall.ENOENT
+		})
+		cancel()
+		if len(entries) != 0 || !errors.Is(err, context.Canceled) {
+			t.Fatal(entries, err)
+		}
+		if !closeEarly {
+			entries, err = d.readDir(context.Background(), 1, func(*os.File, string, *localIDs) (Info, error) {
+				return Info{Kind: KindFile}, nil
+			})
+			if err != nil || len(entries) != 1 || entries[0].Name != MustName("kept") {
+				t.Fatal(entries, err)
+			}
+			for _, c := range []context.Context{context.Background(), ctx} {
+				if batch, err := d.ReadDir(c, 1); len(batch) != 0 || err != failure {
+					t.Fatal(batch, err)
+				}
+			}
+		}
+		if err := d.Close(); err != nil || d.pending != nil || d.terminal != nil {
+			t.Fatal("close failed to release pending directory state", err)
+		}
+	}
+}
+
+// A directory may change after getdents has delivered names. Vary both the
+// batch boundary and the child at which inspection fails, sees a vacancy,
+// or triggers cancellation. Resume canceled scans with a new batch limit.
+func FuzzLinuxDirectoryChanges(f *testing.F) {
+	f.Add(uint8(3), uint8(0), uint8(3)) // Cancel after the first of four names.
+	for i := range 4 {
+		f.Add(uint8(2), uint8(i), uint8(i))
+	}
+	f.Fuzz(func(t *testing.T, batch, point, action uint8) {
+		host := t.TempDir()
+		for _, name := range []string{"a", "b", "c", "d"} {
+			if err := os.WriteFile(host+"/"+name, []byte(name), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fd, err := os.Open(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := localDir{file: fd, path: Root()}
+		defer d.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var selected int
+		stat := func(dir *os.File, name string, ids *localIDs) (Info, error) {
+			if ctx.Err() != nil {
+				t.Fatal("continued inspection after cancellation")
+			}
+			selected++
+			if selected == 1+int(point%4) {
+				switch action % 4 {
+				case 0:
+					return Info{}, syscall.ENOENT
+				case 1:
+					return Info{}, syscall.EACCES
+				case 2:
+					return Info{}, syscall.EIO
+				case 3:
+					cancel()
+				}
+			}
+			return statLocalOnThread(dir, name, ids)
+		}
+		var entries []Entry
+		limit := 1 + int(batch%5)
+		for {
+			b, err := d.readDir(ctx, limit, stat)
+			if err != nil {
+				if len(b) != 0 || err != d.terminal {
+					t.Fatal(b, err)
+				}
+				if _, again := d.ReadDir(context.Background(), 1); again != err {
+					t.Fatal(again)
+				}
+				switch action % 4 {
+				case 0, 3:
+					if err != io.EOF {
+						t.Fatal(err)
+					}
+				case 1:
+					expectLinuxFailure(t, err, ErrPermission, syscall.EACCES, EffectNone)
+				case 2:
+					if !errors.Is(err, syscall.EIO) {
+						t.Fatal(err)
+					}
+				}
+				break
+			}
+			if len(b) == 0 || len(b) > limit || len(entries)+len(b) > 4 {
+				t.Fatal(b)
+			}
+			entries = append(entries, b...)
+			if ctx.Err() != nil {
+				ctx = context.Background()
+				limit = 1 + int(batch/5%5)
+			}
+		}
+		count := [4]int{3, int(point % 4), int(point % 4), 4}
+		if len(entries) != count[action%4] {
+			t.Fatal(entries, action, point)
+		}
+		seen := make(map[Name]bool)
+		for _, e := range entries {
+			if seen[e.Name] || !e.Name.IsValid() || e.Info.Size != 1 || e.Info.Kind != KindFile {
+				t.Fatal(e)
+			}
+			seen[e.Name] = true
+		}
+	})
+}
+
+// Pause an Open after it has retained its own descriptor. Move the root,
+// close the view and reuse the spelling before resuming file acquisition.
+func TestLinuxRetainedRoot(t *testing.T) {
+	host := t.TempDir()
+	if err := os.Mkdir(host+"/root", 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := MustPath("/file")
+	if err := os.WriteFile(host+"/root/file", []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := OpenLocal(host+"/root", LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := v.(*localFS).ref(context.Background(), "Open", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(host+"/root", host+"/away"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(host+"/root", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(host+"/root/file", []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := OpenLocal(host+"/root", LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	f, err := openLocalStream(context.Background(), root, p, OpenOptions{Read: true, RegularOnly: true}, linuxOpenat2, pathrs.Reopen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil || string(data) != "original" {
+		t.Fatal(string(data), err)
+	}
+}
+
+// A failed cleanup changes the whole-call code, independently of the
+// errno that describes the data operation. Keep both diagnostic causes.
+func FuzzLinuxWriteErrors(f *testing.F) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EROFS, syscall.EACCES, syscall.EIO, syscall.ENOSPC} {
+		for _, n := range []uint16{0, 3} {
+			f.Add(uint16(errno), n, false)
+			f.Add(uint16(errno), n, true)
+		}
+	}
+	f.Fuzz(func(t *testing.T, number, count uint16, cleanup bool) {
+		n := int(count)
+		cause := syscall.Errno(number)
+		err := error(&os.PathError{Op: "write", Path: "data", Err: cause})
+		// Two independent write failures cannot establish one definite refusal.
+		if effect := linuxMutationEffect(errors.Join(err, syscall.EIO), n); effect != EffectUnknown {
+			t.Fatalf("joined write errors gave effect %v, want EffectUnknown", effect)
+		}
+		got := linuxMutationEffect(err, n)
+		if cleanup {
+			err = errors.Join(err, syscall.EBADF)
+		}
+		denied := cause == syscall.EACCES || cause == syscall.EPERM || cause == syscall.EROFS
+		effect := EffectUnknown
+		var code error
+		if denied {
+			effect = EffectPartial
+			if n == 0 {
+				effect = EffectNone
+			}
+			if !cleanup {
+				code = ErrPermission
+			}
+		}
+		expectLinuxFailure(t, linuxFailure("Write", Root(), "write", err, got), code, cause, effect)
+	})
+}
+
+func TestLinuxDirectoryGrowthFailure(t *testing.T) {
+	path := MustPath("/dir")
+	first := Entry{Name: MustName("first")}
+	failure := linuxFailure("ReadDir", path, "enumerate", syscall.EIO, EffectNone)
+	for _, terminal := range []error{nil, io.EOF, failure} {
+		// Force a rejected slice size without allocating a huge directory.
+		batch, err := growLocalEntries([]Entry{first}, math.MaxInt, path, terminal)
+		expectLinuxFailure(t, err, nil, nil, EffectNone)
+		if len(batch) != 1 || batch[0] != first {
+			t.Fatalf("lost completed prefix on growth failure: %v", batch)
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, failure) != (terminal == failure) {
+			t.Fatalf("wrong enumeration cause for %v: %v", terminal, err)
+		}
+		var op *OpError
+		if !errors.As(err, &op) || op.Path != path || !strings.Contains(err.Error(), "collect") {
+			t.Fatalf("lost collection failure: %v", err)
+		}
+	}
+}
+
+func TestLinuxDirectoryReadAllLateFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/first", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := linuxFailure("ReadDir", Root(), "enumerate", syscall.EIO, EffectNone)
+	d := localDir{file: fd, path: Root(), pending: []string{"first"}, terminal: failure}
+	defer d.Close()
+	batch, err := d.ReadDir(context.Background(), 0)
+	if err != failure || len(batch) != 1 || batch[0].Name.String() != "first" {
+		t.Fatal(batch, err)
+	}
+	if next, err := d.ReadDir(context.Background(), -1); len(next) != 0 || err != failure {
+		t.Fatal(next, err)
+	}
+}
+
+func TestLinuxDirectoryChildLengthRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/first", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a buffered name that exceeds the stat operand limit.
+	long := strings.Repeat("x", syscall.PathMax)
+	d := localDir{file: fd, path: MustPath("/dir"), pending: []string{"first", long}}
+	defer d.Close()
+	batch, err := d.ReadDir(context.Background(), 0)
+	expectLinuxFailure(t, err, ErrNameTooLong, syscall.ENAMETOOLONG, EffectNone)
+	var op *OpError
+	if len(batch) != 1 || batch[0].Name.String() != "first" || !errors.As(err, &op) ||
+		op.Path != d.path || op.Component != MustPath("/dir/"+long) {
+		t.Fatalf("lost completed prefix or failing component: %v, %v", batch, err)
+	}
+	if b, again := d.ReadDir(context.Background(), 1); len(b) != 0 || again != err {
+		t.Fatalf("terminal failure changed: %v, %v", b, again)
+	}
+}
+
+func TestLinuxDirectoryReadAllInterruptedAfterGrowth(t *testing.T) {
+	dir := t.TempDir()
+	for i := range localDirBatchLimit + 3 {
+		if err := os.WriteFile(dir+"/"+strconv.Itoa(i), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, interrupt := range []error{context.Canceled, syscall.EIO} {
+		fd, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := localDir{file: fd, path: Root()}
+		defer d.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		var inspected []string
+		batch, err := d.readDir(ctx, 0, func(_ *os.File, name string, _ *localIDs) (Info, error) {
+			if len(inspected) == localDirBatchLimit && interrupt == syscall.EIO {
+				return Info{}, interrupt
+			}
+			inspected = append(inspected, name)
+			if len(inspected) == localDirBatchLimit+1 {
+				cancel()
+			}
+			return Info{Kind: KindFile}, nil
+		})
+		cancel()
+		if !errors.Is(err, interrupt) || len(batch) != len(inspected) || len(batch) < localDirBatchLimit {
+			t.Fatalf("got %d entries, %v after inspecting %d children", len(batch), err, len(inspected))
+		}
+		rest, again := d.ReadDir(context.Background(), -1)
+		for i, e := range batch {
+			if e.Name.String() != inspected[i] {
+				t.Fatalf("entry %d = %q, want %q", i, e.Name, inspected[i])
+			}
+		}
+		if interrupt == syscall.EIO {
+			if again != err || len(rest) != 0 {
+				t.Fatal(rest, again)
+			}
+		} else if again != nil || len(rest) != 2 || rest[0].Name == rest[1].Name ||
+			slices.Contains(inspected, rest[0].Name.String()) || slices.Contains(inspected, rest[1].Name.String()) {
+			t.Fatal(rest, again)
+		}
+	}
+}
+
+// Trigger cancellation between two child inspections in a single collection.
+type cancelDuringListing struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelDuringListing) Err() error {
+	c.checks++
+	if c.checks == 3 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestLinuxDirectoryReadAllResumes(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		if err := os.WriteFile(dir+"/"+name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fd, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := localDir{file: fd, path: Root()}
+	defer d.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, err := d.ReadDir(&cancelDuringListing{Context: ctx, cancel: cancel}, 0)
+	if len(first) != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatal(first, err)
+	}
+	last, err := d.ReadDir(context.Background(), -1)
+	if len(last) != 1 || err != nil || last[0].Name == first[0].Name {
+		t.Fatal(last, err)
+	}
+}

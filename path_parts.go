@@ -1,42 +1,40 @@
 package gofs
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
-// Join appends names in order and preserves their exact bytes. It validates
-// the receiver first. With a valid receiver and no names it returns p.
-// On failure it returns a zero path and an error matching ErrInvalidPath for
-// a zero receiver or a result too long for a Go string, or ErrInvalidName
-// for a zero name on a valid receiver.
-func (p Path) Join(names ...Name) (Path, error) {
-	if len(names) == 1 {
-		return p.Child(names[0])
-	}
-	if !p.IsValid() {
-		return Path{}, invalidPath(p.value)
-	}
-	if len(names) == 0 {
-		return p, nil
-	}
-	prefix := p.joinPrefix()
-	size := len(prefix)
-	for _, name := range names {
-		if !name.IsValid() {
-			return Path{}, invalidName(name.component)
+// The runtime may reject a single allocation smaller than MaxInt. Repeated
+// references to the same name can reach that limit on a small input heap.
+// Limit recovery to the reservation on a fresh builder with a checked size.
+func reserveString(path *strings.Builder, size int) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
 		}
-		size = appendedLen(size, len(name.component))
-	}
-	if size < 0 {
-		return Path{}, pathTooLong()
-	}
-
-	var path strings.Builder
+	}()
 	path.Grow(size)
-	path.WriteString(prefix)
-	for _, name := range names {
-		path.WriteByte('/')
-		path.WriteString(name.component)
+	return true
+}
+
+// A representable element count can still require more backing bytes than
+// the runtime allows in one slice. Keep recovery local to make.
+func allocateSlice[T any](count int) (items []T, ok bool) {
+	defer func() {
+		if recover() != nil {
+			items, ok = nil, false
+		}
+	}()
+	return make([]T, count), true
+}
+
+func allocateNames(count int) ([]Name, error) {
+	names, ok := allocateSlice[Name](count)
+	if !ok {
+		return nil, fmt.Errorf("%w: component slice exceeds maximum allocation size", ErrInvalidPath)
 	}
-	return Path{path.String()}, nil
+	return names, nil
 }
 
 func countSeparators(s string) int { return strings.Count(s, "/") }
