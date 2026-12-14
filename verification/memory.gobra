@@ -2,12 +2,18 @@ package gofs
 
 import "context"
 import "io"
+import "sync"
 
 pred buffer(p []byte) {
     forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
 }
 
-pred (v *memoryFS) viewState() { acc(&v.mu) && v.mu != nil }
+pred region(mu *sync.RWMutex)
+pred registered(v *memoryFS, mu *sync.RWMutex)
+pred (v *memoryFS) viewState() {
+    acc(&v.mu, _) && v.mu != nil && registered(v, v.mu) &&
+    acc(v.mu.LockP(region{v.mu}), _) && memorySentinels()
+}
 
 pred fileBytes(node *memoryNode) {
     acc(&node.data) && len(node.data) <= maxMemoryLen && buffer(node.data)
@@ -21,33 +27,91 @@ pred (f *memoryFile) fileState(read, write bool) {
     ErrClosed != nil && ErrPermission != nil
 }
 
-// Namespace selection hands each opened handle a share of its node lock.
-requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures err == nil ==> node != nil && ErrClosed != nil && ErrPermission != nil
-ensures err == nil ==> acc(node.mu.LockP(fileBytes{node}), _) && isComparable(io.EOF)
-ensures acc(v.viewState(), q)
-func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions, ghost q perm) (node *memoryNode, err error)
+// The namespace lock protects all roots and child maps. A read lock
+// supplies a fraction of each record. File contents have their own lock.
+ghost
+decreases
+pure func memorySentinels() bool {
+    return ErrInvalidOptions != nil && isComparable(ErrInvalidOptions) &&
+        ErrInvalidPath != nil && ErrClosed != nil && ErrPermission != nil &&
+        ErrNotExist != nil && ErrSymlink != nil && ErrNotDir != nil &&
+        ErrExist != nil && ErrIsDir != nil && ErrNotSupported != nil &&
+        ErrNameTooLong != nil && context.Canceled != nil && isComparable(context.Canceled) &&
+        io.EOF != nil && isComparable(io.EOF)
+}
 
-requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures acc(v.viewState(), q)
-func (v *memoryFS) Lstat(ctx context.Context, path Path, ghost q perm) (Info, error)
+ghost
+ensures memorySentinels()
+decreases
+func establishMemorySentinels()
 
-requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures acc(v.viewState(), q)
-ensures err == nil ==> entryBuffer(entries) && len(entries) <= maxMemoryLen
-ensures err == nil ==> ErrInvalidOptions != nil && ErrClosed != nil && io.EOF != nil
-ensures err == nil ==> isComparable(ErrInvalidOptions) && isComparable(io.EOF)
-func (v *memoryFS) directorySnapshot(ctx context.Context, path Path, ghost q perm) (entries []Entry, err error)
+pred record(n *memoryNode) {
+    acc(&n.kind) && acc(&n.mode) && acc(&n.children, 1/2) &&
+    (n.children != nil ==> acc(n.children, 1/2)) &&
+    (n.kind == KindFile ? acc(n.mu.LockP(fileBytes{n}), _) : acc(&n.data) && acc(n.mu.LockP(scan{n}), _))
+}
 
-requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures err == nil ==> child != nil && child.viewState()
-ensures err != nil ==> child == nil
-ensures acc(v.viewState(), q)
-func (v *memoryFS) Sub(ctx context.Context, path Path, ghost q perm) (child FS, err error)
+ghost
+requires acc(record(n), _)
+decreases
+pure func linked(n *memoryNode, nodes set[*memoryNode]) bool {
+    return unfolding acc(record(n), _) in (forall k Name :: { n.children[k] } k elem domain(n.children) ==> n.children[k] != nil && n.children[k] elem nodes)
+}
 
-requires 0 < q && q <= 1 && acc(v.viewState(), q)
-ensures acc(v.viewState(), q)
-func (v *memoryFS) Close(ghost q perm) error
+pred forest(nodes set[*memoryNode]) {
+    !(nil elem nodes) &&
+    (forall n *memoryNode :: { record(n) } n elem nodes ==> record(n)) &&
+    (forall n *memoryNode :: { n elem nodes } n elem nodes ==> linked(n, nodes))
+}
+
+pred (v *memoryFS) held(write bool, r perm)
+pred (v *memoryFS) locked(write bool, nodes set[*memoryNode], r perm) {
+    (write ==> (forall n *memoryNode :: { scan(n) } n elem nodes ==> scan(n))) &&
+    v.held(write, r) && 0 < r && r <= 1 && (write == (r == 1)) &&
+    acc(&v.root, r) && (v.root != nil ==> v.root elem nodes) && acc(forest(nodes), r)
+}
+
+// Model registration of a root slot and the projection of the shared
+// namespace onto a particular view under the namespace RWMutex.
+ghost
+requires acc(&v.mu) && v.mu != nil && acc(&v.root) && v.root != nil
+requires acc(v.root) && v.root.kind == KindDirectory && v.root.children == nil
+ensures acc(&v.mu) && v.mu == old(v.mu) && registered(v, v.mu) && region{v.mu}()
+decreases
+func startRegion(v *memoryFS)
+
+ghost
+requires 0 < q && q <= 1 && acc(registered(v, mu), q) && v.locked(false, nodes, r)
+requires acc(child) && child.mu == mu && child.root != nil && child.root elem nodes
+ensures acc(registered(v, mu), q) && v.locked(false, nodes, r)
+ensures acc(&child.mu) && child.mu == mu && registered(child, mu)
+decreases
+func registerSub(v, child *memoryFS, mu *sync.RWMutex, q, r perm, nodes set[*memoryNode])
+
+ghost
+preserves 0 < q && q <= 1 && acc(registered(v, mu), q)
+requires 0 < r && r <= 1 && acc(region{mu}(), r)
+requires write ? r == 1 && mu.UnlockP(region{mu}) : r < 1 && mu.RUnlockP(region{mu}, r)
+ensures v.locked(write, nodes, r)
+decreases
+func takeTree(v *memoryFS, mu *sync.RWMutex, write bool, q, r perm) (nodes set[*memoryNode])
+
+ghost
+preserves 0 < q && q <= 1 && acc(registered(v, mu), q)
+requires v.locked(write, nodes, r)
+ensures 0 < r && r <= 1 && acc(region{mu}(), r)
+ensures write ? r == 1 && mu.UnlockP(region{mu}) : r < 1 && mu.RUnlockP(region{mu}, r)
+decreases
+func giveTree(v *memoryFS, mu *sync.RWMutex, write bool, q, r perm, nodes set[*memoryNode])
+
+ghost
+requires forest(nodes) && n != nil && record(n) && linked(n, nodes)
+ensures forest(nodes union set[*memoryNode]{n})
+decreases
+func addRecord(nodes set[*memoryNode], n *memoryNode) {
+    unfold forest(nodes)
+    fold forest(nodes union set[*memoryNode]{n})
+}
 
 (*memoryFS) implements FS {}
 (*memoryFile) implements File {}
@@ -181,3 +245,48 @@ ensures !ok ==> len(grown) == len(data)
 ensures !ok ==> forall i int :: { &grown[i] } 0 <= i && i < len(data) ==> &grown[i] == &data[i]
 ensures !ok ==> forall i int :: 0 <= i && i < len(grown) ==> grown[i] == old(data[i])
 func appendMemory(data, p []byte, start int, ghost q perm) (grown []byte, ok bool)
+
+func doneReady(done context.Signal) bool
+
+ghost
+ensures len(s) <= maxPathLen
+decreases
+func goStringLength(s string)
+
+type memorySignal = context.Signal
+
+// One half stays with the namespace for lookup. A directory capture
+// owns the other half while iterating. An exclusive namespace lock
+// excludes all captures and supplies both halves for insertion.
+pred scan(n *memoryNode) {
+    acc(&n.children, 1/2) && (n.children != nil ==> acc(n.children, 1/2))
+}
+
+requires count >= 0
+ensures ok ==> len(records) == count && acc(records)
+func allocateRecords(count int) (records []memoryDirEntry, ok bool)
+
+requires count >= 0
+ensures ok ==> len(entries) == count && acc(entries)
+func allocateEntries(count int) (entries []Entry, ok bool)
+
+preserves acc(snapshot)
+func sortSnapshot(snapshot []memoryDirEntry)
+
+pred prepared(snapshot []memoryDirEntry, nodes set[*memoryNode]) {
+    acc(snapshot) && (forall i int :: { &snapshot[i] } 0 <= i && i < len(snapshot) ==>
+        snapshot[i].node != nil && snapshot[i].node elem nodes)
+}
+
+pred captured(e *memoryDirEntry) {
+    acc(e) &&
+    (e.node != nil ==> 0 < e.readPerm && e.readPerm < 1 &&
+        e.node.mu.RUnlockP(fileBytes{e.node}, e.readPerm) && acc(fileBytes{e.node}(), e.readPerm))
+}
+
+ghost
+requires 0 < r && r < 1
+preserves acc(children, r)
+ensures len(children) <= maxMemoryLen
+decreases
+func mapLength(children map[Name]*memoryNode, r perm)

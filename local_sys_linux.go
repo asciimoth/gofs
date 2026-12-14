@@ -49,16 +49,6 @@ func linuxDup(dir *os.File) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "."), nil
 }
 
-// doneReady polls a context's Done channel without calling user code under the view lock.
-func doneReady(done <-chan struct{}) bool {
-	select {
-	case <-done:
-		return true
-	default:
-		return false
-	}
-}
-
 func streamFlags(o OpenOptions) localStreamFlags {
 	flags := syscall.O_NOCTTY | syscall.O_LARGEFILE
 	switch {

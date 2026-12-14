@@ -334,7 +334,10 @@ func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
 	first := &memoryNode{kind: KindFile}
 	busy := &memoryNode{kind: KindFile}
 	last := &memoryNode{kind: KindFile}
-	snapshot := []memoryDirEntry{{node: first}, {node: busy}, {node: last}}
+	// Sample the directory before the first observable file lock. It belongs
+	// to the captured prefix but needs no unlock.
+	dir := &memoryNode{kind: KindDirectory}
+	snapshot := []memoryDirEntry{{node: dir}, {node: first}, {node: busy}, {node: last}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	busy.mu.Lock()
@@ -363,6 +366,9 @@ func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
 	case <-finished:
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled snapshot waited for the last file")
+	}
+	if snapshot[0].info.kind != KindDirectory || snapshot[3].node != last {
+		t.Fatal("cancellation lost a sampled directory or consumed the untouched suffix")
 	}
 	for _, child := range []*memoryNode{first, busy} {
 		if !child.mu.TryLock() {

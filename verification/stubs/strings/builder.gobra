@@ -16,3 +16,6 @@ func (b *Builder) WriteByte(c byte) error
 requires acc(b) && b.remaining == 0
 ensures s == old(b.text)
 func (b *Builder) String() (s string)
+
+func TrimPrefix(s, prefix string) string
+func Cut(s, sep string) (string, string, bool)

@@ -9,3 +9,5 @@ type Context interface {
 
 requires ctx != nil
 func Cause(ctx Context) error
+
+var Canceled error

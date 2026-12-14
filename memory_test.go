@@ -760,7 +760,10 @@ func TestMemoryDirectoryOrder(t *testing.T) {
 	for i := 31; i >= 0; i-- {
 		wide = append(wide, fmt.Sprintf("file-%d", i))
 	}
-	checkDirOrder(t, wide, 3, nil)
+	// Exercise both sides of the inline snapshot allocation boundary.
+	for _, count := range []int{15, 16, 17, len(wide)} {
+		checkDirOrder(t, wide[:count], 3, nil)
+	}
 }
 
 // Replay operations against a byte-slice oracle and independent handles with

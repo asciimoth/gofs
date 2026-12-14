@@ -32,6 +32,27 @@ type extensionError struct{ payload any }
 
 func (extensionError) Error() string { return "extension error" }
 
+func TestMemoryNestedCancellationCause(t *testing.T) {
+	// The cause's fields are opaque to the filesystem. Only its identity
+	// relative to the context sentinel matters.
+	var payload any = []byte("stop")
+	for i := 0; i < 4096; i++ {
+		payload = extensionError{payload}
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(extensionError{payload})
+	view := gofs.NewMemory()
+	defer view.Close()
+	f, err := view.Open(ctx, gofs.MustPath("/file"), gofs.OpenOptions{Create: true})
+	var cause extensionError
+	if f != nil || !errors.Is(err, context.Canceled) || !errors.As(err, &cause) {
+		t.Fatalf("Open = (%v, %v), want cancellation with the original cause", f, err)
+	}
+	if _, err := view.Lstat(context.Background(), gofs.MustPath("/file")); err != gofs.ErrNotExist {
+		t.Fatalf("Lstat after canceled create = %v, want ErrNotExist", err)
+	}
+}
+
 func TestNonComparableCause(t *testing.T) {
 	cause := scanner.ErrorList{&scanner.Error{Msg: "invalid token"}}
 	err := &gofs.OpError{Code: gofs.ErrInvalidOptions, Effect: gofs.EffectNone, Err: cause}

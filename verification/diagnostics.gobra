@@ -36,6 +36,10 @@ func wrapInvalidOperand(code error, quoted string) (err error)
 ensures err != nil
 func pathTooLong() (err error)
 
+// Even a matching dynamic type does not establish safe equality.
+decreases
+func sameErrorType(a, b error) bool
+
 // comparableError checks type comparability at each dynamic interface value.
 ensures ok ==> isComparable(err)
 decreases

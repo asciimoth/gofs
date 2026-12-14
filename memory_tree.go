@@ -22,6 +22,9 @@ func NewMemory() (view FS) {
 	v := &memoryFS{mu: new(sync.RWMutex), root: &memoryNode{
 		kind: KindDirectory, mode: fs.ModeDir | 0700,
 	}}
+	// @ establishMemorySentinels()
+	// @ startRegion(v)
+	// @ v.mu.SetInv(region{v.mu})
 	view = v
 	// @ fold view.viewState()
 	return view
@@ -46,19 +49,19 @@ type memoryNode struct {
 // openExisting applies the occupied-slot rule before inspecting kind or mode.
 // For truncation its caller also holds the file write lock.
 //
-// @ requires acc(&node.kind, 1/2) && acc(&node.mode, 1/2)
+// @ requires 0 < r && r <= 1 && acc(&node.kind, r) && acc(&node.mode, r)
 // @ requires opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
 // @ requires ErrExist != nil && ErrIsDir != nil && ErrSymlink != nil
 // @ requires ErrNotSupported != nil && ErrPermission != nil
-// @ ensures acc(&node.kind, 1/2) && acc(&node.mode, 1/2)
+// @ ensures acc(&node.kind, r) && acc(&node.mode, r)
 // @ ensures node.kind == old(node.kind) && node.mode == old(node.mode)
 // @ ensures opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
 // @ ensures (err == nil) == (!opts.Exclusive && node.kind == KindFile && (!opts.readable() || node.mode & 0400 != 0) && (!opts.Write || node.mode & 0200 != 0))
 // @ ensures err == nil ==> selected == node
 // @ ensures err != nil ==> selected == nil
 // @ ensures err == nil && opts.Truncate ==> len(node.data) == 0
-// @ ensures err != nil && opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> len(node.data) == old(len(node.data))
-func (node *memoryNode) openExisting(opts OpenOptions) (selected *memoryNode, err error) {
+// @ ensures err != nil && opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> node.data === old(node.data)
+func (node *memoryNode) openExisting(opts OpenOptions /*@ , ghost r perm @*/) (selected *memoryNode, err error) {
 	switch {
 	case opts.Exclusive:
 		return nil, ErrExist

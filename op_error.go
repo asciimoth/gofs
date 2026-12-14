@@ -106,6 +106,11 @@ func (e *OpError) Unwrap() error {
 // A struct error may contain an interface holding an uncomparable value.
 // @ decreases
 func sameError(a, b error) bool {
+	// A cancellation cause can nest arbitrary values in interface fields.
+	// Comparing it to a different sentinel type needs no recursive inspection.
+	if !sameErrorType(a, b) {
+		return false
+	}
 	return comparableError(a) && comparableError(b) && a == b
 }
 

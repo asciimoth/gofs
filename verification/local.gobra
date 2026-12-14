@@ -61,7 +61,6 @@ ensures err == nil ==> forall i int :: { &entries[i] } len(prefix) <= i && i < l
 ensures err != nil ==> entryBuffer(entries) && len(entries) == len(prefix)
 func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) (entries []Entry, err error)
 
-func doneReady(done context.Signal) bool
 requires dir != nil
 func linuxDup(dir *os.File) (fd *os.File, err error)
 
@@ -71,12 +70,6 @@ requires f != nil
 func linuxSetBlocking(f *os.File) error
 
 func linuxWrongType() syscall.Errno
-
-// A Go string length fits in int on the target architecture.
-ghost
-ensures len(s) <= maxPathLen
-decreases
-func goStringLength(s string)
 
 // fs.FileMode is a defined uint32 type.
 ghost

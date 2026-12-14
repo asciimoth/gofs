@@ -81,6 +81,23 @@ if cmp -s grammar.go "$scratch/grammar.go"; then
 fi
 bounds_line=$(line_of grammar.go 'if s[i-1] == 0')
 
+# Check the closed-root guard, matching unlock mode, child map initialization
+# and propagation of a failed leaf reservation.
+sed '/^func (v \*memoryFS) lockPath(/,/^}/s/if v.root == nil {/if false {/
+     s|v.mu.RUnlock( .*|v.mu.Unlock( /*@ region{v.mu} @*/ )|
+     s/if parent.children == nil {/if false {/
+     s/return Name{}, ErrNameTooLong/return Name{}, nil/' memory_namespace.go > "$scratch/memory_namespace.go"
+root_guard=$(line_of memory_namespace.go 'done = ctx.Done()')
+unlock_line=$(line_of memory_namespace.go 'v.mu.RUnlock(')
+root_bound=$(line_of memory_namespace.go 'ensures err == nil ==> ctx != nil && v.locked')
+insert_line=$(line_of memory_namespace.go 'parent.children[name] = node')
+leaf_line=$(line_of "$scratch/memory_namespace.go" 'return Name{}, nil')
+leaf_bound=$(line_of memory_namespace.go 'ensures err == nil ==> result == name')
+
+# A directory with exactly enough space cannot accept an extra child.
+sed 's/snapshot\[i\] = memoryDirEntry/snapshot[len(snapshot)] = memoryDirEntry/' memory_snapshot.go > "$scratch/memory_snapshot.go"
+snapshot_line=$(line_of "$scratch/memory_snapshot.go" 'snapshot[len(snapshot)] = memoryDirEntry')
+
 # A matching relative path must propagate failure to allocate the suffix.
 sed 's/^	return names, true, err$/	return names, true, nil/' path.go > "$scratch/path.go"
 suffix_line=$(line_of "$scratch/path.go" 'return names, true, nil')
@@ -300,7 +317,7 @@ verify_sources() {
         grammar.go path_length.go verification/diagnostics.gobra \
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
-    gobra "$@" memory_data.go path_join.go path_encoding.go path.go op_error.go \
+    gobra "$@" memory_namespace.go memory_snapshot.go memory_data.go path_join.go path_encoding.go path.go op_error.go \
         path_text.go verification/text.gobra \
         core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
         local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
@@ -316,10 +333,16 @@ verify_sources() {
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
     check_variants "$@" core.go verification/memory.gobra \
+        "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
         "$scratch/memory_data.go@$write_refusal_line" "$scratch/path_join.go@$extra_byte_line" \
         "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
         "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
+memory_namespace.go:$root_bound:Postcondition might not hold
+memory_namespace.go:$insert_line:Assignment might fail
+memory_namespace.go:$leaf_bound:Postcondition might not hold
+memory_namespace.go:$unlock_line:Precondition of call v.mu.Unlock
+memory_snapshot.go:$snapshot_line:Assignment might fail
 memory_data.go:$write_refusal_bound:Postcondition might not hold
 path_join.go:$extra_byte_line:Precondition of call path.WriteString
 path_encoding.go:$display_bound:Postcondition might not hold
@@ -331,7 +354,7 @@ memory_stream.go:$cursor_bound:Postcondition might not hold
 memory_stream.go:$write_line:Precondition of call f.writeAt
 EOF
 
-    set -- "$@" path.go memory_stream.go
+    set -- "$@" memory_namespace.go memory_snapshot.go path.go memory_stream.go
     check_variants "$@" core.go "$scratch/diagnostic/op_error.go@$join_line" \
         "$scratch/memory_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
         "$scratch/publish/memory_data.go@$publish_line" "$scratch/size/path_encoding.go@$ascii_line" \

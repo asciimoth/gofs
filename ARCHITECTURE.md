@@ -54,6 +54,10 @@ its backing array. Once a cursor splits the snapshot, it copies each
 returned batch, including the final remainder. Draining or closing that
 cursor releases its snapshot even when the caller retains a batch.
 
+Creating a file copies just the final name so a small directory entry
+does not retain the full path. If the runtime rejects the reservation,
+`Open` returns `ErrNameTooLong` before publishing a node.
+
 ### Linux core
 
 `OpenLocal` binds a canonical absolute host directory on Linux. It accepts
@@ -334,7 +338,37 @@ and the nil-receiver paths in `OpError.Is` and `OpError.Unwrap`. It assumes
 sufficient resources for representable allocations and contract-compliant
 external methods. File and directory callers serialize operations on each handle.
 
-Memory namespace selection and snapshot construction rely on helper contracts.
+### Memory filesystem
+
+Gobra checks [namespace operations](memory_namespace.go) from validation
+through lookup, selection, subview construction and close. Lookup starts at
+a live root. Each step either rejects a missing or non-directory intermediate
+node, or follows a child map protected by the namespace lock. A successful
+lookup with no final node supplies a non-nil parent. Only a creating open
+owns enough of the map to insert. The proof checks the map initialization,
+the fallible reservation and exact copying of the leaf name, and the new
+file's byte invariant. Opening an existing file for truncation takes the
+file lock before examining or replacing its contents.
+
+For [directory snapshots](memory_snapshot.go), the read lock pins the
+child map and the directory lock serializes captures. The loop counts
+visited names to bound the index into either the inline array or a larger
+allocation. Each stored child belongs to the locked namespace. A captured
+file carries the read permission needed to unlock it. Other entries drop
+their node pointer immediately. Cancellation stops acquisition and the
+release loop visits only the captured prefix. After sorting, the conversion
+loop transfers ownership of each public entry to the cursor.
+
+The source proofs check which lock mode each operation uses and the
+permissions required by each unlock. The model assumes that `startRegion`
+and `registerSub` associate root slots with the shared mutex. Under that
+mutex, `takeTree` and `giveTree` model access to the current root and
+the set of nodes, including the exclusive holder's access to all child
+maps. These ghost contracts abstract how concurrent views share the tree.
+The proof also relies on typed-nil detection, channel polling, sorting,
+allocation adapters and Go's length bounds. It does not prove deadlock
+freedom or a particular scheduling order.
+
 The interface client in [verification/memory.gobra](verification/memory.gobra)
 opens the same path twice. When both opens succeed, it reads and closes the
 first handle, closes the view, then reads and closes the second handle. The
@@ -460,6 +494,9 @@ The controls cover several kinds of mistakes.
 - **Memory** — corrupting a payload or the tail of a read buffer, storing
   an empty slice after a successful write, leaving a nonzero gap after
   truncation, or mishandling the cursor on a read or refused write.
+  Namespace controls admit a closed root, skip child map initialization,
+  pair a read lock with a write unlock, discard a name-copy failure or
+  write past the last snapshot record.
 - **Linux** — accepting a nil descriptor as success, passing an absolute
   operand for virtual root, admitting a full `PATH_MAX` operand, overrunning
   a directory batch, dropping a `MaxInt64` size, or returning an impossible

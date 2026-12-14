@@ -1,0 +1,178 @@
+package gofs
+
+import (
+	"context"
+	"errors"
+)
+
+type memoryDirEntry struct {
+	name Name
+	node *memoryNode
+	info memoryInfo
+	// @ ghost readPerm perm
+}
+
+// @ ensures err != nil
+func snapshotTooLarge(path Path) (err error) {
+	return &OpError{Op: "OpenDir", Path: path, Effect: EffectNone, Err: errors.New("directory snapshot exceeds addressable memory")}
+}
+
+// @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
+// @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> entryBuffer(entries) && len(entries) <= maxMemoryLen && memorySentinels()
+func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost q perm @*/) (entries []Entry, err error) {
+	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "OpenDir", path, false /*@ , q @*/)
+	if err != nil {
+		return nil, err
+	}
+	n, err := v.directory(path /*@ , nodes, r @*/)
+	if err != nil {
+		v.unlockTree(false /*@ , q, nodes, r @*/)
+		return nil, err
+	}
+	// @ unfold v.locked(false, nodes, r)
+	// @ unfold acc(forest(nodes), r)
+	// @ assert linked(n, nodes)
+	// @ unfold acc(record(n), r)
+	// @ assert forall k Name :: { n.children[k] } k elem domain(n.children) ==> n.children[k] != nil && n.children[k] elem nodes
+	if len(n.children) == 0 {
+		// @ fold acc(record(n), r)
+		// @ fold acc(forest(nodes), r)
+		// @ fold v.locked(false, nodes, r)
+		v.unlockTree(false /*@ , q, nodes, r @*/)
+		// @ fold entryBuffer(nil)
+		return nil, nil
+	}
+	// Serialize captures so scans cannot acquire file locks in different orders.
+	// Each file belongs to one directory slot.
+	n.mu.Lock( /*@ scan{n} @*/ )
+	if doneReady(done) {
+		n.mu.Unlock( /*@ scan{n} @*/ )
+		// @ fold acc(record(n), r)
+		// @ fold acc(forest(nodes), r)
+		// @ fold v.locked(false, nodes, r)
+		v.unlockTree(false /*@ , q, nodes, r @*/)
+		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
+	}
+	// @ mapLength(n.children, r/4)
+	count := len(n.children)
+	var scratch [16]memoryDirEntry // @ addressable: scratch
+	var snapshot []memoryDirEntry
+	if count > len(scratch) {
+		records, ok := allocateRecords(count)
+		if !ok {
+			n.mu.Unlock( /*@ scan{n} @*/ )
+			// @ fold acc(record(n), r)
+			// @ fold acc(forest(nodes), r)
+			// @ fold v.locked(false, nodes, r)
+			v.unlockTree(false /*@ , q, nodes, r @*/)
+			return nil, snapshotTooLarge(path)
+		}
+		snapshot = records
+	} else {
+		snapshot = scratch[:count]
+	}
+	// @ unfold scan{n}()
+	fillSnapshot(n.children, snapshot /*@ , nodes @*/)
+	// @ fold scan{n}()
+	// @ fold acc(record(n), r)
+	// @ fold acc(forest(nodes), r)
+	captureMemoryInfo(snapshot, done /*@ , nodes, r/2 @*/)
+	n.mu.Unlock( /*@ scan{n} @*/ )
+	// @ fold v.locked(false, nodes, r)
+	v.unlockTree(false /*@ , q, nodes, r @*/)
+
+	// Child locks may have delayed the capture. Check after unlocking.
+	if doneReady(done) {
+		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
+	}
+	sortSnapshot(snapshot)
+	entries, ok := allocateEntries(len(snapshot))
+	if !ok {
+		return nil, snapshotTooLarge(path)
+	}
+	// @ invariant 0 <= i && i <= len(snapshot) && acc(snapshot)
+	// @ invariant forall j int :: { &entries[j] } i <= j && j < len(entries) ==> acc(&entries[j])
+	// @ invariant forall j int :: { &entries[j] } 0 <= j && j < i ==> ownedEntry(&entries[j])
+	for i := 0; i < len(snapshot); i++ {
+		child := snapshot[i]
+		entries[i] = Entry{Name: child.name, Info: child.info.publicInfo()}
+		// @ fold ownedEntry(&entries[i])
+	}
+	// @ fold entryBuffer(entries)
+	return entries, nil
+}
+
+// @ requires len(snapshot) <= maxMemoryLen && acc(children, 1/2) && len(children) == len(snapshot) && acc(snapshot)
+// @ requires forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+// @ ensures acc(children, 1/2) && prepared(snapshot, nodes)
+func fillSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry /*@ , ghost nodes set[*memoryNode] @*/) {
+	i := 0
+	// @ invariant acc(children, 1/2) && acc(snapshot) && i == len(visited) && i <= len(snapshot) && len(children) == len(snapshot)
+	// @ invariant forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].node != nil && snapshot[j].node elem nodes
+	for name, child := range children /*@ with visited @*/ {
+		// @ assert child == children[name] && name elem domain(children)
+		// @ assert child != nil && child elem nodes
+		snapshot[i] = memoryDirEntry{name: name, node: child}
+		// @ assert snapshot[i].node == child
+		i++
+	}
+	// @ assert i == len(snapshot)
+	// @ fold prepared(snapshot, nodes)
+}
+
+// captureMemoryInfo freezes each size as it is sampled. The samples describe
+// one instant when the last file lock is acquired. On cancellation, release
+// the captured prefix before trying another file.
+//
+// @ requires 0 < r && r < 1 && acc(forest(nodes), r) && prepared(snapshot, nodes) && len(snapshot) <= maxMemoryLen
+// @ ensures acc(forest(nodes), r) && acc(snapshot)
+func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) {
+	// @ unfold prepared(snapshot, nodes)
+	count := 0
+	canceled := false
+	// @ unfold acc(forest(nodes), r)
+	// @ invariant 0 <= count && count <= len(snapshot)
+	// @ invariant forall n *memoryNode :: { record(n) } n elem nodes ==> acc(record(n), r)
+	// @ invariant forall n *memoryNode :: { n elem nodes } n elem nodes ==> linked(n, nodes)
+	// @ invariant forall i int :: { &snapshot[i] } 0 <= i && i < count ==> captured(&snapshot[i])
+	// @ invariant forall i int :: { &snapshot[i] } count <= i && i < len(snapshot) ==> acc(&snapshot[i])
+	// @ invariant forall i int :: { &snapshot[i] } count <= i && i < len(snapshot) ==> snapshot[i].node != nil && snapshot[i].node elem nodes
+	for count < len(snapshot) && !canceled {
+		if doneReady(done) {
+			canceled = true
+		} else {
+			// @ assert count < len(snapshot)
+			// @ assert acc(&snapshot[count])
+			e := &snapshot[count]
+			child := e.node
+			// @ unfold acc(record(child), r)
+			if child.kind == KindFile {
+				/*@ d := @*/ child.mu.RLock( /*@ fileBytes{child} @*/ )
+				// @ e.readPerm = d
+				// @ unfold acc(fileBytes{child}(), d)
+				e.info = child.info( /*@ r, d @*/ )
+				// @ fold acc(fileBytes{child}(), d)
+			} else {
+				e.info = child.info( /*@ r, r @*/ )
+				e.node = nil
+			}
+			// @ fold captured(e)
+			// @ fold acc(record(child), r)
+			count++
+		}
+	}
+	// @ fold acc(forest(nodes), r)
+	// @ invariant 0 <= i && i <= count && count <= len(snapshot)
+	// @ invariant forall j int :: { &snapshot[j] } i <= j && j < count ==> captured(&snapshot[j])
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> acc(&snapshot[j])
+	for i := 0; i < count; i++ {
+		// @ unfold captured(&snapshot[i])
+		child := snapshot[i].node
+		if child != nil {
+			child.mu.RUnlock( /*@ fileBytes{child}, snapshot[i].readPerm @*/ )
+		}
+		snapshot[i].node = nil
+	}
+}

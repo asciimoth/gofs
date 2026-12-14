@@ -40,3 +40,9 @@ func (m *RWMutex) RLock(ghost inv pred()) (ghost readPerm perm)
 
 requires 0 < readPerm && readPerm < 1 && m.RUnlockP(inv, readPerm) && acc(inv(), readPerm)
 func (m *RWMutex) RUnlock(ghost inv pred(), ghost readPerm perm)
+
+ghost
+requires acc(m) && *m == RWMutex{} && inv()
+ensures m.LockP(inv)
+decreases
+func (m *RWMutex) SetInv(ghost inv pred())

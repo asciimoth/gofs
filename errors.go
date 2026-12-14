@@ -64,6 +64,10 @@ func errorWrappers(err error) (singleUnwrapper, multiUnwrapper) {
 	}
 }
 
+func sameErrorType(a, b error) bool {
+	return reflect.TypeOf(a) == reflect.TypeOf(b)
+}
+
 func comparableError(err error) bool {
 	return err != nil && comparableValue(reflect.ValueOf(err))
 }
