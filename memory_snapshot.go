@@ -5,6 +5,8 @@ import (
 	"errors"
 )
 
+const inlineSnapshotSize = 16
+
 type memoryDirEntry struct {
 	name Name
 	node *memoryNode
@@ -56,7 +58,7 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	}
 	// @ mapLength(n.children, r/4)
 	count := len(n.children)
-	var scratch [16]memoryDirEntry // @ addressable: scratch
+	var scratch [inlineSnapshotSize]memoryDirEntry // @ addressable: scratch
 	var snapshot []memoryDirEntry
 	if count > len(scratch) {
 		records, ok := allocateRecords(count)
@@ -86,16 +88,19 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	if doneReady(done) {
 		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
 	}
-	sortSnapshot(snapshot)
+	var indexScratch [inlineSnapshotSize]int // @ addressable: indexScratch
+	order := snapshotOrder(snapshot, indexScratch[:])
 	entries, ok := allocateEntries(len(snapshot))
 	if !ok {
 		return nil, snapshotTooLarge(path)
 	}
 	// @ invariant 0 <= i && i <= len(snapshot) && acc(snapshot)
+	// @ invariant len(order) == len(snapshot) && acc(order)
+	// @ invariant forall j int :: { order[j] } 0 <= j && j < len(order) ==> 0 <= order[j] && order[j] < len(snapshot)
 	// @ invariant forall j int :: { &entries[j] } i <= j && j < len(entries) ==> acc(&entries[j])
 	// @ invariant forall j int :: { &entries[j] } 0 <= j && j < i ==> ownedEntry(&entries[j])
 	for i := 0; i < len(snapshot); i++ {
-		child := snapshot[i]
+		child := snapshot[order[i]]
 		entries[i] = Entry{Name: child.name, Info: child.info.publicInfo()}
 		// @ fold ownedEntry(&entries[i])
 	}

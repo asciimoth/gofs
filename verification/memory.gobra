@@ -270,8 +270,10 @@ requires count >= 0
 ensures ok ==> len(entries) == count && acc(entries)
 func allocateEntries(count int) (entries []Entry, ok bool)
 
-preserves acc(snapshot)
-func sortSnapshot(snapshot []memoryDirEntry)
+requires acc(snapshot) && acc(scratch)
+ensures acc(snapshot) && acc(order) && len(order) == len(snapshot)
+ensures forall j int :: { order[j] } 0 <= j && j < len(order) ==> 0 <= order[j] && order[j] < len(snapshot)
+func snapshotOrder(snapshot []memoryDirEntry, scratch []int) (order []int)
 
 pred prepared(snapshot []memoryDirEntry, nodes set[*memoryNode]) {
     acc(snapshot) && (forall i int :: { &snapshot[i] } 0 <= i && i < len(snapshot) ==>

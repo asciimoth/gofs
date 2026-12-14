@@ -98,7 +98,7 @@ func TestMemoryCanceledCreateAtInsertion(t *testing.T) {
 	// Exercise the publication check with the namespace lock already held,
 	// as when cancellation follows Open's initial context check.
 	v.mu.Lock()
-	node, err := v.selectFileLocked(path, OpenOptions{Create: true, Write: true}, ctx.Done())
+	node, err := v.selectFileLocked(path, OpenOptions{Create: true, Write: true}, ctx.Done(), true)
 	v.mu.Unlock()
 	if node != nil || err != context.Canceled {
 		t.Fatalf("canceled file selection = %v, %v", node, err)
@@ -109,6 +109,15 @@ func TestMemoryCanceledCreateAtInsertion(t *testing.T) {
 }
 
 func TestMemoryCancelWhileTruncateWaitsForFile(t *testing.T) {
+	for _, create := range []bool{false, true} {
+		t.Run(strconv.FormatBool(create), func(t *testing.T) {
+			checkMemoryCancelWhileTruncateWaitsForFile(t, create)
+		})
+	}
+}
+
+func checkMemoryCancelWhileTruncateWaitsForFile(t *testing.T, create bool) {
+	t.Helper()
 	v := memoryFixture()
 	path := MustPath("/dir/inner")
 	node := v.root.children[MustName("dir")].children[MustName("inner")]
@@ -122,7 +131,7 @@ func TestMemoryCancelWhileTruncateWaitsForFile(t *testing.T) {
 	out := make(chan result, 1)
 	node.mu.RLock()
 	go func() {
-		f, err := v.Open(ctx, path, OpenOptions{Write: true, Truncate: true})
+		f, err := v.Open(ctx, path, OpenOptions{Write: true, Truncate: true, Create: create})
 		out <- result{f, err}
 	}()
 	// TryRLock fails once Open is waiting for the file write lock, after
@@ -135,6 +144,21 @@ func TestMemoryCancelWhileTruncateWaitsForFile(t *testing.T) {
 			t.Fatal("Open did not wait for the file lock")
 		}
 		runtime.Gosched()
+	}
+	// A truncating open of an existing file can wait for that file while
+	// another lookup in the same namespace completes.
+	stat := make(chan error, 1)
+	go func() {
+		_, err := v.Lstat(context.Background(), Root())
+		stat <- err
+	}()
+	select {
+	case err := <-stat:
+		if err != nil {
+			t.Errorf("Lstat during blocked truncate: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("truncate blocked an unrelated lookup")
 	}
 	cancel()
 	node.mu.RUnlock()

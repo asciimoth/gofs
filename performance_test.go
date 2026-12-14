@@ -3,6 +3,8 @@ package gofs_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -85,6 +87,104 @@ func BenchmarkMemoryRegrow(b *testing.B) {
 			b.Fatal(err)
 		}
 		if err := f.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMemorySnapshot(b *testing.B) {
+	ctx := context.Background()
+	for _, count := range []int{1, 16, 1024, 8192} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			v := gofs.NewMemory()
+			defer v.Close()
+			for i := range count {
+				f, err := v.Open(ctx, gofs.MustPath(fmt.Sprintf("/file-%08d", i)), gofs.OpenOptions{Create: true})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				d, err := v.OpenDir(ctx, gofs.Root())
+				if err != nil {
+					b.Fatal(err)
+				}
+				entries, err := d.ReadDir(ctx, 0)
+				if err != nil || len(entries) != count {
+					b.Fatal(len(entries), err)
+				}
+				if err := d.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMemoryOpenExisting(b *testing.B) {
+	ctx := context.Background()
+	v := gofs.NewMemory()
+	defer v.Close()
+	path := gofs.MustPath("/file")
+	f, err := v.Open(ctx, path, gofs.OpenOptions{Create: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		b.Fatal(err)
+	}
+	for _, opts := range []struct {
+		name string
+		gofs.OpenOptions
+	}{
+		{"Read", gofs.OpenOptions{}},
+		{"Create", gofs.OpenOptions{Write: true, Create: true}},
+	} {
+		b.Run(opts.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					f, err := v.Open(ctx, path, opts.OpenOptions)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					if err := f.Close(); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkMemoryCreate(b *testing.B) {
+	ctx := context.Background()
+	const count = 256
+	paths := make([]gofs.Path, count)
+	for i := range paths {
+		paths[i] = gofs.MustPath("/" + strconv.Itoa(i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v := gofs.NewMemory()
+		for _, path := range paths {
+			f, err := v.Open(ctx, path, gofs.OpenOptions{Create: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := v.Close(); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -191,13 +191,14 @@ func openMemoryDirectorySnapshot(t *testing.T, spellings []string) (gofs.Dir, []
 	v := gofs.NewMemory()
 	names := make(map[gofs.Name]bool)
 	var want []gofs.Entry
-	info := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, Size: 1, SizeKnown: true}
+	info := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, SizeKnown: true}
 	for _, spelling := range spellings {
 		name, err := gofs.ParseName(spelling)
 		if err != nil || names[name] {
 			continue
 		}
 		names[name] = true
+		info.Size = int64(len(names))
 		want = append(want, gofs.Entry{Name: name, Info: info})
 		path, err := gofs.Root().Child(name)
 		if err != nil {
@@ -207,7 +208,7 @@ func openMemoryDirectorySnapshot(t *testing.T, spellings []string) (gofs.Dir, []
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeBytes(t, f, []byte{1})
+		writeBytes(t, f, make([]byte, info.Size))
 		if err = f.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -756,7 +757,7 @@ func TestMemoryDirectoryOrder(t *testing.T) {
 			checkDirOrder(t, order, limit, nil)
 		}
 	}
-	var wide []string
+	wide := slices.Clone(reversed)
 	for i := 31; i >= 0; i-- {
 		wide = append(wide, fmt.Sprintf("file-%d", i))
 	}

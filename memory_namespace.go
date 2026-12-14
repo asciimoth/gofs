@@ -43,19 +43,30 @@ func (v *memoryFS) lockPath(ctx context.Context, op string, path Path, write boo
 		return nil, ErrInvalidPath /*@ , nodes, r @*/
 	}
 	done = ctx.Done()
-	/*@ nodes, r = @*/ v.lockTree(write /*@ , q @*/)
+	err /*@ , nodes, r @*/ = v.lockLiveTree(ctx, op, path, write, done /*@ , q @*/)
+	return done, err /*@ , nodes, r @*/
+}
+
+// @ requires ctx != nil && 0 < q && q <= 1 && acc(v.viewState(), q)
+// @ ensures acc(v.viewState(), q) && memorySentinels()
+// @ ensures err == nil ==> v.locked(write, nodes, r) && (unfolding v.locked(write, nodes, r) in v.root != nil)
+func (v *memoryFS) lockLiveTree(ctx context.Context, op string, path Path, write bool, done memorySignal /*@ , ghost q perm @*/) (err error /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) {
+	// @ unfold acc(v.viewState(), q)
+	// @ fold acc(v.viewState(), q)
+	/*@ nodes, r = @*/
+	v.lockTree(write /*@ , q @*/)
 	// @ unfold v.locked(write, nodes, r)
 	if v.root == nil {
 		// @ fold v.locked(write, nodes, r)
 		v.unlockTree(write /*@ , q, nodes, r @*/)
-		return nil, ErrClosed /*@ , nodes, r @*/
+		return ErrClosed /*@ , nodes, r @*/
 	}
 	// @ fold v.locked(write, nodes, r)
 	if doneReady(done) {
 		v.unlockTree(write /*@ , q, nodes, r @*/)
-		return nil, contextError(ctx, op, path, ctx.Err()) /*@ , nodes, r @*/
+		return contextError(ctx, op, path, ctx.Err()) /*@ , nodes, r @*/
 	}
-	return done, nil /*@ , nodes, r @*/
+	return nil /*@ , nodes, r @*/
 }
 
 // lookup returns the selected node, or its parent and a vacant final slot.
@@ -122,28 +133,41 @@ func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions /
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "Open", path, opts.Create /*@ , q @*/)
+	// Selection of an existing file does not change the namespace. In
+	// particular, a truncating open may have to wait for that file's lock.
+	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "Open", path, false /*@ , q @*/)
 	if err != nil {
 		return nil, err
 	}
 	// @ ghost var updated set[*memoryNode]
-	node, err /*@ , updated @*/ = v.selectFileLocked(path, opts, done /*@ , nodes, r @*/)
-	v.unlockTree(opts.Create /*@ , q, updated, r @*/)
+	node, err /*@ , updated @*/ = v.selectFileLocked(path, opts, done, false /*@ , nodes, r @*/)
+	v.unlockTree(false /*@ , q, updated, r @*/)
+	if node == nil && err == nil {
+		// Only a vacant final slot requires an exclusive namespace lock.
+		// Recheck the view, cancellation and the slot after taking it.
+		err /*@ , nodes, r @*/ = v.lockLiveTree(ctx, "Open", path, true, done /*@ , q @*/)
+		if err != nil {
+			return nil, err
+		}
+		node, err /*@ , updated @*/ = v.selectFileLocked(path, opts, done, true /*@ , nodes, r @*/)
+		v.unlockTree(true /*@ , q, updated, r @*/)
+	}
 	if err == context.Canceled {
 		return nil, contextError(ctx, "Open", path, ctx.Err())
 	}
 	return node, err
 }
 
-// @ requires memorySentinels() && v.locked(opts.Create, nodes, r) && (unfolding v.locked(opts.Create, nodes, r) in v.root != nil)
-// @ ensures v.locked(opts.Create, updated, r)
-// @ ensures err == nil ==> selected != nil && acc(selected.mu.LockP(fileBytes{selected}), _)
+// @ requires memorySentinels() && v.locked(write, nodes, r) && (unfolding v.locked(write, nodes, r) in v.root != nil)
+// @ ensures v.locked(write, updated, r)
+// @ ensures err == nil && selected != nil ==> acc(selected.mu.LockP(fileBytes{selected}), _)
+// @ ensures err == nil && selected == nil ==> !write && opts.Create
 // @ ensures err != nil ==> selected == nil && updated == nodes
-func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySignal /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (selected *memoryNode, err error /*@ , ghost updated set[*memoryNode] @*/) {
-	// @ unfold v.locked(opts.Create, nodes, r)
+func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySignal, write bool /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (selected *memoryNode, err error /*@ , ghost updated set[*memoryNode] @*/) {
+	// @ unfold v.locked(write, nodes, r)
 	node, parent, name, err := v.lookup(path /*@ , nodes, r @*/)
 	if err != nil {
-		// @ fold v.locked(opts.Create, nodes, r)
+		// @ fold v.locked(write, nodes, r)
 		return nil, err /*@ , nodes @*/
 	}
 	if node != nil {
@@ -152,15 +176,18 @@ func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySign
 		selected, err = node.selectExisting(opts, done /*@ , r @*/)
 		// @ fold acc(record(node), r)
 		// @ fold acc(forest(nodes), r)
-		// @ fold v.locked(opts.Create, nodes, r)
+		// @ fold v.locked(write, nodes, r)
 		return selected, err /*@ , nodes @*/
 	}
-	// @ fold v.locked(opts.Create, nodes, r)
+	// @ fold v.locked(write, nodes, r)
 	if !opts.Create {
 		return nil, ErrNotExist /*@ , nodes @*/
 	}
 	if opts.Security.Owner.Set || opts.Security.Group.Set {
 		return nil, ErrNotSupported /*@ , nodes @*/
+	}
+	if !write {
+		return nil, nil /*@ , nodes @*/
 	}
 	mode := Mode(0600)
 	if opts.Security.Perm.Set {

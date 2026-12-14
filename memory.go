@@ -58,10 +58,20 @@ func allocateEntries(count int) ([]Entry, bool) {
 	return allocateSlice[Entry](count)
 }
 
-func sortSnapshot(snapshot []memoryDirEntry) {
-	slices.SortFunc(snapshot, func(a, b memoryDirEntry) int {
-		return strings.Compare(a.name.String(), b.name.String())
+// Sort indexes so comparisons and swaps leave the snapshot records in place.
+func snapshotOrder(snapshot []memoryDirEntry, scratch []int) []int {
+	if len(snapshot) > len(scratch) {
+		// The snapshot already occupies more bytes than this index array.
+		scratch = make([]int, len(snapshot))
+	}
+	order := scratch[:len(snapshot)]
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(snapshot[a].name.String(), snapshot[b].name.String())
 	})
+	return order
 }
 
 // doneReady polls a context's Done channel without calling user code under the view lock.
