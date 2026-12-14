@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -130,6 +131,9 @@ func checkRetiredFile(t *testing.T, fd *os.File, data []byte) {
 	}
 	expectLinuxFailure(t, err, nil, os.ErrClosed, EffectUnknown)
 	expectLinuxFailure(t, f.Close(), nil, os.ErrClosed, EffectUnknown)
+	if f.path.IsValid() {
+		t.Fatal("failed Close retained the file path")
+	}
 	if err := f.Close(); err != ErrClosed {
 		t.Fatalf("repeat close = %v", err)
 	}
@@ -154,6 +158,29 @@ func checkRetiredFile(t *testing.T, fd *os.File, data []byte) {
 	_, err = readLocalTarget(fd)
 	if !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("readlink on retired fd: %v", err)
+	}
+}
+
+func TestLinuxTimeOutsideTime32(t *testing.T) {
+	if strconv.IntSize != 32 {
+		t.Skip("requires a 32-bit timespec")
+	}
+	fd, err := os.CreateTemp(t.TempDir(), "time")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	before, err := fd.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int64{-1<<31 - 1, 1 << 31} {
+		if err := linuxSetTime(fd, time.Unix(seconds, 0)); err != ErrNotSupported {
+			t.Fatalf("set seconds %d: %v", seconds, err)
+		}
+		if after, err := fd.Stat(); err != nil || !after.ModTime().Equal(before.ModTime()) {
+			t.Fatalf("timestamp changed after refusal: %v, %v", after, err)
+		}
 	}
 }
 

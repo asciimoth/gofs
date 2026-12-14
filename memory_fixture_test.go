@@ -1041,6 +1041,33 @@ func TestMemoryWriteGrowth(t *testing.T) {
 	}
 }
 
+// Model overwrites, suffix replacements and sparse writes with a fresh
+// zero-filled slice. The implementation may instead reuse stale capacity.
+func FuzzMemoryWriteGrowth(f *testing.F) {
+	for _, start := range []uint16{0, 2, 3, 5, 8, 9} {
+		f.Add(uint16(3), uint16(5), start, []byte("xyz"))
+	}
+	f.Add(uint16(4096), uint16(0), uint16(4096), []byte("x"))
+	f.Add(uint16(4096), uint16(0), uint16(4095), []byte("xyz"))
+	f.Fuzz(func(t *testing.T, length, spare, offset uint16, payload []byte) {
+		n, start := int(length), int(offset)
+		payload = payload[:min(len(payload), 8192)]
+		capacity := n + int(spare)
+		data := bytes.Repeat([]byte{0xff}, capacity)[:n:capacity]
+		for i := range data {
+			data[i] = byte(i)
+		}
+		end := start + len(payload)
+		want := make([]byte, max(n, end))
+		copy(want, data)
+		copy(want[start:], payload)
+		got, next, ok := writeMemory(data, payload, start)
+		if !ok || next != end || !bytes.Equal(got, want) {
+			t.Fatalf("write %d bytes at %d in len=%d cap=%d: got len=%d end=%d ok=%t", len(payload), start, n, cap(data), len(got), next, ok)
+		}
+	})
+}
+
 func TestUnrepresentableMemorySnapshot(t *testing.T) {
 	if entries, ok := allocateSlice[Entry](math.MaxInt); ok || entries != nil {
 		t.Fatal("unexpectedly allocated an unrepresentable snapshot")
@@ -1048,6 +1075,9 @@ func TestUnrepresentableMemorySnapshot(t *testing.T) {
 }
 
 func TestMemoryOverflowRefusal(t *testing.T) {
+	if n, ok := memoryResizeLength(math.MaxInt); !ok || n != math.MaxInt {
+		t.Fatalf("maximum representable length = %d, %t", n, ok)
+	}
 	checkMemoryOverflowRefusal(t, math.MaxInt, []byte{7})
 	if strconv.IntSize == 64 {
 		// The sum fits in int but the backing allocation exceeds maxAlloc.
@@ -1226,6 +1256,25 @@ func TestMemoryAppendCapacity(t *testing.T) {
 	}
 }
 
+func TestMemoryNativeGrowth(t *testing.T) {
+	// Outside the medium append policy, compare against the running
+	// Go version's append growth instead of assuming an allocator size.
+	for _, tc := range []struct{ length, start, extra int }{
+		{4095, 4095, 1},       // Exactly 4 KiB.
+		{1 << 20, 1 << 20, 1}, // Larger than 1 MiB.
+		{4096, 4095, 2},       // Replace the last byte.
+		{2048, 2048, 2049},    // Payload larger than the buffer.
+	} {
+		data := make([]byte, tc.length)
+		p := make([]byte, tc.extra)
+		want := append(data[:tc.start], p...)
+		got, _, ok := writeMemory(data, p, tc.start)
+		if !ok || cap(got) != cap(want) {
+			t.Errorf("growth %+v: capacity %d, ok=%t, want %d", tc, cap(got), ok, cap(want))
+		}
+	}
+}
+
 func TestMemorySnapshotOrderRefresh(t *testing.T) {
 	v := NewMemory().(*memoryFS)
 	defer v.Close()
@@ -1260,6 +1309,9 @@ func TestMemorySnapshotOrderRefresh(t *testing.T) {
 	}
 	if entries := scan(); entries[0].Info.Mode.Perm() != 0500 || first[0].Info.Mode.Perm() != 0700 {
 		t.Fatal("cached order did not preserve independent metadata snapshots")
+	}
+	if v.root.dir.order != cache {
+		t.Fatal("metadata change discarded the name order")
 	}
 	if err := v.Rename(ctx, a, b, RenameOptions{}); err != nil {
 		t.Fatal(err)

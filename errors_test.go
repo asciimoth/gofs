@@ -236,6 +236,10 @@ func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
 	if got := e.Error(); got != want {
 		t.Fatalf("Error() = %q, want %q", got, want)
 	}
+	e.Err = nil
+	if got := e.Error(); got != want {
+		t.Fatalf("Error() without a cause = %q, want %q", got, want)
+	}
 	distinct := errors.New(code.Error())
 	e.Err = distinct
 	if e.Error() != want || !errors.Is(e, distinct) || !errors.Is(e, code) {

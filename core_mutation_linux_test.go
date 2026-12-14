@@ -250,7 +250,11 @@ func TestLocalMutationLimits(t *testing.T) {
 	}
 	checkMutation(t, v.Remove(ctx, filePath), nil)
 	for _, target := range []string{"", "a\x00b", strings.Repeat("t", unix.PathMax)} {
-		requireLocalError(t, v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget(target), gofs.SymlinkOptions{}), gofs.ErrInvalidLink)
+		err := v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget(target), gofs.SymlinkOptions{})
+		requireLocalError(t, err, gofs.ErrInvalidLink)
+		if errors.Is(err, syscall.ENAMETOOLONG) {
+			t.Fatal("unrepresentable link text reached the filesystem")
+		}
 	}
 	for _, security := range []gofs.CreateSecurity{{Perm: gofs.WithMode(0)}, {Access: gofs.OwnerOnly}} {
 		requireLocalError(t, v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget("x"), gofs.SymlinkOptions{Security: security}), gofs.ErrNotSupported)

@@ -78,6 +78,25 @@ func TestLinuxOpenOperandBounds(t *testing.T) {
 	}
 }
 
+func TestLinuxStreamAccessFlags(t *testing.T) {
+	for _, tc := range []struct {
+		opts   OpenOptions
+		access int
+	}{
+		{OpenOptions{}, unix.O_RDONLY},
+		{OpenOptions{Read: true}, unix.O_RDONLY},
+		{OpenOptions{Write: true}, unix.O_WRONLY},
+		{OpenOptions{Read: true, Write: true}, unix.O_RDWR},
+	} {
+		flags := streamFlags(tc.opts)
+		for _, mode := range []uint64{flags.regular, flags.nonblock, flags.create, uint64(flags.reopen)} {
+			if int(mode&unix.O_ACCMODE) != tc.access {
+				t.Errorf("stream flags for %+v = %#x, want access %#x", tc.opts, mode, tc.access)
+			}
+		}
+	}
+}
+
 func TestLinuxStreamDiagnosticQuotesOperand(t *testing.T) {
 	host := t.TempDir()
 	const name = "line\nraw\xff"
@@ -440,6 +459,8 @@ func TestLinuxOpenConfirmsEntryKind(t *testing.T) {
 		{"dir", syscall.EISDIR, ErrIsDir},
 		{"link", syscall.ELOOP, ErrSymlink},
 		{"fifo", linuxWrongType(), ErrNotSupported},
+		{"fifo", syscall.ENXIO, ErrNotSupported},
+		{"dir", syscall.ENXIO, nil},
 		{"dir", syscall.ENOENT, nil},
 		{"link", syscall.EISDIR, nil},
 		{"fifo", syscall.ELOOP, nil},
@@ -502,13 +523,16 @@ func checkDirectoryOpenFailure(t *testing.T, number uint16, present bool) {
 		t.Fatal(err)
 	}
 	cause := syscall.Errno(number)
+	var pin *os.File
 	fd, err := openLocalDirectory(root, MustPath("/dir"), func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
 		if flags == linuxReadDirFlags {
 			return nil, cause
 		}
-		return linuxOpenat2(dir, name, flags, mode)
+		selected, err := linuxOpenat2(dir, name, flags, mode)
+		pin = selected
+		return selected, err
 	})
-	if fd != nil || root.Fd() != ^uintptr(0) {
+	if fd != nil || root.Fd() != ^uintptr(0) || (pin != nil && pin.Fd() != ^uintptr(0)) {
 		t.Fatalf("failed directory open leaked a descriptor: %v, %v", fd, err)
 	}
 	var code error
@@ -1141,8 +1165,8 @@ func TestLinuxDirectoryCancellationBetweenChildren(t *testing.T) {
 		if err := d.Close(); err != nil {
 			t.Error(err)
 		}
-		if d.pending != nil || d.terminal != nil || d.path.IsValid() {
-			t.Error("closed directory retained names, error or path")
+		if d.pending != nil || d.terminal != nil || d.path.IsValid() || d.ids != (localIDs{}) {
+			t.Error("closed directory retained names, error, path or principals")
 		}
 	})
 	ctx, cancel := context.WithCancelCause(context.Background())

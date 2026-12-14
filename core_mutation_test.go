@@ -144,6 +144,13 @@ func FuzzMemoryDirectoryRights(f *testing.F) {
 			checkMutation(t, v.Rename(ctx, filePath, source, gofs.RenameOptions{}), nil)
 		} else {
 			checkMutation(t, sub.Remove(ctx, filePath), change)
+			// Reverse the direction with a writable source parent. Neither
+			// insertion nor replacement may change either directory.
+			writeBytes(t, openFile(t, v, gofs.OpenOptions{Create: true, Write: true}), []byte("outside"))
+			checkMutation(t, v.Rename(ctx, filePath, gofs.MustPath("/dir/new"), gofs.RenameOptions{}), change)
+			checkMutation(t, v.Rename(ctx, filePath, source, gofs.RenameOptions{Replace: true}), change)
+			checkRemaining(t, openFile(t, v, gofs.OpenOptions{}), "outside")
+			checkMutation(t, v.Remove(ctx, filePath), nil)
 		}
 		checkMutation(t, sub.Chmod(ctx, gofs.Root(), 0700), nil)
 		checkRemaining(t, openFile(t, sub, gofs.OpenOptions{}), "kept")

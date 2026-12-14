@@ -72,6 +72,7 @@ func TestTextValidation(t *testing.T) {
 func TestNilTextReceivers(t *testing.T) {
 	var n *gofs.Name
 	var p *gofs.Path
+	var target *gofs.LinkTarget
 	for _, tc := range []struct {
 		decode func([]byte) error
 		input  string
@@ -81,6 +82,8 @@ func TestNilTextReceivers(t *testing.T) {
 		{n.UnmarshalJSON, `"a"`, gofs.ErrInvalidName},
 		{p.UnmarshalText, "/a", gofs.ErrInvalidPath},
 		{p.UnmarshalJSON, `"/a"`, gofs.ErrInvalidPath},
+		{target.UnmarshalText, "", gofs.ErrInvalidLink},
+		{target.UnmarshalJSON, `"a"`, gofs.ErrInvalidLink},
 	} {
 		if err := tc.decode([]byte(tc.input)); !errors.Is(err, tc.want) {
 			t.Errorf("nil receiver decoding %q returned %v, want %v", tc.input, err, tc.want)

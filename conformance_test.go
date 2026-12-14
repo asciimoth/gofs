@@ -27,30 +27,59 @@ func TestMemoryConformance(t *testing.T) {
 }
 
 func TestConformanceScenarioSelection(t *testing.T) {
+	p := fullProfile
 	for _, tc := range []struct {
-		name   string
-		enable gofs.ConformanceScenarios
+		name     string
+		enable   gofs.ConformanceScenarios
+		requires []*bool
 	}{
-		{"scenario/git", gofs.ConformanceScenarios{Git: true}},
-		{"scenario/database", gofs.ConformanceScenarios{Database: true}},
-		{"scenario/rsync", gofs.ConformanceScenarios{Rsync: true}},
-		{"scenario/log-rotation", gofs.ConformanceScenarios{LogRotation: true}},
+		{"scenario/git", gofs.ConformanceScenarios{Git: true}, []*bool{&p.Exclusive, &p.Mkdir, &p.Rename, &p.Remove}},
+		{"scenario/database", gofs.ConformanceScenarios{Database: true}, []*bool{&p.Exclusive, &p.Size, &p.Resize, &p.Remove}},
+		{"scenario/rsync", gofs.ConformanceScenarios{Rsync: true}, []*bool{&p.Exclusive, &p.Rename, &p.Remove, &p.Chmod, &p.SetModTime}},
+		{"scenario/log-rotation", gofs.ConformanceScenarios{LogRotation: true}, []*bool{&p.Append, &p.Coherent, &p.Rename}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := &control{name: tc.name}
-			p := fullProfile
 			p.Scenarios = gofs.ConformanceScenarios{}
 			gofs.RunConformance(probe, p, func(*control) gofs.FS {
 				t.Fatal("disabled scenario requested a fixture")
 				return nil
 			})
 			p.Scenarios = tc.enable
-			p.Writable = false
-			gofs.RunConformance(probe, p, func(*control) gofs.FS {
-				return gofs.ConformanceMemory(true)
+			for _, flag := range append(tc.requires, &p.Writable) {
+				*flag = false
+				probe.diagnostics = nil
+				gofs.RunConformance(probe, p, func(*control) gofs.FS {
+					return gofs.ConformanceMemory(true)
+				})
+				if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "requires Writable") {
+					t.Errorf("profile %+v: missing prerequisite diagnostics = %q", p, probe.diagnostics)
+				}
+				*flag = true
+			}
+		})
+	}
+}
+
+func TestConformanceOptionalCases(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile gofs.ConformanceProfile
+	}{
+		{"rename-race", gofs.ConformanceProfile{Writable: true, Rename: true}},
+		{"exclusive-race", gofs.ConformanceProfile{Writable: true, Exclusive: true}},
+		{"byte-names", gofs.ConformanceProfile{Writable: true, ByteNames: true}},
+		{"coherent-cursors", gofs.ConformanceProfile{Writable: true, Coherent: true, Truncate: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &control{name: tc.name}
+			calls := 0
+			gofs.RunConformance(probe, tc.profile, func(*control) gofs.FS {
+				calls++
+				return gofs.ConformanceMemory(false)
 			})
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "requires Writable") {
-				t.Fatalf("missing prerequisite diagnostics = %q", probe.diagnostics)
+			if calls != 1 || len(probe.diagnostics) != 0 {
+				t.Fatalf("fixtures = %d, diagnostics = %q", calls, probe.diagnostics)
 			}
 		})
 	}
@@ -127,7 +156,7 @@ type corruptWrite struct {
 }
 
 func (f corruptWrite) Write(p []byte) (int, error) {
-	if strings.HasPrefix(string(p), f.prefix) {
+	if len(p) > 0 && strings.HasPrefix(string(p), f.prefix) {
 		p = append([]byte(nil), p...)
 		p[int(f.index)%len(p)] ^= 1
 	}
@@ -141,6 +170,18 @@ type faultyFile struct {
 
 func (f faultyFile) Read(p []byte) (int, error) { return f.read(p) }
 
+// EOF on a zero-byte read is legal only at exhaustion. Keep access and
+// closure errors from the underlying file in both test cases.
+type emptyReadEOF struct{ gofs.File }
+
+func (f emptyReadEOF) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	if len(p) == 0 && err == nil {
+		err = io.EOF
+	}
+	return n, err
+}
+
 type failingClose struct{ gofs.File }
 
 func (f failingClose) Close() error {
@@ -153,6 +194,19 @@ func (f failingClose) Close() error {
 type shortWriter struct{ gofs.File }
 
 func (f shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+type failedWriter struct{ gofs.File }
+
+func (f failedWriter) Write(p []byte) (int, error) { return len(p), io.ErrClosedPipe }
+
+type positionedFile struct {
+	gofs.File
+	io.ReaderAt
+}
+
+type positionedWriter struct{ gofs.File }
+
+func (f positionedWriter) WriteAt([]byte, int64) (int, error) { return 0, gofs.ErrPermission }
 
 type mutatingWriter struct {
 	gofs.File
@@ -257,6 +311,24 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"short-append", "concurrent-append", "block 0: append", func(f gofs.File) gofs.File {
 			return shortWriter{f}
 		}},
+		{"short-write", "overwrite", "input after call", func(f gofs.File) gofs.File {
+			return shortWriter{f}
+		}},
+		{"failed-write", "overwrite", io.ErrClosedPipe.Error(), func(f gofs.File) gofs.File {
+			return failedWriter{f}
+		}},
+		{"failed-append", "concurrent-append", io.ErrClosedPipe.Error(), func(f gofs.File) gofs.File {
+			return failedWriter{f}
+		}},
+		{"torn-append", "concurrent-append", "invalid append block", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "", value}
+		}},
+		{"read-only-writer-at", "open/00000000/file", "WriterAt", func(f gofs.File) gofs.File {
+			return positionedWriter{File: f}
+		}},
+		{"append-writer-at", "open/00100010/file", "WriterAt", func(f gofs.File) gofs.File {
+			return positionedWriter{File: f}
+		}},
 		{"write-input", "overwrite", "input after call", func(f gofs.File) gofs.File {
 			return mutatingWriter{f, value}
 		}},
@@ -275,12 +347,7 @@ func conformanceFaults(value byte) []conformanceFault {
 			}}
 		}},
 		{"premature-empty-eof", "open/00000000/file", "empty read", func(f gofs.File) gofs.File {
-			return faultyFile{f, func(p []byte) (int, error) {
-				if len(p) == 0 {
-					return 0, io.EOF
-				}
-				return f.Read(p)
-			}}
+			return emptyReadEOF{f}
 		}},
 		{"positioned-read", "independent-reads", "ReadAt(3)", func(f gofs.File) gofs.File {
 			return movingReader{f}
@@ -332,6 +399,112 @@ func TestConformanceDetectsFaults(t *testing.T) {
 	}
 }
 
+// Neither built-in backend implements ReaderAt. Exercise a valid optional
+// implementation too, so rejecting every positioned read cannot pass.
+func TestConformancePositionedRead(t *testing.T) {
+	probe := &control{name: "independent-reads"}
+	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+		return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+			return positionedFile{f, strings.NewReader("abcde")}
+		}}
+	})
+	if len(probe.diagnostics) != 0 {
+		t.Fatal(probe.diagnostics)
+	}
+}
+
+func TestConformanceEmptyReadAtEOF(t *testing.T) {
+	probe := &control{name: "open/00000100/missing"}
+	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+		return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+			return emptyReadEOF{f}
+		}}
+	})
+	if len(probe.diagnostics) != 0 {
+		t.Fatal(probe.diagnostics)
+	}
+}
+
+type faultyStat struct {
+	gofs.FS
+	alter func(gofs.Info, error) (gofs.Info, error)
+}
+
+func (v faultyStat) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
+	return v.alter(v.FS.Lstat(ctx, p))
+}
+
+// Even a correct final file cannot excuse observing a partial append,
+// an impossible length or a missing size during coherent writes.
+func TestConformanceAppendObservations(t *testing.T) {
+	for _, tc := range []struct {
+		size  int64
+		known bool
+	}{{0, false}, {-32, true}, {1, true}, {1 << 20, true}} {
+		probe := &control{name: "concurrent-append"}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+				info.SizeKnown, info.Size = tc.known, tc.size
+				return info, err
+			}}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "stat during append") {
+			t.Errorf("observation %+v: diagnostics = %q", tc, probe.diagnostics)
+		}
+	}
+}
+
+func TestConformanceCancellationOutcome(t *testing.T) {
+	// Preserve the caller's cause, but break one other part of the
+	// cancellation contract in each case.
+	for _, failure := range []*gofs.OpError{
+		{Effect: gofs.EffectNone, Err: gofs.ErrNotExist},
+		{Effect: gofs.EffectNone, Code: gofs.ErrNotExist, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
+		{Effect: gofs.EffectUnknown, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
+	} {
+		probe := &control{name: "validation"}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+				if errors.Is(err, context.Canceled) {
+					return info, failure
+				}
+				return info, err
+			}}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "Lstat /:") {
+			t.Errorf("cancellation %+v: diagnostics = %q", failure, probe.diagnostics)
+		}
+	}
+}
+
+// A profile may allow omitted sizes. Any size that is reported must
+// still agree with the five bytes in the fixture.
+func FuzzConformanceFileSize(f *testing.F) {
+	for flags := range byte(4) {
+		f.Add(flags, int64(5))
+		f.Add(flags, int64(-1))
+	}
+	f.Fuzz(func(t *testing.T, flags byte, size int64) {
+		p := fullProfile
+		p.KnownSize = flags&1 != 0
+		known := flags&2 != 0
+		probe := &control{name: "open/00000000/file"}
+		gofs.RunConformance(probe, p, func(*control) gofs.FS {
+			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+				info.SizeKnown, info.Size = known, size
+				return info, err
+			}}
+		})
+		if known && size != 5 || !known && p.KnownSize {
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "want size 5") {
+				t.Fatalf("missing size diagnostic: %q", probe.diagnostics)
+			}
+		} else if len(probe.diagnostics) != 0 {
+			t.Fatal(probe.diagnostics)
+		}
+	})
+}
+
 func FuzzConformanceFaults(f *testing.F) {
 	for i := range conformanceFaults(0) {
 		f.Add(byte(i), byte(5))
@@ -346,7 +519,7 @@ func FuzzConformanceFaults(f *testing.F) {
 // requested combination reached the backend, particularly for invalid flags.
 type openMatrix struct {
 	*control
-	calls map[gofs.Path]map[gofs.OpenOptions]bool
+	calls map[string]bool
 }
 
 func (m *openMatrix) Run(name string, check func(*openMatrix)) bool {
@@ -363,15 +536,21 @@ type recordingOpens struct {
 }
 
 func (v recordingOpens) Open(ctx context.Context, p gofs.Path, o gofs.OpenOptions) (gofs.File, error) {
-	if v.matrix.calls[p] == nil {
-		v.matrix.calls[p] = make(map[gofs.OpenOptions]bool)
+	var bits byte
+	for i, set := range []bool{o.Read, o.Write, o.Create, o.Exclusive, o.Truncate, o.Append, o.RegularOnly, o.Coherent} {
+		if set {
+			bits |= 1 << i
+		}
 	}
-	v.matrix.calls[p][o] = true
+	// Ignore the additional ordinary opens used to check the contents.
+	if name := fmt.Sprintf("open/%08b%s", bits, p); name == v.matrix.name {
+		v.matrix.calls[name] = true
+	}
 	return v.FS.Open(ctx, p, o)
 }
 
 func TestConformanceOpenMatrix(t *testing.T) {
-	m := &openMatrix{&control{}, make(map[gofs.Path]map[gofs.OpenOptions]bool)}
+	m := &openMatrix{&control{}, make(map[string]bool)}
 	gofs.RunConformance(m, fullProfile, func(*openMatrix) gofs.FS {
 		return recordingOpens{gofs.ConformanceMemory(true), m}
 	})
@@ -379,8 +558,10 @@ func TestConformanceOpenMatrix(t *testing.T) {
 		t.Fatal(m.diagnostics)
 	}
 	for _, p := range []gofs.Path{filePath, gofs.MustPath("/missing")} {
-		if len(m.calls[p]) != 256 {
-			t.Errorf("Open(%v) exercised %d distinct flag combinations, want 256", p, len(m.calls[p]))
+		for bits := range 256 {
+			if name := fmt.Sprintf("open/%08b%s", bits, p); !m.calls[name] {
+				t.Fatalf("missing matching Open call for %s", name)
+			}
 		}
 	}
 }

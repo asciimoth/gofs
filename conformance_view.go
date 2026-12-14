@@ -35,6 +35,8 @@ func (c *conformance) invalid() {
 		{Append: true}, {Truncate: true}, {Exclusive: true},
 		{Security: CreateSecurity{Access: OwnerOnly}},
 		{Security: CreateSecurity{Perm: WithMode(0)}},
+		{Security: CreateSecurity{Owner: foreignOwner()}},
+		{Security: CreateSecurity{Group: foreignOwner()}},
 		{Write: true, Create: true, Truncate: true, Security: CreateSecurity{Perm: WithMode(01000)}},
 		{Create: true, Security: CreateSecurity{Owner: WithPrincipal(PrincipalID{})}},
 	} {

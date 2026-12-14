@@ -60,7 +60,9 @@ func (c *conformance) coreValidation() {
 		c.result("Mkdir invalid security", v.Mkdir(c.ctx, missing, bad), ErrInvalidOptions)
 		c.result("CreateSymlink invalid security", v.CreateSymlink(c.ctx, missing, LinkTarget{}, SymlinkOptions{Security: bad}), ErrInvalidOptions)
 		c.result("Chown absent", v.Chown(c.ctx, file, OptionalPrincipal{}, OptionalPrincipal{}), ErrInvalidOptions)
-		c.result("Chown malformed", v.Chown(c.ctx, file, foreignOwner(), WithPrincipal(PrincipalID{})), ErrInvalidOptions)
+		malformed := WithPrincipal(PrincipalID{})
+		c.result("Chown malformed owner", v.Chown(c.ctx, file, malformed, foreignOwner()), ErrInvalidOptions)
+		c.result("Chown malformed group", v.Chown(c.ctx, file, foreignOwner(), malformed), ErrInvalidOptions)
 	}
 }
 
@@ -87,6 +89,8 @@ func (c *conformance) namespace() {
 	create, remove := c.mutationError(c.profile.Mkdir), c.mutationError(c.profile.Remove)
 	if c.profile.Writable && c.profile.Mkdir {
 		c.result("Mkdir foreign owner", v.Mkdir(ctx, dir, CreateSecurity{Owner: foreignOwner()}), ErrNotSupported)
+		c.missing(v, dir)
+		c.result("Mkdir foreign group", v.Mkdir(ctx, dir, CreateSecurity{Group: foreignOwner()}), ErrNotSupported)
 		c.missing(v, dir)
 	}
 	c.result("Mkdir private", v.Mkdir(ctx, dir, CreateSecurity{Access: OwnerOnly}), create)

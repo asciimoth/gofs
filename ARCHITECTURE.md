@@ -378,11 +378,16 @@ Kernel-specific races and injected syscall faults stay in Linux tests.
 The runner itself is outside the Gobra proof set.
 
 `FuzzConformance` varies the profile and read chunk size.
+`FuzzConformanceFileSize` checks that the runner accepts missing sizes
+only when the profile allows them and rejects incorrect reported sizes.
 [`FuzzConformanceFaults`](conformance_test.go) exercises negative controls
 including shared offsets, impossible counts, false lengths, skipped
 resizes, late failures and silent data corruption in each scenario.
-Each control requires the diagnostic for the
-injected fault. [Linux fuzz tests](core_mutation_linux_test.go) also run
+Each control requires the diagnostic for the injected fault.
+[`FuzzMemoryWriteGrowth`](memory_fixture_test.go) compares overwrites and
+extensions against a fresh zero-filled buffer, including when a gap
+overlaps stale bytes in spare capacity.
+[Linux fuzz tests](core_mutation_linux_test.go) also run
 core cases on moved subviews and compare mutation sequences against
 memory after each step.
 
