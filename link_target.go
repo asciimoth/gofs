@@ -6,41 +6,12 @@ package gofs
 // validation of the target as a path expression.
 type LinkTarget struct{ raw string }
 
+// @ ensures target.raw == raw
+
 // NewLinkTarget preserves raw bytes without validating or cleaning them.
-func NewLinkTarget(raw string) LinkTarget { return LinkTarget{raw: raw} }
+func NewLinkTarget(raw string) (target LinkTarget) { return LinkTarget{raw: raw} }
+
+// @ ensures raw == t.raw
 
 // String returns the original bytes.
-func (t LinkTarget) String() string { return t.raw }
-
-// ASCII escapes bytes as in [Path.ASCII], leaving every slash in place.
-func (t LinkTarget) ASCII() (string, error) {
-	text, ok := boundedASCII(t.raw, maxPathLen)
-	if !ok {
-		return "", ErrInvalidLink
-	}
-	return text, nil
-}
-
-// MarshalText returns the canonical ASCII spelling, including for JSON keys.
-func (t LinkTarget) MarshalText() ([]byte, error) {
-	return marshalASCII(t.raw, ErrInvalidLink)
-}
-
-// UnmarshalText accepts only the canonical ASCII spelling. Invalid input
-// gives ErrInvalidLink and leaves the receiver unchanged.
-func (t *LinkTarget) UnmarshalText(text []byte) error {
-	return t.setDecoded(decodeASCII(text))
-}
-
-// UnmarshalJSON requires a JSON string containing the canonical ASCII spelling.
-func (t *LinkTarget) UnmarshalJSON(data []byte) error {
-	return t.setDecoded(decodeJSONText(data))
-}
-
-func (t *LinkTarget) setDecoded(raw string, ok bool) error {
-	if t == nil || !ok {
-		return ErrInvalidLink
-	}
-	*t = NewLinkTarget(raw)
-	return nil
-}
+func (t LinkTarget) String() (raw string) { return t.raw }

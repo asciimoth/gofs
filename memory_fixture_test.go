@@ -1,6 +1,7 @@
 package gofs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -105,6 +106,74 @@ func TestMemoryCanceledCreateAtInsertion(t *testing.T) {
 	}
 	if _, err := v.Lstat(context.Background(), path); err != ErrNotExist {
 		t.Fatalf("Lstat after canceled creation = %v, want ErrNotExist", err)
+	}
+}
+
+func TestMemoryCancelBeforeCreateRecheck(t *testing.T) {
+	checkCreateRecheck(t, "new", true)
+}
+
+func FuzzMemoryCreateRecheck(f *testing.F) {
+	f.Add("new", true)
+	f.Add("byte-\xff", false)
+	f.Fuzz(checkCreateRecheck)
+}
+
+// Hold a read lock so Open can observe a vacant slot but must queue
+// for the write lock before publishing.
+func checkCreateRecheck(t *testing.T, suffix string, exclusive bool) {
+	t.Helper()
+	v := memoryFixture()
+	defer v.Close()
+	name := "new-" + strings.NewReplacer("/", "_", "\x00", "_").Replace(suffix)
+	p := MustPath("/dir/" + name)
+	cancelWaitingWriter(t, v.mu, ErrExist, func(ctx context.Context) error {
+		h, err := v.Open(ctx, p, OpenOptions{Create: true, Exclusive: exclusive})
+		if h != nil {
+			h.Close()
+			return errors.New("canceled creation returned a handle")
+		}
+		return err
+	})
+	if _, err := v.Lstat(context.Background(), p); err != ErrNotExist {
+		t.Fatalf("slot after canceled creation: %v", err)
+	}
+}
+
+// A second reader can enter until the writer queues. Cancel while the
+// first read lock still keeps the mutation from reaching its commit point.
+func cancelWaitingWriter(t *testing.T, mu *sync.RWMutex, cause error, change func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	result := make(chan error, 1)
+	mu.RLock()
+	go func() { result <- change(ctx) }()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for mu.TryRLock() {
+		mu.RUnlock()
+		select {
+		case err := <-result:
+			mu.RUnlock()
+			t.Fatalf("mutation returned before acquiring the write lock: %v", err)
+		case <-deadline.C:
+			mu.RUnlock()
+			t.Fatal("mutation did not wait for the write lock")
+		default:
+			runtime.Gosched()
+		}
+	}
+	cancel(cause)
+	mu.RUnlock()
+	select {
+	case err := <-result:
+		code, effect := Classify(err)
+		if code != nil || effect != EffectNone || !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
+			t.Fatalf("canceled mutation = %v (%v, %v)", err, code, effect)
+		}
+	case <-deadline.C:
+		t.Fatal("mutation did not return after releasing the lock")
 	}
 }
 
@@ -409,7 +478,7 @@ func fixtureDirectory() *memoryNode {
 	}
 }
 
-// The core has no directory or link creation primitive. Build the fixture
+// Include a special node unavailable through public creation. Build the fixture
 // before handing out any references, then exercise the normal public methods.
 func memoryFixture() *memoryFS {
 	v := NewMemory().(*memoryFS)
@@ -872,6 +941,7 @@ func TestMemoryCancellationDiagnosticsInSubview(t *testing.T) {
 
 func FuzzMemoryWriteEnd(f *testing.F) {
 	f.Add(math.MaxInt, 1)
+	f.Add(math.MaxInt-1, 1)
 	f.Add(math.MaxInt-2, 2)
 	f.Add(0, 0)
 	f.Fuzz(func(t *testing.T, start, size int) {
@@ -883,10 +953,48 @@ func FuzzMemoryWriteEnd(f *testing.F) {
 		if ok != (sum <= math.MaxInt) || ok && uint64(end) != sum {
 			t.Fatal(start, size, end, ok)
 		}
-		if !ok && size <= 64 {
+		// On 64-bit platforms the final addressable offset fits in int
+		// but exceeds the maximum backing allocation.
+		if size > 0 && size <= 64 && (!ok || strconv.IntSize == 64 && end == math.MaxInt) {
 			checkMemoryOverflowRefusal(t, start, make([]byte, size))
 		}
 	})
+}
+
+func TestMemoryReadBoundary(t *testing.T) {
+	checkMemoryRead(t, []byte("abc"), 3, 0)
+	checkMemoryRead(t, []byte("abc"), 1, 4)
+	checkMemoryRead(t, []byte("abc"), math.MaxInt, 1)
+}
+
+func FuzzMemoryReadBoundary(f *testing.F) {
+	f.Add([]byte("abc"), 3, byte(0))
+	f.Add([]byte("abc"), 1, byte(4))
+	f.Add([]byte("abc"), math.MaxInt, byte(1))
+	f.Fuzz(checkMemoryRead)
+}
+
+// Compare the locked byte operation against a reader at the same offset,
+// including the untouched suffix of the caller's destination.
+func checkMemoryRead(t *testing.T, data []byte, offset int, size byte) {
+	t.Helper()
+	if offset < 0 {
+		return
+	}
+	got := bytes.Repeat([]byte{0xff}, int(size))
+	want := bytes.Clone(got)
+	reader := bytes.NewReader(data)
+	if _, err := reader.Seek(int64(offset), io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	n, err := readMemory(data, got, offset)
+	count, expectedErr := reader.Read(want)
+	if size == 0 {
+		expectedErr = nil // gofs permits a zero-length read even past EOF.
+	}
+	if n != count || err != expectedErr || !bytes.Equal(got, want) {
+		t.Fatalf("read at %d = %d, %v, %x, want %d, %v, %x", offset, n, err, got, count, expectedErr, want)
+	}
 }
 
 func TestMemoryWriteGrowth(t *testing.T) {
@@ -1037,10 +1145,42 @@ func ConformanceMemory(links bool) FS {
 	dir.dir.children[MustName("inner")] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("inside")}
 	children[MustName("dir")] = dir
 	if links {
-		// The current core observes link kinds without reading their targets.
-		for _, name := range []string{"link", "dangling"} {
-			children[MustName(name)] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
+		for name, target := range map[string]string{"link": "dir", "dangling": "missing"} {
+			children[MustName(name)] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink | 0777, target: NewLinkTarget(target)}
 		}
 	}
 	return v
+}
+
+func TestMemoryCancelBeforeResize(t *testing.T) {
+	v := memoryFixture()
+	defer v.Close()
+	f, err := v.Open(context.Background(), MustPath("/dir/inner"), OpenOptions{Read: true, Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	node := f.(*memoryFile).node
+	cancelWaitingWriter(t, &node.mu, ErrNotExist, func(ctx context.Context) error {
+		return f.Truncate(ctx, 0)
+	})
+	if data, err := io.ReadAll(f); err != nil || string(data) != "old" {
+		t.Fatalf("after cancellation: %q, %v", data, err)
+	}
+}
+
+func TestMemoryCanceledEntryInsertion(t *testing.T) {
+	v := memoryFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p := MustPath("/dir/new")
+	v.mu.Lock()
+	err := v.insertEntry(p, CreateSecurity{}, KindDirectory, LinkTarget{}, ctx.Done())
+	v.mu.Unlock()
+	if err != context.Canceled {
+		t.Fatalf("canceled insertion: %v", err)
+	}
+	if _, err := v.Lstat(context.Background(), p); err != ErrNotExist {
+		t.Fatalf("after cancellation: %v", err)
+	}
 }

@@ -24,6 +24,21 @@ type ConformanceProfile struct {
 	KnownSize bool // Require sizes for regular files in Lstat and ReadDir.
 	Symlinks  bool // Include both links described in RunConformance.
 	ByteNames bool // Exercise arbitrary byte names on a writable view.
+
+	// Size requires exact handle lengths independently of KnownSize.
+	// Resize covers File.Truncate, independently of open-time Truncate.
+	Size, Resize bool
+	// Unclaimed mutations on a writable view must give ErrNotSupported.
+	// Mkdir includes OwnerOnly and explicit permission bits. Rename
+	// includes both vacancy and replacement policies.
+	Mkdir, Remove, Rename, CreateSymlink bool
+	Chmod, SetModTime                    bool
+	LinkChmod                            bool // Chmod also changes a link's own permissions.
+	LinkSetModTime                       bool // SetModTime also changes a link's own timestamp.
+	Chown                                bool // Allow reapplying reported owner and group together or separately.
+
+	// Scenarios adds application workloads to the core cases.
+	Scenarios ConformanceScenarios
 }
 
 // RunConformance checks the current [FS], [File] and [Dir] contracts in
@@ -61,6 +76,29 @@ func RunConformance[T interface {
 	run("lifetime", (*conformance).lifetime)
 	run("directory", (*conformance).directory)
 	run("independent-reads", (*conformance).independentReads)
+	run("core-validation", (*conformance).coreValidation)
+	run("mutation-traversal", (*conformance).traversalChanges)
+	run("namespace", (*conformance).namespace)
+	run("rename", (*conformance).renameCases)
+	run("links", (*conformance).links)
+	run("metadata", (*conformance).metadataChanges)
+	run("length", (*conformance).length)
+	scenarios := profile.Scenarios
+	if scenarios.Git {
+		run("scenario/git", (*conformance).git)
+	}
+	if scenarios.Database {
+		run("scenario/database", (*conformance).database)
+	}
+	if scenarios.Rsync {
+		run("scenario/rsync", (*conformance).rsync)
+	}
+	if scenarios.LogRotation {
+		run("scenario/log-rotation", (*conformance).logRotation)
+	}
+	if profile.Writable && profile.Rename {
+		run("rename-race", (*conformance).renameRace)
+	}
 	if profile.Writable {
 		run("overwrite", (*conformance).overwrite)
 		run("nested-create", (*conformance).nestedCreate)

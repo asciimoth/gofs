@@ -75,19 +75,39 @@ func TestLocalPrincipalReuse(t *testing.T) {
 	}
 }
 
-func FuzzLocalMode(f *testing.F) {
-	types := []struct {
-		native uint32
-		kind   Kind
-		mode   Mode
-	}{
-		{unix.S_IFREG, KindFile, 0}, {unix.S_IFDIR, KindDirectory, os.ModeDir},
-		{unix.S_IFLNK, KindSymlink, os.ModeSymlink}, {unix.S_IFIFO, KindOther, os.ModeNamedPipe},
-		{unix.S_IFSOCK, KindOther, os.ModeSocket}, {unix.S_IFBLK, KindOther, os.ModeDevice},
-		{unix.S_IFCHR, KindOther, os.ModeDevice | os.ModeCharDevice}, {0, KindOther, os.ModeIrregular},
+var localModeCases = []struct {
+	native uint32
+	kind   Kind
+	mode   Mode
+}{
+	{unix.S_IFREG, KindFile, 0}, {unix.S_IFDIR, KindDirectory, os.ModeDir},
+	{unix.S_IFLNK, KindSymlink, os.ModeSymlink}, {unix.S_IFIFO, KindOther, os.ModeNamedPipe},
+	{unix.S_IFSOCK, KindOther, os.ModeSocket}, {unix.S_IFBLK, KindOther, os.ModeDevice},
+	{unix.S_IFCHR, KindOther, os.ModeDevice | os.ModeCharDevice}, {0, KindOther, os.ModeIrregular},
+}
+
+func TestLocalSpecialModes(t *testing.T) {
+	const special = os.ModeSticky | os.ModeSetuid | os.ModeSetgid
+	for _, tc := range localModeCases {
+		mode := tc.mode | special | 0751
+		st := unix.Statx_t{Mask: unix.STATX_TYPE | unix.STATX_MODE, Mode: uint16(tc.native | 07751)}
+		info, err := localInfo(st, &localIDs{})
+		if err != nil || info.Kind != tc.kind || !info.ModeKnown || info.Mode != mode {
+			t.Fatalf("native mode %#o = %+v, %v, want %v", st.Mode, info, err, mode)
+		}
+		if bits, ok := linuxPermissionBits(info.Mode &^ os.ModeType); !ok || bits != 07751 {
+			t.Fatalf("permissions of %v = %#o, %t", info.Mode, bits, ok)
+		}
+		st.Mask = unix.STATX_MODE
+		if got, err := localInfo(st, &localIDs{}); got != (Info{}) || err != ErrNotSupported {
+			t.Fatalf("missing type returned %+v, %v", got, err)
+		}
 	}
+}
+
+func FuzzLocalMode(f *testing.F) {
 	const all = uint32(unix.STATX_BASIC_STATS)
-	for i := range types {
+	for i := range localModeCases {
 		f.Add(uint8(i), uint16(07777), all, uint64(0), int64(-1), uint32(999999999))
 		f.Add(uint8(i), uint16(0644), all, uint64(1)<<32, int64(1)<<31, uint32(1))
 	}
@@ -110,7 +130,7 @@ func FuzzLocalMode(f *testing.F) {
 		f.Add(uint8(0), uint16(0600), all, tc.size, tc.sec, tc.nsec)
 	}
 	f.Fuzz(func(t *testing.T, which uint8, permissions uint16, mask uint32, size uint64, sec int64, nsec uint32) {
-		entry := types[int(which)%len(types)]
+		entry := localModeCases[int(which)%len(localModeCases)]
 		bits := uint32(permissions) & 07777
 		kind, mode := localMode(entry.native | bits)
 		if kind != entry.kind || mode.Type() != entry.mode || mode.Perm() != Mode(bits&0777) {
@@ -157,16 +177,29 @@ func FuzzLocalMode(f *testing.F) {
 
 // Exercise the fallback on hosts where the normal lookup always uses statx.
 func TestLocalLegacyMetadata(t *testing.T) {
+	checkLegacyMetadata(t, []byte("abc"), 1<<30, 123456789)
+}
+
+func FuzzLocalLegacyMetadata(f *testing.F) {
+	f.Add([]byte("abc"), int32(1<<30), uint32(123456789))
+	f.Add([]byte{}, int32(0), uint32(0))
+	f.Add([]byte("x"), int32(-1), uint32(999999999))
+	f.Fuzz(checkLegacyMetadata)
+}
+
+func checkLegacyMetadata(t *testing.T, data []byte, seconds int32, nanos uint32) {
+	t.Helper()
+	data = data[:min(len(data), 65536)]
 	host := t.TempDir()
 	f, err := os.Create(host + "/file")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.WriteString("abc"); err != nil {
+	if _, err := f.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	stamp := time.Unix(1<<30, 123456789)
+	stamp := time.Unix(int64(seconds), int64(nanos%1e9))
 	if err := os.Chtimes(f.Name(), stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
@@ -195,12 +228,21 @@ func TestLocalLegacyMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 		info, err := localInfo(st, &localIDs{})
-		if err != nil || info.Kind != KindFile || !info.SizeKnown || info.Size != 3 || !info.ModeKnown || info.Mode != native.Mode() {
+		if err != nil || info.Kind != KindFile || !info.SizeKnown || info.Size != int64(len(data)) || !info.ModeKnown || info.Mode != native.Mode() {
 			t.Fatalf("legacy stat %q = %+v, %v", tc.name, info, err)
 		}
 		if info.ModTimeKnown != (strconv.IntSize == 64) || (info.ModTimeKnown && !info.ModTime.Equal(wantTime)) {
 			t.Fatalf("legacy time %q = %v, known %t on %d-bit, stored %v", tc.name, info.ModTime, info.ModTimeKnown, strconv.IntSize, wantTime)
 		}
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localLegacyStat(int(d.Fd()), "file"); err != syscall.ENOENT {
+		t.Fatalf("removed file lookup: %v", err)
+	}
+	if st, err := localLegacyStat(int(f.Fd()), ""); err != nil || st.Size != uint64(len(data)) {
+		t.Fatalf("stat after unlink: %+v, %v", st, err)
 	}
 }
 

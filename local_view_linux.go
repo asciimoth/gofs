@@ -40,6 +40,8 @@ func openLocalPath(p Path) (view FS, err error) {
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(p.value) > 0
+// @ ensures err == nil ==> validFlags(o) && validSecurity(o.Security)
 // @ ensures err == nil ==> f != nil && f.fileState(o.readable(), o.Write)
 // @ ensures err != nil ==> f == nil
 func (v *localFS) Open(ctx context.Context, p Path, o OpenOptions /*@ , ghost q perm @*/) (f File, err error) {
@@ -63,6 +65,7 @@ func (v *localFS) Open(ctx context.Context, p Path, o OpenOptions /*@ , ghost q 
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(p.value) > 0
 // @ ensures err == nil ==> child != nil && child.viewState()
 // @ ensures err != nil ==> child == nil
 func (v *localFS) Sub(ctx context.Context, p Path /*@ , ghost q perm @*/) (child FS, err error) {
@@ -75,6 +78,7 @@ func (v *localFS) Sub(ctx context.Context, p Path /*@ , ghost q perm @*/) (child
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(p.value) > 0
 // @ ensures err == nil ==> d != nil && d.dirState(false)
 // @ ensures err != nil ==> d == nil
 func (v *localFS) OpenDir(ctx context.Context, p Path /*@ , ghost q perm @*/) (d Dir, err error) {
@@ -93,7 +97,11 @@ func (v *localFS) OpenDir(ctx context.Context, p Path /*@ , ghost q perm @*/) (d
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-func (v *localFS) Lstat(ctx context.Context, p Path /*@ , ghost q perm @*/) (Info, error) {
+// @ ensures err == nil ==> ctx != nil && len(p.value) > 0
+// @ ensures err != nil ==> result == Info{}
+// @ ensures err == nil ==> KindFile <= result.Kind && result.Kind <= KindOther
+// @ ensures result.SizeKnown ==> result.Kind == KindFile && result.Size >= 0
+func (v *localFS) Lstat(ctx context.Context, p Path /*@ , ghost q perm @*/) (result Info, err error) {
 	f, err := v.selectPathFD(ctx, "Lstat", p, linuxLstatFlags) // @ with: q
 	if err != nil {
 		return Info{}, err
@@ -155,7 +163,7 @@ func (v *localFS) retain(ctx context.Context, op string, p Path /*@ , ghost q pe
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-// @ ensures err == nil ==> result != nil && localSentinels()
+// @ ensures err == nil ==> result != nil && localSentinels() && ctx != nil && len(p.value) > 0
 func (v *localFS) selectPathFD(ctx context.Context, op string, p Path, flags uint64 /*@ , ghost q perm @*/) (result *os.File, err error) {
 	// @ share result, err
 	root, err := v.ref(ctx, op, p) // @ with: q

@@ -15,6 +15,7 @@ type memoryDir struct {
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 // @ ensures err == nil ==> d != nil && d.dirState(false)
 // @ ensures err != nil ==> d == nil
 func (v *memoryFS) OpenDir(ctx context.Context, path Path /*@ , ghost q perm @*/) (d Dir, err error) {

@@ -14,6 +14,8 @@ type memoryFile struct {
 //
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+// @ ensures err == nil ==> validFlags(opts) && validSecurity(opts.Security)
 // @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
 // @ ensures err != nil ==> f == nil
 func (v *memoryFS) Open(ctx context.Context, path Path, opts OpenOptions /*@ , ghost q perm @*/) (f File, err error) {

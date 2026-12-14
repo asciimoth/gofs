@@ -8,7 +8,12 @@ go test -c -tags gofs_mounts -o "$work/gofs.test" .
 for fs in ext4 xfs btrfs; do
     # A sparse 512 MiB image accommodates the XFS and Btrfs minimum sizes.
     truncate -s 512M "$work/$fs.img"
-    "mkfs.$fs" -q "$work/$fs.img"
+    if [ "$fs" = ext4 ]; then
+        # A small block size also exercises a symlink limit below PATH_MAX.
+        mkfs.ext4 -q -b 1024 "$work/$fs.img"
+    else
+        "mkfs.$fs" -q "$work/$fs.img"
+    fi
     mkdir "$work/$fs"
 done
 mkdir "$work/tmpfs"

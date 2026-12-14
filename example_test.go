@@ -39,6 +39,40 @@ func ExampleNewMemory() {
 	// Output: hello
 }
 
+func ExampleFS_Rename() {
+	ctx := context.Background()
+	root := gofs.NewMemory()
+	defer func() {
+		if err := root.Close(); err != nil {
+			panic(err)
+		}
+	}()
+	if err := root.Mkdir(ctx, gofs.MustPath("/archive"), gofs.CreateSecurity{}); err != nil {
+		panic(err)
+	}
+	active := gofs.MustPath("/app.log")
+	archived := gofs.MustPath("/archive/app.log")
+	log, err := root.Open(ctx, active, gofs.OpenOptions{Write: true, Create: true})
+	if err != nil {
+		panic(err)
+	}
+	// The default policy refuses to overwrite an existing archive.
+	if err := root.Rename(ctx, active, archived, gofs.RenameOptions{}); err != nil {
+		panic(errors.Join(err, log.Close()))
+	}
+	// Writes through the original handle still reach the moved file.
+	_, err = io.WriteString(log, "last line\n")
+	if err := errors.Join(err, log.Close()); err != nil {
+		panic(err)
+	}
+	info, err := root.Lstat(ctx, archived)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(archived, info.Size)
+	// Output: /archive/app.log 10
+}
+
 func ExampleDir_ReadDir() {
 	ctx := context.Background()
 	root := gofs.NewMemory()

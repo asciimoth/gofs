@@ -16,10 +16,12 @@ type multiUnwrapper interface {
 //
 // @ requires typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
 // @ ensures typeOf(leaf) == type[*OpError] ==> acc(readableBoundary(leaf), _)
+// @ ensures old(err) == nil ==> leaf == nil
 // @ ensures typeOf(old(err)) == type[*OpError] ==> leaf == old(err)
 func singleCause(err error) (leaf error) {
 	// @ ghost initial := err
 	// @ invariant typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
+	// @ invariant initial == nil ==> err == nil
 	// @ invariant typeOf(initial) == type[*OpError] ==> err == initial
 	for {
 		if _, ok := err.(*OpError); ok {
@@ -44,6 +46,7 @@ func singleCause(err error) (leaf error) {
 // @ preserves typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
 // @ ensures code == nil || isComparable(code)
 // @ ensures effect <= EffectApplied
+// @ ensures err == nil ==> code == nil && effect == EffectUnknown
 // @ ensures typeOf(err) == type[*OpError] ==> (unfolding acc(readableBoundary(err), _) in
 // @     boundaryResult(err.(*OpError), code, effect))
 

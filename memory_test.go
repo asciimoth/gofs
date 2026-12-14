@@ -224,6 +224,18 @@ func openMemoryDirectorySnapshot(t *testing.T, spellings []string) (gofs.Dir, []
 			t.Fatal(err)
 		}
 	}
+	// A second scan may reuse the name order, but must sample new sizes.
+	after, err := v.OpenDir(ctx, gofs.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := after.ReadDir(ctx, 0)
+	if err != nil || len(entries) != len(want) {
+		t.Fatalf("after truncation: %v, %v", entries, err)
+	}
+	if err := after.Close(); err != nil {
+		t.Fatal(err)
+	}
 	extra := "extra"
 	for names[gofs.MustName(extra)] {
 		extra += "_"
@@ -241,6 +253,13 @@ func openMemoryDirectorySnapshot(t *testing.T, spellings []string) (gofs.Dir, []
 	slices.SortFunc(want, func(a, b gofs.Entry) int {
 		return strings.Compare(a.Name.String(), b.Name.String())
 	})
+	for i, entry := range entries {
+		expected := want[i]
+		expected.Info.Size = 0
+		if entry != expected {
+			t.Fatalf("after truncation entry %d = %+v, want %+v", i, entry, expected)
+		}
+	}
 	return d, want
 }
 
@@ -378,6 +397,14 @@ func checkDirOrder(t *testing.T, spellings []string, batch int, operations []byt
 func FuzzMemoryDirectory(f *testing.F) {
 	f.Add([]byte{}, uint8(0), []byte{})
 	f.Add([]byte("b\x00\xff\x00a\x00//."), uint8(0), []byte{})
+	// Exercise the transition from the inline snapshot to cached order.
+	for _, count := range []int{16, 17, 32} {
+		names := make([]byte, 0, 2*count)
+		for i := count; i > 0; i-- {
+			names = append(names, byte('A'+i), 0)
+		}
+		f.Add(names, uint8(3), []byte{0, 2, 3, 1})
+	}
 	// Read a batch, reject invalid arguments, cancel, then resume.
 	f.Add([]byte("a\x00a\xff\x00b\x00é\x00e\u0301"), uint8(10), []byte{0, 1, 0, 255, 1, 1, 2, 1, 3, 0, 0, 1, 3, 1, 0, 1})
 	// Close early, then check argument validation and a valid read.

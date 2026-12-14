@@ -1,15 +1,17 @@
 package gofs
 
 import "os"
+import "strings"
 import "context"
 import "io"
 import "math"
+import "time"
 import "syscall"
 import "golang.org/x/sys/unix"
 
 pred (f *localFile) fileState(read, write bool) {
     acc(f) && read == (f.file != nil && f.read) && write == (f.file != nil && f.write) &&
-        (f.file != nil) == (read || write) && ErrClosed != nil && ErrPermission != nil && isComparable(io.EOF)
+        (f.file != nil) == (read || write) && localSentinels()
 }
 
 (*localFile) implements File {}
@@ -32,10 +34,12 @@ ghost
 decreases
 pure func localSentinels() bool {
     return isComparable(os.ErrPermission) && isComparable(os.ErrNotExist) &&
-        ErrInvalidPath != nil && ErrClosed != nil && ErrPermission != nil &&
+        ErrInvalidPath != nil && ErrInvalidLink != nil &&
+        ErrClosed != nil && ErrPermission != nil &&
         ErrInvalidOptions != nil && isComparable(ErrInvalidOptions) &&
         io.EOF != nil && isComparable(io.EOF) && ErrIsDir != nil && ErrExist != nil &&
-        isComparable(ErrClosed) && ErrClosed != io.EOF && ErrInvalidOptions != io.EOF && isComparable(ErrConflict) && ErrNotSupported != nil && isComparable(ErrNotSupported)
+        isComparable(ErrClosed) && ErrClosed != io.EOF && ErrInvalidOptions != io.EOF &&
+        isComparable(ErrConflict) && ErrNotSupported != nil && isComparable(ErrNotSupported)
 }
 
 pred rootSlot(v *localFS) { acc(&v.root) }
@@ -89,6 +93,51 @@ func localAuthority() string
 // AND and OR on two uint32 operands always produce another uint32.
 ghost
 ensures forall a, b uint32 :: { a & b } 0 <= a && a <= 0xffffffff && 0 <= b && b <= 0xffffffff ==> 0 <= (a & b) && (a & b) <= 0xffffffff
+ensures forall a, b uint32 :: { a | b } 0 <= a && a <= 0xffffffff && 0 <= b && b <= 0xffffffff ==> 0 <= (a | b) && (a | b) <= 0xffffffff
 ensures forall a, b Mode :: { a | b } 0 <= a && a <= 0xffffffff && 0 <= b && b <= 0xffffffff ==> 0 <= (a | b) && (a | b) <= 0xffffffff
 decreases
 func uint32BitBounds()
+
+// Syscall adapters borrow pinned descriptors. The checked layer bounds
+// all caller-sized operands before the native string conversion.
+requires dir != nil && len(name) < syscall.PathMax
+func rawLinuxOpenSameMount(dir *os.File, name string) (*os.File, error)
+
+requires fd != nil
+func linuxSizeSupport(fd *os.File) error
+
+requires dir != nil && len(name) < syscall.PathMax
+func linuxMkdir(dir *os.File, name string, mode Mode) error
+
+requires dir != nil && len(name) < syscall.PathMax
+func linuxUnlink(dir *os.File, name string, directory bool) error
+
+requires dir != nil
+func linuxCheckRenameParent(dir *os.File) error
+
+func linuxRenameDetails(src, dst Path, err error) (string, error)
+
+requires from != nil && to != nil && len(oldName) < syscall.PathMax && len(newName) < syscall.PathMax
+func linuxRename(from *os.File, oldName string, to *os.File, newName string, replace bool) error
+
+ghost
+decreases
+pure func noNUL(raw string) bool {
+    return !strings.ContainsByte(raw, 0, len(raw))
+}
+
+requires dir != nil && len(name) < syscall.PathMax && len(text) > 0 && len(text) < syscall.PathMax && noNUL(text)
+func linuxSymlink(dir *os.File, name, text string) error
+
+requires fd != nil && len(buf) > 0
+preserves acc(buf)
+func linuxReadlink(fd *os.File, buf []byte) (int, error)
+
+requires fd != nil
+func linuxChmod(fd *os.File, mode uint32) error
+
+requires fd != nil && (owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group)
+func linuxChown(fd *os.File, owner, group OptionalPrincipal) error
+
+requires fd != nil
+func linuxSetTime(fd *os.File, t time.Time) error

@@ -21,17 +21,24 @@ pure func boundaryResult(e *OpError, code error, effect Effect) bool {
 
 // Only dynamic interface detection is opaque. Allow either kind of wrapper
 // or neither. Unwrap results and the number of children are unconstrained.
-func errorWrappers(err error) (singleUnwrapper, multiUnwrapper)
+ensures err == nil ==> single == nil && multi == nil
+func errorWrappers(err error) (single singleUnwrapper, multi multiUnwrapper)
 
 // The Go package initializes each core sentinel with a comparable pointer.
 ghost
 decreases
+pure func initializedCode(err error) bool {
+    return err != nil && isComparable(err)
+}
+
+ghost
+decreases
 pure func classifierSentinels() bool {
-    return isComparable(ErrInvalidPath) && isComparable(ErrInvalidName) && isComparable(ErrNameTooLong) && isComparable(ErrInvalidLink) &&
-        isComparable(ErrInvalidOptions) && isComparable(ErrNotExist) && isComparable(ErrExist) &&
-        isComparable(ErrNotDir) && isComparable(ErrIsDir) && isComparable(ErrNotEmpty) &&
-        isComparable(ErrNotSymlink) && isComparable(ErrSameFile) && isComparable(ErrSymlink) &&
-        isComparable(ErrSymlinkLoop) && isComparable(ErrEscape) && isComparable(ErrPermission) &&
-        isComparable(ErrNotSupported) && isComparable(ErrCrossDevice) && isComparable(ErrConflict) &&
-        isComparable(ErrLocked) && isComparable(ErrClosed)
+    return initializedCode(ErrInvalidPath) && initializedCode(ErrInvalidName) && initializedCode(ErrNameTooLong) &&
+        initializedCode(ErrInvalidLink) && initializedCode(ErrInvalidOptions) && initializedCode(ErrNotExist) && initializedCode(ErrExist) &&
+        initializedCode(ErrNotDir) && initializedCode(ErrIsDir) && initializedCode(ErrNotEmpty) &&
+        initializedCode(ErrNotSymlink) && initializedCode(ErrSameFile) && initializedCode(ErrSymlink) &&
+        initializedCode(ErrSymlinkLoop) && initializedCode(ErrEscape) && initializedCode(ErrPermission) &&
+        initializedCode(ErrNotSupported) && initializedCode(ErrCrossDevice) && initializedCode(ErrConflict) &&
+        initializedCode(ErrLocked) && initializedCode(ErrClosed)
 }

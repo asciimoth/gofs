@@ -106,3 +106,10 @@ func (s CreateSecurity) Equal(other CreateSecurity) (equal bool) {
 func samePrincipal(a, b OptionalPrincipal) bool {
 	return a.Set == b.Set && (!a.Set || a.Value == b.Value)
 }
+
+// @ decreases
+// @ ensures valid == ((owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group))
+// @ pure
+func validOwnership(owner, group OptionalPrincipal) (valid bool) {
+	return (owner.Set || group.Set) && owner.valid() && group.valid()
+}

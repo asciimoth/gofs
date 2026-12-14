@@ -299,6 +299,8 @@ func FuzzOpError(f *testing.F) {
 		f.Add(byte(i), byte(i%4), []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9})
 	}
 	f.Add(byte(0), byte(0), []byte{8, 2}) // errors.Join discards a nil child.
+	f.Add(byte(1), byte(1), []byte{3})    // Marshal a complete diagnostic.
+	f.Add(byte(2), byte(2), []byte{10, 11})
 	f.Fuzz(func(t *testing.T, selection, rawEffect byte, steps []byte) {
 		code := coreCodes[int(selection)%len(coreCodes)]
 		var err error = code
@@ -308,7 +310,7 @@ func FuzzOpError(f *testing.F) {
 			if i == 32 {
 				break
 			}
-			switch step % 10 {
+			switch step % 12 {
 			case 0:
 				err = fmt.Errorf("trace: %w", err)
 			case 1:
@@ -321,7 +323,7 @@ func FuzzOpError(f *testing.F) {
 				err = errors.Join(err, code)
 			case 3, 4:
 				want = code
-				if step%10 == 4 {
+				if step%12 == 4 {
 					want = nil
 				}
 				effect = gofs.Effect(rawEffect)
@@ -360,6 +362,13 @@ func FuzzOpError(f *testing.F) {
 					t.Fatal("missing diagnostic")
 				}
 				want, effect = nil, gofs.EffectUnknown
+			case 10:
+				// The second array element makes this particular code unsafe to compare.
+				err = &gofs.OpError{Code: extensionError{[2]any{code, steps}}, Effect: gofs.EffectNone}
+				want, effect = nil, gofs.EffectUnknown
+			case 11:
+				want, effect = zeroSizeArrayError{}, gofs.EffectNone
+				err = &gofs.OpError{Code: want, Effect: effect}
 			}
 			checkClass(t, err, want, effect)
 		}

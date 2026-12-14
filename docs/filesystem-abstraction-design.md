@@ -498,7 +498,7 @@ file such as Linux `/proc/version` can report zero and still produce data.
 Even a regular file with an accurate size can change after observation.
 Read through EOF for complete contents. Never use `Info.Size` alone to
 skip a read, decide that copying is complete or enforce a byte limit.
-The proposed `File.Size` has a separate exact length contract.
+`File.Size` has a separate exact length contract.
 
 **Acquisition and ownership.** `Open`, `OpenDir`, `Sub` and constructors that
 return an error transfer a usable, independently owned object on success. On
@@ -851,8 +851,8 @@ method must respect its access mode and the view's policy.
 `Rename` moves one namespace entry. It never falls back to copy and delete. The
 proposed [`Move` helper](#moving-an-entry-across-mounts) offers that policy to
 callers who explicitly accept it. **No-replace is the default on every
-backend.** An authorized move with byte-identical paths succeeds as a no-op
-after checking that the source exists and is movable. Preserve root, mount,
+backend.** A rename with byte-identical paths succeeds as a no-op when the
+source exists and the backend authorizes the no-op. Preserve root, mount,
 closure, traversal and policy errors. For different paths with
 `RenameOptions{}`, the backend can claim the destination only
 while it is vacant. If another writer claims it first, or if it already holds an
@@ -872,7 +872,7 @@ apply.
 | Destination or move | `Replace: false` (default) | `Replace: true` |
 | --- | --- | --- |
 | Vacant destination under a valid parent | Move | Move |
-| Byte-identical paths to an existing movable entry | Succeed without mutation | Succeed without mutation |
+| Byte-identical paths to an existing entry | Succeed without mutation | Succeed without mutation |
 | Different spelling of the same slot or a hard link to the same object | `ErrExist` | Succeed as a no-op. Both names retain their bindings. |
 | Distinct, occupied non-directory | `ErrExist` | A non-directory replaces it. A directory source gives `ErrNotDir`. |
 | Distinct, occupied directory | `ErrExist` | A non-directory source gives `ErrIsDir`. A directory replaces an empty directory or gets `ErrNotEmpty`. |
@@ -881,10 +881,11 @@ On Windows, an alias created during the call can change how native
 rename treats the spelling of a name. See the [Windows alias race](#windows-removal-rename-and-publication).
 A distinct competing destination remains protected under no-replace.
 
-Moving a directory into its own subtree gives `ErrInvalidPath`. An ordinary
-rename across mount instances gives `ErrCrossDevice`. A successful move carries
-the source object's metadata. For atomic visibility at the destination,
-use [atomic rename](#7-visibility-durability-and-remote-failures).
+Moving a directory into its own subtree gives `ErrInvalidPath` after the
+vacancy check. With replacement disabled, an occupied descendant gives
+`ErrExist`. An ordinary rename across mount instances gives `ErrCrossDevice`.
+A successful move carries the source object's metadata. For atomic visibility
+at the destination, use [atomic rename](#7-visibility-durability-and-remote-failures).
 
 ### Subview lifetime and confinement
 
@@ -1450,7 +1451,8 @@ decision it needs to make before performing the operation.
 
 A path `Lstat` can select a different object after a rename. Seeking to the end
 to measure size also disturbs a shared cursor. Use `f.Size(ctx)` for an
-exact handle-relative length, including zero.
+exact handle-relative length, including zero. On error, `Size` returns
+zero, so check the error before interpreting the length.
 
 `Chmod`, `Chown` and `SetModTime` address the entry itself. On a final symlink
 they must update the link’s own metadata or return `ErrNotSupported` with both
@@ -2563,6 +2565,11 @@ a move guard alone never disqualifies a nested path.
 | Ordinary rename | After exact-path no-ops, use `renameat2` with `RENAME_NOREPLACE` for the default policy. With `Replace: true`, use flags zero or the equivalent `renameat`. In each case pass the selected parent and one basename for each operand. Map the source/destination kind mismatches to the [rename outcomes](#rename). Preserve native cross-mount refusal. An occupied-destination precheck cannot implement no-replace. [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) |
 | `RenameAtomic` | Use the same native rename as above when it provides atomic destination visibility. Enforce no-replace at submission when requested. Both names may transiently point to the moved file. [Linux rename visibility](https://man7.org/linux/man-pages/man2/rename.2.html) |
 | `WriteAtomic` | For a vacant name prefer a linkable `O_TMPFILE` in the selected directory and publish with `linkat` using a supported descriptor source. Omit `O_EXCL` on the anonymous open. Otherwise use a protected staging name and no-replace rename. For an existing file apply the [replacement checks](#publishing-an-atomic-write) separately. [Anonymous staging](https://man7.org/linux/man-pages/man2/open.2.html) · [Publishing by descriptor](https://man7.org/linux/man-pages/man2/link.2.html) |
+
+For an identical-path rename, Linux checks parent access and uses a literal
+lookup with `RESOLVE_NO_XDEV` to refuse an active mount point. The kernel's
+same-slot rename confirms source existence. Entry-specific restrictions such
+as sticky-directory ownership can still deny a subsequent move to a new name.
 
 An explicit `Sub("/data")` changes which directory the caller authorizes as
 root. A helper executing `RemoveAll("/data/tree")` on the original view keeps
@@ -4565,9 +4572,24 @@ interfaces. Retain platform-specific setup and observations in each fixture.
 2. **Atomicity, durability and ownership.** Add `WriteAtomic`, `RenameAtomic`,
    `Sync`, `CheckDirSync`, `SyncDir` and `TryLockExclusive`. Qualify each
    guarantee independently. Test competing operations, ambiguous outcomes and
-   cleanup. Use the manifest workload to check file and directory barriers on
-   profiles that offer them.
-   [Database storage contracts](#database-storage-contracts)
+   cleanup. When milestone 10 introduces `Sync`, add these opt-in conformance
+   scenarios for profiles that offer the corresponding barriers under the
+   [database storage contracts](#database-storage-contracts).
+
+   - **File fsync.** Write and sync two batches on one open handle, resize,
+     sync again and check that the cursor stays in place. Verify the length
+     and bytes after reopening.
+     Inject a writeback error and require subsequent syncs on that handle
+     to retain the failure.
+   - **Database journal.** Sync the rollback journal and its directory entry
+     before overwriting pages. Sync the database before removing the journal,
+     then sync its directory. Inject failures at each barrier and check which
+     recovery data remains available.
+   - **Durable publication.** Extend the staged file transfer and manifest
+     workloads with directory preflight, file sync, checked close, atomic
+     rename and a barrier on the original bound directory. Stop on any error.
+     Check visible names and contents separately from recovery after restart.
+
 3. **Follow-on work.** Use the appendix’s **Proposed additions** as the backlog
    for bounded reads, reusable views, streaming and fallback helpers,
    single-writer operations, copy/delete moves and polling. Qualify each adopted

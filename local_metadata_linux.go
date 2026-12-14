@@ -16,7 +16,10 @@ import (
 // one basename supplied by getdents and inspects the literal child.
 //
 // @ requires dir != nil
-func statLocalAt(dir *os.File, name string) (Info, error) {
+// @ ensures err != nil ==> info == Info{}
+// @ ensures err == nil ==> KindFile <= info.Kind && info.Kind <= KindOther
+// @ ensures info.SizeKnown ==> info.Kind == KindFile && info.Size >= 0
+func statLocalAt(dir *os.File, name string) (info Info, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	return statLocalOnThread(dir, name, &localIDs{authority: localAuthority()})
@@ -38,7 +41,10 @@ type localID struct {
 //
 // @ requires dir != nil
 // @ preserves acc(ids)
-func statLocalOnThread(dir *os.File, name string, ids *localIDs) (Info, error) {
+// @ ensures err != nil ==> info == Info{}
+// @ ensures err == nil ==> KindFile <= info.Kind && info.Kind <= KindOther
+// @ ensures info.SizeKnown ==> info.Kind == KindFile && info.Size >= 0
+func statLocalOnThread(dir *os.File, name string, ids *localIDs) (info Info, err error) {
 	if len(name) >= syscall.PathMax {
 		return Info{}, syscall.ENAMETOOLONG
 	}

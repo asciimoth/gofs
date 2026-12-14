@@ -28,7 +28,7 @@ func (f *File) Readdirnames(limit int) (names []string, err error)
 ensures err == nil ==> fd != nil
 func OpenFile(name string, flags uint64, mode uint32) (fd *File, err error)
 
-requires f != nil
+requires f != nil && size >= 0
 func (f *File) Truncate(size int64) error
 
 type PathError struct { Op, Path string; Err error }

@@ -64,16 +64,16 @@ func (c *conformance) openFlags(p Path, opts OpenOptions) {
 // do not establish a change, and timestamps can use different locations.
 func (c *conformance) unchanged(before, after Info) {
 	if before.ModeKnown && after.ModeKnown {
-		c.require(before.Mode == after.Mode, "refused open changed mode from %v to %v", before.Mode, after.Mode)
+		c.require(before.Mode == after.Mode, "mode changed from %v to %v", before.Mode, after.Mode)
 	}
 	if before.ModTimeKnown && after.ModTimeKnown {
-		c.require(before.ModTime.Equal(after.ModTime), "refused open changed modification time from %v to %v", before.ModTime, after.ModTime)
+		c.require(before.ModTime.Equal(after.ModTime), "modification time changed from %v to %v", before.ModTime, after.ModTime)
 	}
 	if before.Owner.Set && after.Owner.Set {
-		c.require(before.Owner == after.Owner, "refused open changed owner from %v to %v", before.Owner, after.Owner)
+		c.require(before.Owner == after.Owner, "owner changed from %v to %v", before.Owner, after.Owner)
 	}
 	if before.Group.Set && after.Group.Set {
-		c.require(before.Group == after.Group, "refused open changed group from %v to %v", before.Group, after.Group)
+		c.require(before.Group == after.Group, "group changed from %v to %v", before.Group, after.Group)
 	}
 }
 
@@ -224,10 +224,18 @@ func (c *conformance) appendStream() {
 	c.firstByte(rw, 'a')
 	c.write(rw, nil)
 	c.write(rw, []byte{})
+	// Resizing an append handle must preserve both its read offset and
+	// placement of the next write, including after a refusal.
+	want := "abcde"
+	c.result("resize append handle", rw.Truncate(c.ctx, 4), c.mutationError(c.profile.Resize))
+	if c.profile.Resize {
+		want = "abcd"
+	}
+	c.size(rw, int64(len(want)))
 	c.firstByte(rw, 'b')
 	c.write(rw, []byte("!"))
 	c.remaining(rw, "")
-	want := "abcde!"
+	want += "!"
 	if c.profile.Coherent {
 		peer, closePeer := c.open(c.root, p, opts)
 		c.write(peer, []byte("?"))

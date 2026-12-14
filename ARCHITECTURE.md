@@ -57,7 +57,7 @@ cursor releases its snapshot even when the caller retains a batch.
 `OpenDir` sorts indexes into the captured records after releasing the locks.
 Above 16 children the directory caches the sorted names, sharing the name
 bytes with its map. Subsequent scans look up those names under the namespace
-lock and capture fresh metadata. Insertion detaches the cache under the write
+lock and capture fresh metadata. Each change detaches the cache under the write
 lock, so a scan that finishes sorting later can only publish to the old
 cache. Small directories use stack scratch space and retain no order.
 
@@ -65,7 +65,7 @@ Sequential writes that outgrow the buffer can repeatedly copy the entire
 file. For appends no larger than the current capacity that bring the file
 above 4 KiB and up to 1 MiB, the new capacity rounds up to a power of two.
 This leaves less than 512 KiB of spare capacity. Other growth uses Go's
-append policy. Truncation drops the backing array.
+append policy. Truncation to zero drops the backing array.
 
 `Open` validates the full options and passes only the access, creation and
 truncation fields needed for memory selection through lookup and retry.
@@ -74,6 +74,29 @@ creation at a vacant slot, it takes the exclusive lock and repeats lookup
 before insertion. Creating a file copies just the final name so a small
 directory entry does not retain the full path. If the runtime rejects the
 reservation, `Open` returns `ErrNameTooLong` before publishing a node.
+
+### Memory namespace and file length
+
+[Entry changes](memory_mutation.go) hold the tree write lock from lookup
+through publication. All views act as one owner. Search checks the execute
+bit on each parent, enumeration checks read access and namespace mutations
+check write access on the affected parents. A directory defaults to `0700`.
+A link holds its exact target and defaults to `0777` or `0700` with
+`OwnerOnly`. Memory accepts explicit low-nine-bit permissions on all three
+kinds. It has no principal namespace and refuses assignment. `SetModTime`
+stores the supplied time, including zero, separately from its presence bit.
+Other changes leave that explicit value alone.
+
+A rename checks both slots, both parents, replacement compatibility and
+directory emptiness before editing a map. With no hard links or followed
+symlinks, a component prefix detects a move below the source. The operation
+copies the destination leaf before attaching the source and removing its
+old binding. Open handles and subviews keep their original nodes.
+
+[Size and Truncate](memory_length.go) use the held file node and its data
+lock. Shrinking keeps the prefix. Growth uses the same checked reservation
+and gap clearing as a write beyond EOF. Neither changes any handle's offset
+or append flag. The caller serializes operations on each handle.
 
 ### Linux core
 
@@ -187,11 +210,52 @@ call can still move an ancestor outside the view before insertion. Callers
 that require confinement at insertion must prevent those moves. A subview
 deliberately targets its bound directory even after a move.
 
+#### Linux entry changes
+
+[Namespace changes](local_mutation_linux.go) retain a root reference and
+use scoped `openat2` to select each distinct parent. Each native call
+receives just one basename per operand. A same-directory rename uses one
+parent descriptor. Moves of the selected parents can carry a change outside
+the tree. Replacing their old names cannot redirect that change. A later
+call selects again from the original root.
+
+`mkdirat` applies requested bits at insertion. `symlinkat` has no mode
+argument, so the backend requires default security and rejects empty,
+NUL-containing and oversized text. `unlinkat` switches to directory removal
+only after a confirmed directory mismatch. A distinct destination requires
+`renameat2(RENAME_NOREPLACE)` unless replacement is allowed. A rename with
+identical paths or replacement enabled uses `faccessat2` to check write and
+search access on each selected parent using effective credentials. This
+covers the native same-inode no-op, including distinct hard links. If the
+kernel lacks `faccessat2`, the call returns `ErrNotSupported`. For identical
+paths the backend also looks up the literal source with `RESOLVE_NO_XDEV`.
+An `EXDEV` from that check means the source is a protected mount point.
+For ordinary scoped lookups, `EXDEV` means escape. A native rename's `EXDEV`
+means a cross-mount change. Linux can reject replacement of an ancestor
+with `ENOTEMPTY` before checking the source type. A literal lookup under
+the pinned source parent distinguishes a non-directory source
+(`ErrIsDir`) from a directory (`ErrNotEmpty`). This lookup only refines
+the diagnostic. The backend never retries the rename. The public error
+retains both paths, the failed stage and the native cause. Cleanup failures
+retain the operation's effect, including `EffectNone` after an identical-path
+no-op.
+
+[Link and metadata operations](local_entry_linux.go) select the literal
+object with the same flags as `Lstat`. Metadata changes recheck cancellation
+after selection. Empty-path calls never re-resolve the old name. A full
+`readlinkat` buffer triggers another read on the pin.
+`Chmod` translates Go's special bits explicitly and needs `fchmodat2`.
+`Chown` matches canonical decimal IDs to the current authority on one OS
+thread. A single `fchownat` applies both fields with omitted IDs encoded
+as -1. `SetModTime` uses `UTIME_OMIT` for the access time.
+
 #### Linux storage assumptions
 
 The backend trusts the kernel, filesystem and host namespace. It validates
 its operands, selects a supported kernel interface and handles native errors.
-It never chooses behavior by filesystem type or tests a mount for compliance.
+It does not probe a mount for compliance. [File.Size](local_length_linux.go)
+checks the filesystem type to reject known pseudo-filesystems, including
+procfs and sysfs. Other mounts must supply an authoritative logical length.
 Each requirement applies only to the operations that use it.
 
 - **Lookup and handles.** The host must honor descriptor-relative lookup,
@@ -203,7 +267,7 @@ Each requirement applies only to the operations that use it.
 - **Ordinary streams.** Independent opens need independent offsets and
   normal regular-file reads and writes. Only pinned reopening uses procfs.
   Truncation requires `ftruncate` on the selected file.
-- **Creation.** Every new name is claimed with `O_CREAT | O_EXCL`, including
+- **Creation.** Every new regular file is claimed with `O_CREAT | O_EXCL`, including
   the insertion step of nonexclusive creation. The mount must reserve a
   vacant name atomically, report a collision without changing the occupant
   and return a descriptor for the new file. It must enforce requested mode
@@ -239,8 +303,8 @@ also ran as an unprivileged user on tmpfs with procfs in x86-64 VMs running Linu
 test binary. A syscall trace on Linux 7.3.7 confirmed that
 `OPENAT2_REGULAR` opened a regular file and refused a FIFO. Controlled tests
 check that procfs reopen keeps independent offsets and truncates only the
-pinned file after name reuse. Moving a parent after the parent lookup
-leaves the moved directory untouched. Creation succeeds in a replacement
+pinned file after name reuse. For `Open`, moving a parent after the parent
+lookup leaves the moved directory untouched. Creation succeeds in a replacement
 directory and fails for a replacement symlink.
 
 `just test-mounts` checks direct and nested creation under umask `0027` on
@@ -256,8 +320,12 @@ writes in append mode and concurrent append. Directory cases check
 resumption after cancellation, parent close and raw names across batches.
 A separate OverlayFS case forces the procfs fallback and writes a
 lower-layer file through the overlay.
+The ext4 fixture uses 1 KiB blocks to check that a target rejected by the
+filesystem's symlink limit gives `ErrInvalidLink` and leaves the slot vacant.
 Another case writes through a bind mount and observes the change through
-a hard link outside the view.
+a hard link outside the view. With either rename policy, a mount point
+refuses an identical-path rename. A cross-mount rename preserves the source
+and leaves the destination vacant.
 
 ### Backend conformance
 
@@ -270,24 +338,46 @@ cleanup action. A failed acquisition must return a genuine nil interface.
 
 The [memory fixture](memory_fixture_test.go) builds nodes directly and
 the [Linux fixture](native_linux_test.go) creates a private host tree.
-Both run the full profile. The [minimal implementation](conformance_minimal_test.go)
+Both require namespace changes, exact length, resizing and link timestamp
+changes. Memory requires link chmod and Linux requires reassignment of
+reported principals.
+The [minimal implementation](conformance_minimal_test.go)
 uses memory storage, exposes only core methods and checks view policy
 before lookup. It also exercises unknown sizes, short batches and final
 bytes returned with EOF. The [registration example](README.md#testing-a-backend)
 describes the tree and the factory's cleanup responsibilities.
 
 [View cases](conformance_view.go) check literal traversal, validation,
-cancellation and handle lifetime. [Stream cases](conformance_stream.go)
+cancellation, handle lifetime and read-only policy on subviews.
+[Stream cases](conformance_stream.go)
 check open flags, I/O bounds, offsets, contents and refusal effects.
 [Write cases](conformance_write.go) exercise byte names, racing exclusive
-creates through two views and append ordering. Kernel-specific races and
-injected syscall faults stay in Linux tests. The runner itself is outside
-the Gobra proof set.
+creates through two views and append ordering.
+[Namespace cases](conformance_mutation.go) cover both rename policies,
+collisions, creation security, links, metadata, traversal and root refusals.
+[Handle cases](conformance_length.go) check exact sizes, zero on failure,
+zero-filled growth and the opened object across name reuse after rename
+and unlink. The suite checks the unread suffix and reopened contents
+after a refused resize. Coherent peers check the length and contents
+before the writer closes.
+The [optional scenarios](conformance_scenarios.go) combine core calls into
+Git ref updates, database rollback and commit, directory mirroring and log
+rotation. The memory and Linux profiles enable all four. Each runs on its
+own fixture with the [declared prerequisites](README.md#optional-application-scenarios).
+The database case reaches the second page through the shared stream cursor
+and replays a saved page after closing and reopening the file. Milestone 10
+adds [storage barriers](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
+Kernel-specific races and injected syscall faults stay in Linux tests.
+The runner itself is outside the Gobra proof set.
 
 `FuzzConformance` varies the profile and read chunk size.
 [`FuzzConformanceFaults`](conformance_test.go) exercises negative controls
-including shared offsets, impossible counts and late failures. Each
-control requires the diagnostic for the injected fault.
+including shared offsets, impossible counts, false lengths, skipped
+resizes, late failures and silent data corruption in each scenario.
+Each control requires the diagnostic for the
+injected fault. [Linux fuzz tests](core_mutation_linux_test.go) also run
+core cases on moved subviews and compare mutation sequences against
+memory after each step.
 
 ## Proposed macOS and Windows backends
 
@@ -310,8 +400,10 @@ for a regular-file operation.
 ## Verification
 
 `just verify` runs Gobra with Silicon and overflow checking for 64-bit and
-32-bit integers. [verification/check.sh](verification/check.sh) lists the
-source files for each run. The classifier runs separately so its proof can
+32-bit integers. It also checks injectivity when acquiring quantified
+permissions, so distinct indices must identify distinct locations.
+[verification/check.sh](verification/check.sh) lists the source files
+for each run. The classifier runs separately so its proof can
 require read access to a stable error chain. Declarations without bodies in
 the companion files and stubs are assumptions. The checks cover partial
 correctness, leaving termination and deadlock freedom open.
@@ -329,6 +421,28 @@ existing-file selection, reopen and truncation paths. The native callback
 may return any combination of descriptor and error. Gobra checks that
 `checkedLocalFD` succeeds exactly when it receives a non-nil descriptor and
 no error, returns that descriptor on success and returns nil on failure.
+
+The `FS` proofs check restoration of view permissions. Successful path
+operations require a nonempty path and a non-nil context. `Open` checks
+flags and creation policy. Directory and link creation exclude the root,
+as do removal and both operands of rename. A failed `Lstat` returns zero
+metadata, even when cleanup fails after a successful stat. Success gives
+a concrete kind. Both backends report sizes only for regular files, and
+each reported size is nonnegative.
+
+Successful size and resize calls require a live handle and a non-nil
+context. A resize also requires write access and a nonnegative length.
+Failed link reads return zero text. The proof checks buffer growth and
+slicing even for arbitrary link read counts. For Linux link creation,
+`linuxLinkText` accepts exactly the nonempty, NUL-free targets shorter
+than `PATH_MAX`, using the byte search contract for `strings.IndexByte`.
+The Linux and memory proofs check the supported mode masks on successful
+`Chmod` calls.
+
+The adapters in [local_change_sys_linux.go](local_change_sys_linux.go)
+supply the kernel and identity operations and extract the stage and cause
+for rename diagnostics. Their semantics, including descriptor binding and
+the atomic vacancy check, are tested outside Gobra.
 
 The Linux proof allows arbitrary native read and write counts. The stream
 methods return a bounded count even on failure, so callers can slice the
@@ -362,7 +476,8 @@ short diagnostic marker. A rejected allocation in the final parser error
 formatter also yields that marker and preserves the wrapped sentinel.
 
 Gobra checks the source of `Classify` and its single-cause traversal on a
-stable error chain. The loop checks the child count before indexing a join.
+stable error chain. A nil input yields `(nil, EffectUnknown)`. The loop
+checks the child count before indexing a join.
 The classifier handles a typed-nil `*OpError` before reading its fields.
 Every returned non-nil code is comparable and every returned effect is in
 range. For a direct `*OpError`, a nil pointer or invalid effect gives
@@ -398,9 +513,24 @@ initialization, the fallible reservation and exact copying of the leaf name,
 and the new file's byte invariant. Opening an existing file for truncation
 takes the file lock before examining or replacing its contents.
 
+The memory mutation proof checks lookup membership, map permissions and
+cache invalidation. Before giving up the map, insertion checks the selected
+child and removal checks the absence of the key. The contract for Go's
+`delete` models removal from the key set and membership of the surviving
+children. Memory refuses ownership changes and explicit principals on
+directory and link creation. Exact tree shape, rename atomicity and the
+semantic effects of individual permission bits remain test obligations.
+
+For `resizeMemory`, Gobra verifies the resulting length, preservation of
+the common prefix, zero extension and unchanged contents on allocation
+refusal. Shrinking or keeping the length always succeeds in this helper.
+`Truncate` checks these bytes again on the shared node before unlocking
+and propagates allocation refusal. Both `Size` and `Truncate` preserve the
+node, cursor and append mode.
+
 For [directory snapshots](memory_snapshot.go), the read lock pins the
 child map and the directory lock serializes captures. The loop counts
-visited names to bound the index into either the inline array or a larger
+visited names to bound the index into either the stack buffer or a larger
 allocation. The cached path checks the name count and looks up every name
 in the locked map. Each stored child belongs to the locked namespace. A captured
 file carries the read permission needed to unlock it. Other entries drop
@@ -414,15 +544,21 @@ permissions required by each unlock. The model assumes that `startRegion`
 and `registerSub` associate root slots with the shared mutex. Under that
 mutex, `takeTree` and `giveTree` model access to the current root and
 the set of nodes, including the exclusive holder's access to all child
-maps. These ghost contracts abstract how concurrent views share the tree.
+maps. The `scanAccess` predicate splits the two ways to acquire the scan
+share. A reader needs the directory mutex. A writer holds the share
+directly and has no permission to acquire it again from the mutex.
+`registerScan` models a fresh non-file node's idle mutex. The transition
+between lock modes belongs to the trusted namespace model.
 The proof also relies on typed-nil detection, channel polling, sorting,
 allocation adapters and Go's length bounds. It does not prove deadlock
 freedom or a particular scheduling order.
 
-The interface client in [verification/memory.gobra](verification/memory.gobra)
-opens the same path twice. When both opens succeed, it reads and closes the
-first handle, closes the view, then reads and closes the second handle. The
-client checks ownership across these calls, including on read errors.
+The interface clients in [verification/memory.gobra](verification/memory.gobra)
+check metadata, root refusals, a denied resize on a read-only handle and
+a size query after close. The file client opens the same path twice.
+When both opens succeed, it reads and closes the first handle, closes
+the view, then reads and closes the second handle. The client checks
+ownership across these calls, including on read errors.
 
 Selection supplies access to the selected node's RWMutex. Gobra checks the
 read and write critical sections in `memory_data.go`. Concurrent readers
@@ -499,7 +635,7 @@ The escape table uses Go's URL path-segment spelling and preserves slashes.
 The proof models both builder reservation and standard-library quoting as
 fallible.
 
-The codecs in [path_text.go](path_text.go) and [link_target.go](link_target.go)
+The codecs in [path_text.go](path_text.go) and [link_target_text.go](link_target_text.go)
 share the ASCII size check and byte spellings with the string encoder.
 They write directly into an owned byte slice. Decoding checks literal bytes
 and uppercase escapes against the same table without re-encoding the result,
@@ -517,7 +653,9 @@ byte per literal or complete escape. A truncated escape makes the modeled
 count exceed the input length. The sizing pass establishes the exact count
 on success, so the second pass can read both hex digits and fill the
 reservation exactly. Gobra also checks JSON slicing, the grammar of a
-successful `Name` or `Path` update and preservation of the receiver on error.
+successful `Name` or `Path` update and preservation of all three receivers
+on error. A successful `LinkTarget` update stores the decoder's exact
+result, including empty text.
 
 The proof assumes the library byte search and the contracts of the
 [text adapters](path_text_adapter.go) for copying, allocation and JSON
@@ -532,25 +670,29 @@ byte spellings, JSON semantics and independence from mutable input.
 tests a weakened public read contract separately. The runner checks that
 each source marker identifies one line before starting Gobra. Each negative
 control must produce exactly one diagnostic at the expected file and line
-with the expected reason. The runner also checks the verifier's exit status
-and final error count.
+with the expected reason. The runner checks the verifier's exit status
+and requires a single matching summary for both positive and negative runs.
 
 The controls cover several kinds of mistakes.
 
 - **Paths** — swapping a name with its separator while preserving the total
   length, refusing an exact fit, or discarding a rendering or suffix
   allocation error. Codec controls overrun an output slice, treat a lone
-  quote as a JSON string, dereference a nil name or clear a path on error.
+  quote as a JSON string, dereference a nil name, clear a path on error or
+  accept a failed link decode as empty text.
 - **Memory** — corrupting a payload or the tail of a read buffer, storing
-  an empty slice after a successful write, leaving a nonzero gap after
-  truncation, or mishandling the cursor on a read or refused write.
+  an empty slice after a successful write or resize, exposing nonzero
+  bytes on growth, or mishandling the cursor on a read or refused write.
   Namespace controls admit a closed root, skip child map initialization,
-  pair a read lock with a write unlock, discard a name-copy failure or
-  write past the last snapshot record.
+  pair a read lock with a write unlock, acquire the scan share twice,
+  keep a stale name order, discard a name-copy failure or write past the
+  last snapshot record. Other controls silently accept a refused resize
+  or an unsupported metadata update.
 - **Linux** — accepting a nil descriptor as success, passing an absolute
   operand for virtual root, admitting a full `PATH_MAX` operand, overrunning
   a directory batch, dropping a `MaxInt64` size, or returning an impossible
-  native read count.
+  native read count. Link controls admit a NUL or slice with a negative
+  count. A lookup control returns sampled metadata after a close error.
 - **Errors** — comparing unchecked errors, following the first child of an
   empty join, dereferencing a typed-nil operation error or nil `errors.As`
   match, replacing a boundary's effect, undersizing the field array, or
@@ -559,24 +701,12 @@ The controls cover several kinds of mistakes.
 ## Planned v1 interfaces
 
 The [roadmap](docs/filesystem-abstraction-design.md#implementation-sequence)
-continues with the remaining [core methods](docs/filesystem-abstraction-design.md#core-interfaces).
-Memory and Linux will implement
-`FS.Mkdir`, `FS.Remove` and `FS.Rename` first. The same milestone adds
-`Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, plus
-`Size` and `Truncate` to `File`.
-
-Every backend will expose these methods. An unavailable operation gives
-`ErrNotSupported` and a policy denial gives `ErrPermission`. Extensions cover
+continues with native Windows and macOS backends. Extensions cover
 atomic publication, stable identity, durability, locking and Go's optional
-seeking and positioned I/O interfaces. A writable append handle can
-support `Truncate` while preserving its offset and append placement.
-It continues to omit `io.WriterAt`.
+seeking and positioned I/O interfaces. Append handles omit `io.WriterAt`.
 
-The [Linux namespace proposal](docs/filesystem-abstraction-design.md#linux-namespace-mutations)
-allows nested mutations using scoped parent handles. A concurrent move can
-take either parent outside the view before the change. The
-[Windows proposal](docs/filesystem-abstraction-design.md#windows-removal-rename-and-publication)
-also permits removal and rename when a move guard is unavailable. A change
+The [Windows proposal](docs/filesystem-abstraction-design.md#windows-removal-rename-and-publication)
+permits removal and rename when a move guard is unavailable. A change
 can then affect a selected source after it moves. Windows link creation
 defaults to a file symlink. `SymlinkOptions.Directory` requests a directory
 link without inspecting the target. `CopyOptions.DestinationLinkDirectory`

@@ -2,6 +2,7 @@ package gofs_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -13,6 +14,9 @@ import (
 var fullProfile = gofs.ConformanceProfile{
 	Writable: true, Exclusive: true, Truncate: true, Append: true,
 	Coherent: true, KnownSize: true, Symlinks: true, ByteNames: true,
+	Size: true, Resize: true, Mkdir: true, Remove: true, Rename: true, CreateSymlink: true,
+	Chmod: true, LinkChmod: true, SetModTime: true, LinkSetModTime: true,
+	Scenarios: gofs.ConformanceScenarios{Git: true, Database: true, Rsync: true, LogRotation: true},
 }
 
 func TestMemoryConformance(t *testing.T) {
@@ -21,17 +25,54 @@ func TestMemoryConformance(t *testing.T) {
 	})
 }
 
+func TestConformanceScenarioSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		enable gofs.ConformanceScenarios
+	}{
+		{"scenario/git", gofs.ConformanceScenarios{Git: true}},
+		{"scenario/database", gofs.ConformanceScenarios{Database: true}},
+		{"scenario/rsync", gofs.ConformanceScenarios{Rsync: true}},
+		{"scenario/log-rotation", gofs.ConformanceScenarios{LogRotation: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &control{name: tc.name}
+			p := fullProfile
+			p.Scenarios = gofs.ConformanceScenarios{}
+			gofs.RunConformance(probe, p, func(*control) gofs.FS {
+				t.Fatal("disabled scenario requested a fixture")
+				return nil
+			})
+			p.Scenarios = tc.enable
+			p.Writable = false
+			gofs.RunConformance(probe, p, func(*control) gofs.FS {
+				return gofs.ConformanceMemory(true)
+			})
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "requires Writable") {
+				t.Fatalf("missing prerequisite diagnostics = %q", probe.diagnostics)
+			}
+		})
+	}
+}
+
 // control runs one named case and records its diagnostics. Fatalf stops
 // only that case. Unexpected panics still fail the enclosing Go test.
 type control struct {
-	*testing.T
 	name        string
 	diagnostics []string
+	cleanups    []func()
 }
 
 func (t *control) Run(name string, check func(*control)) bool {
 	if name == t.name {
 		defer func() {
+			// Finish the subtest before the caller inspects its diagnostics.
+			for len(t.cleanups) > 0 {
+				last := len(t.cleanups) - 1
+				cleanup := t.cleanups[last]
+				t.cleanups = t.cleanups[:last]
+				cleanup()
+			}
 			if v := recover(); v != nil && v != t {
 				panic(v)
 			}
@@ -39,6 +80,10 @@ func (t *control) Run(name string, check func(*control)) bool {
 		check(t)
 	}
 	return len(t.diagnostics) == 0
+}
+
+func (t *control) Cleanup(fn func()) {
+	t.cleanups = append(t.cleanups, fn)
 }
 
 func (t *control) Errorf(format string, args ...any) {
@@ -63,6 +108,29 @@ func (v faultyOpen) Open(ctx context.Context, p gofs.Path, opts gofs.OpenOptions
 		return nil, err
 	}
 	return v.wrap(f), nil
+}
+
+func (v faultyOpen) Sub(ctx context.Context, p gofs.Path) (gofs.FS, error) {
+	child, err := v.FS.Sub(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return faultyOpen{child, v.wrap}, nil
+}
+
+// Corrupt a stored byte while reporting a complete, successful write.
+type corruptWrite struct {
+	gofs.File
+	prefix string
+	index  byte
+}
+
+func (f corruptWrite) Write(p []byte) (int, error) {
+	if strings.HasPrefix(string(p), f.prefix) {
+		p = append([]byte(nil), p...)
+		p[int(f.index)%len(p)] ^= 1
+	}
+	return f.File.Write(p)
 }
 
 type faultyFile struct {
@@ -91,6 +159,44 @@ func (f movingReader) ReadAt(p []byte, off int64) (int, error) {
 	return f.Read(p) // Deliberately advances the sequential cursor.
 }
 
+type wrongLength struct {
+	gofs.File
+	extra     int64
+	onFailure bool
+}
+
+func (f wrongLength) Size(ctx context.Context) (int64, error) {
+	n, err := f.File.Size(ctx)
+	if (err != nil) == f.onFailure {
+		n += f.extra
+	}
+	return n, err
+}
+
+// Hide a partial shrink behind an effect-free cancellation. A subsequent
+// successful shrink to one byte would erase the evidence.
+type canceledResize struct{ gofs.File }
+
+func (f canceledResize) Truncate(ctx context.Context, n int64) error {
+	err := f.File.Truncate(ctx, n)
+	if errors.Is(err, context.Canceled) {
+		_ = f.File.Truncate(context.Background(), 2)
+	}
+	return err
+}
+
+type skippedResize struct {
+	gofs.File
+	skip int64
+}
+
+func (f skippedResize) Truncate(ctx context.Context, n int64) error {
+	if n == f.skip {
+		return nil // Claim that the requested shrink succeeded.
+	}
+	return f.File.Truncate(ctx, n)
+}
+
 type conformanceFault struct {
 	name, test, diagnostic string
 	wrap                   func(gofs.File) gofs.File
@@ -100,6 +206,7 @@ type conformanceFault struct {
 // a late read error. Each case must fail for its designated reason.
 func conformanceFaults(value byte) []conformanceFault {
 	var shared gofs.File
+	var injectedClose bool
 	return []conformanceFault{
 		{"shared-offset", "independent-reads", "Read byte", func(f gofs.File) gofs.File {
 			if shared == nil {
@@ -125,7 +232,12 @@ func conformanceFaults(value byte) []conformanceFault {
 				return copy(p, "abcde"[:value%6]), io.ErrUnexpectedEOF
 			}}
 		}},
-		{"close-error", "validation", io.ErrClosedPipe.Error(), func(f gofs.File) gofs.File {
+		{"close-error", "lifetime", io.ErrClosedPipe.Error(), func(f gofs.File) gofs.File {
+			// Only the first file stays open until subtest cleanup.
+			if injectedClose {
+				return f
+			}
+			injectedClose = true
 			return failingClose{f}
 		}},
 		{"short-append", "concurrent-append", "block 0: append", func(f gofs.File) gofs.File {
@@ -134,12 +246,39 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"positioned-read", "independent-reads", "ReadAt(3)", func(f gofs.File) gofs.File {
 			return movingReader{f}
 		}},
+		{"wrong-length", "length", "want 5", func(f gofs.File) gofs.File {
+			return wrongLength{File: f, extra: 1 + int64(value)}
+		}},
+		{"stale-length", "length", "failed Size returned", func(f gofs.File) gofs.File {
+			return wrongLength{File: f, extra: 1 + int64(value), onFailure: true}
+		}},
+		{"skipped-resize", "length", "Size = 5, want 1", func(f gofs.File) gofs.File {
+			return skippedResize{f, 1}
+		}},
+		{"canceled-resize", "length", `read "b", want "bcde"`, func(f gofs.File) gofs.File {
+			return canceledResize{f}
+		}},
+		{"skipped-append-resize", "append", "Size = 5, want 4", func(f gofs.File) gofs.File {
+			return skippedResize{f, 4}
+		}},
+		{"git-object", "scenario/git", "want \"commit ", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "commit ", value}
+		}},
+		{"database-page", "scenario/database", "unexpected pages before rollback", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "BBBB", value}
+		}},
+		{"mirror-update", "scenario/rsync", "mirror entry \"inner\" contains", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "inside", value}
+		}},
+		{"rotated-log", "scenario/log-rotation", "want \"late", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "late", value}
+		}},
 	}
 }
 
 func (fault conformanceFault) check(t *testing.T) {
 	t.Helper()
-	probe := &control{T: t, name: fault.test}
+	probe := &control{name: fault.test}
 	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
 		return faultyOpen{gofs.ConformanceMemory(true), fault.wrap}
 	})

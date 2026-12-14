@@ -155,6 +155,60 @@ func TestPrincipalJSONDecoding(t *testing.T) {
 	}
 }
 
+func TestNilMetadataReceivers(t *testing.T) {
+	for _, dst := range []json.Unmarshaler{(*gofs.PrincipalID)(nil), (*gofs.OptionalPrincipal)(nil), (*gofs.OptionalMode)(nil)} {
+		if err := dst.UnmarshalJSON([]byte(`{}`)); err != gofs.ErrInvalidOptions {
+			t.Errorf("nil %T returned %v", dst, err)
+		}
+	}
+}
+
+func TestPrincipalJSONTypeFailure(t *testing.T) {
+	checkPrincipalUpdate(t, []byte(`{"Scheme":"changed","ID":42}`))
+}
+
+func FuzzPrincipalUpdate(f *testing.F) {
+	for _, raw := range []string{
+		`{}`, `{"ID":"a\\b"}`, `{"Scheme":"changed","ID":42}`,
+		`{"ID":"\ud800"}`, `{"ID":"` + "\xff" + `"}`, `{"ID":"\ud83d\ude03"}`, `{`,
+	} {
+		f.Add([]byte(raw))
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		checkPrincipalUpdate(t, raw)
+	})
+}
+
+// A failed nested update must roll back the presence flag as well as
+// every field decoded before the error.
+func checkPrincipalUpdate(t *testing.T, raw []byte) {
+	t.Helper()
+	before := gofs.PrincipalID{Authority: "old", Scheme: "user", ID: "keep"}
+	type plain gofs.PrincipalID
+	expected := plain(before)
+	decodeErr := json.Unmarshal(raw, &expected)
+	got := before
+	err := got.UnmarshalJSON(raw)
+	if err == nil {
+		if decodeErr != nil || !utf8.Valid(raw) || got != gofs.PrincipalID(expected) {
+			t.Fatalf("principal update %q = %+v, want %+v, %v", raw, got, expected, decodeErr)
+		}
+	} else if got != before || decodeErr == nil && !errors.Is(err, gofs.ErrInvalidOptions) {
+		t.Fatalf("failed update %q = %+v, %v", raw, got, err)
+	}
+	data := append([]byte(`{"Set":false,"Value":`), raw...)
+	data = append(data, '}')
+	if !json.Valid(raw) || !json.Valid(data) {
+		return
+	}
+	optional := gofs.WithPrincipal(before)
+	nestedErr := optional.UnmarshalJSON(data)
+	want := gofs.OptionalPrincipal{Set: err != nil, Value: got}
+	if (nestedErr == nil) != (err == nil) || optional != want {
+		t.Fatalf("nested update %q = %+v, %v, want %+v (principal error %v)", raw, optional, nestedErr, want, err)
+	}
+}
+
 func TestOptionalModeJSONDecoding(t *testing.T) {
 	before := gofs.OptionalMode{Value: 0777}
 	for _, raw := range []string{

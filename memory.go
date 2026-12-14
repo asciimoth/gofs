@@ -118,3 +118,8 @@ func doneReady(done <-chan struct{}) bool {
 
 // Give Gobra and context.Done a common channel type.
 type memorySignal = <-chan struct{}
+
+// Gobra has no built-in model for Go's delete.
+func deleteMemoryName(children map[Name]*memoryNode, name Name) {
+	delete(children, name)
+}

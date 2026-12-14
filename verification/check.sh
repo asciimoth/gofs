@@ -20,6 +20,30 @@ line_of() {
     ' "$1"
 }
 
+# Require a completed verification even if a wrapper returns success
+# without running Gobra or writes only a partial log.
+check_proofs() {
+    if gobra "$@" > "$scratch/log" 2>&1; then
+        cat "$scratch/log"
+    else
+        status=$?
+        cat "$scratch/log" >&2
+        printf 'FAIL [%s-bit] Gobra exited with status %s\n' "$width" "$status" >&2
+        exit "$status"
+    fi
+    if ! awk '
+        /Error at:/ { bad = 1 }
+        /Gobra found [0-9]+ errors?\./ {
+            if (!index($0, "Gobra found 0 errors.")) bad = 1
+            summaries++
+        }
+        END { exit (bad || summaries != 1) }
+    ' "$scratch/log"; then
+        printf 'FAIL [%s-bit] Expected one successful Gobra summary\n' "$width" >&2
+        exit 1
+    fi
+}
+
 # Check independent mutations in one Gobra run. Each selected function
 # must fail exactly once, at its expected source line, for the stated reason.
 check_variants() {
@@ -94,6 +118,24 @@ insert_line=$(line_of memory_namespace.go 'parent.dir.children[name] = node')
 leaf_line=$(line_of "$scratch/memory_namespace.go" 'return Name{}, nil')
 leaf_bound=$(line_of memory_namespace.go 'ensures err == nil ==> result == name')
 
+# Writers already own the scan share. Taking it again via the mutex
+# would duplicate permission to the child map and the order cache.
+# Also check that unsupported metadata requests cannot silently succeed.
+sed '/unfold scanAccess(parent, true)/a\
+    if parent.kind == KindDirectory { parent.mu.Lock( /*@ scan{parent} @*/ ) }
+s/err = ErrNotSupported/err = nil/
+' memory_mutation.go > "$scratch/memory_mutation.go"
+scan_line=$(line_of "$scratch/memory_mutation.go" 'parent.mu.Lock(')
+metadata_line=$(line_of "$scratch/memory_mutation.go" 'err = nil')
+metadata_bound=$(line_of "$scratch/memory_mutation.go" 'ensures err == nil ==> stamp.known')
+
+# Inserting a child must invalidate the previous list of names.
+mkdir "$scratch/cache"
+sed 's/parent.dir.order = nil/parent.dir.order = parent.dir.order/' \
+    memory_namespace.go > "$scratch/cache/memory_namespace.go"
+cache_line=$(line_of "$scratch/cache/memory_namespace.go" 'order = parent.dir.order')
+cache_bound=$(line_of memory_namespace.go 'assert parent.dir.children[name] == node')
+
 # A directory with exactly enough space cannot accept an extra child.
 sed 's/snapshot\[i\] = memoryDirEntry/snapshot[len(snapshot)] = memoryDirEntry/' memory_snapshot.go > "$scratch/memory_snapshot.go"
 snapshot_line=$(line_of "$scratch/memory_snapshot.go" 'snapshot[len(snapshot)] = memoryDirEntry')
@@ -151,6 +193,22 @@ mkdir "$scratch/publish"
 sed 's/node.data = data$/node.data = data[:0]/' memory_data.go > "$scratch/publish/memory_data.go"
 publish_line=$(line_of "$scratch/publish/memory_data.go" 'node.data = data[:0]')
 publish_bound=$(line_of memory_data.go 'assert len(node.data) == (end')
+
+# Resize must publish the requested length and leave new bytes zeroed.
+sed 's/node.data = data$/node.data = data[:0]/
+     /result, _, ok = writeMemory/a\
+    if ok { result[len(data)] = 1 }
+' memory_length.go > "$scratch/memory_length.go"
+resize_line=$(line_of "$scratch/memory_length.go" 'node.data = data[:0]')
+resize_bound=$(line_of memory_length.go 'assert ok ==> len(node.data) == length')
+zero_line=$(line_of "$scratch/memory_length.go" 'result[len(data)] = 1')
+zero_bound=$(line_of memory_length.go 'len(data) <= i && i < len(result) ==> result[i] == 0')
+
+# A refused allocation must not look like a completed resize.
+mkdir "$scratch/refusal"
+sed 's/err = &OpError{Op: "Truncate".*/err = nil/' memory_length.go > "$scratch/refusal/memory_length.go"
+refusal_line=$(line_of "$scratch/refusal/memory_length.go" 'err = nil')
+refusal_bound=$(line_of memory_length.go 'assert ok == (err == nil)')
 
 # A read must advance by its count. A write needs write access.
 sed 's/f.offset += n/f.offset += 0/
@@ -262,6 +320,25 @@ nil_name_line=$(line_of "$scratch/path_text.go" '*n = Name{raw}')
 reset_line=$(line_of "$scratch/path_text.go" 'if p != nil { *p = Path{} }')
 reset_bound=$(line_of path_text.go 'ensures err != nil && p != nil ==> *p == old(*p)')
 
+# Empty text is a valid link target. A decode failure must still be refused.
+sed 's/if t == nil || !ok {/if t == nil {/' link_target_text.go > "$scratch/link_target_text.go"
+target_line=$(line_of "$scratch/link_target_text.go" 'if t == nil {')
+target_bound=$(line_of link_target_text.go 'ensures (err == nil) == (t != nil && ok)')
+
+# Link text passed to the kernel cannot contain NUL. A negative native
+# readlink count cannot be used as a slice bound.
+sed 's/ && strings.IndexByte(raw, 0) < 0//' local_mutation_linux.go > "$scratch/local_mutation_linux.go"
+link_line=$(line_of local_mutation_linux.go 'return 0 < len(raw)')
+link_bound=$(line_of local_mutation_linux.go 'ensures ok == (0 < len(raw)')
+sed 's/n < 0 || n > size/n > size/' local_entry_linux.go > "$scratch/local_entry_linux.go"
+link_count_line=$(line_of local_entry_linux.go 'copyText(buf[:n])')
+
+# A late descriptor close error must discard even a successful stat.
+sed 's/return Info{}, linuxFailure("Lstat"/return info, linuxFailure("Lstat"/' \
+    local_view_linux.go > "$scratch/local_view_linux.go"
+stat_result_line=$(line_of "$scratch/local_view_linux.go" 'return info, linuxFailure("Lstat"')
+stat_result_bound=$(line_of local_view_linux.go 'ensures err != nil ==> result == Info{}')
+
 # Metadata selection also needs one byte for the syscall's terminating NUL.
 sed 's/len(name) >= syscall.PathMax/len(name) > syscall.PathMax/' \
     local_metadata_linux.go > "$scratch/local_metadata_linux.go"
@@ -301,7 +378,7 @@ verify_classifier() {
     set -- "$@" --include verification/stubs -i grammar.go path_length.go path.go op_error.go \
         verification/components.gobra verification/diagnostics.gobra verification/classify.gobra
     printf 'Checking error classification (%s-bit)\n' "$width"
-    gobra "$@" classify.go
+    check_proofs "$@" classify.go
     check_variants "$@" "$scratch/unwrap/classify.go@$unwrap_line,$effect_line" <<EOF
 classify.go:$effect_bound:Postcondition might not hold
 classify.go:$unwrap_line:Assignment might fail
@@ -312,32 +389,36 @@ EOF
 }
 
 verify_sources() {
-    set -- "$@" --include verification/stubs -i memory_tree.go \
+    set -- "$@" --include verification/stubs -i memory_tree.go link_target.go file_length.go \
         open_options.go metadata.go security.go verification/security_types.gobra \
         grammar.go path_length.go verification/diagnostics.gobra \
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
-    gobra "$@" memory_namespace.go memory_snapshot.go memory_data.go path_join.go path_encoding.go path.go op_error.go \
-        path_text.go verification/text.gobra \
+    check_proofs "$@" memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
+        path_join.go path_encoding.go path.go op_error.go \
+        path_text.go link_target_text.go verification/text.gobra \
         core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
         local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
-        native_linux.go local_constructor_linux.go local_view_linux.go local_handles_linux.go \
-        local_policy_linux.go local_stream_linux.go verification/local.gobra || {
-        status=$?
-        printf 'FAIL [%s-bit] Source proof verification failed\n' "$width" >&2
-        exit "$status"
-    }
+        native_linux.go local_constructor_linux.go local_view_linux.go local_length_linux.go \
+        local_mutation_linux.go local_entry_linux.go local_handles_linux.go \
+        local_policy_linux.go local_stream_linux.go verification/local.gobra
     printf 'PASS [%s-bit] Source proofs verified\n' "$width"
     printf 'Checking deliberately broken variants (%s-bit)\n' "$width"
 
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
     check_variants "$@" core.go verification/memory.gobra \
+        "$scratch/memory_mutation.go@$scan_line,$metadata_line" \
+        "$scratch/memory_length.go@$resize_line,$zero_line" \
         "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
         "$scratch/memory_data.go@$write_refusal_line" "$scratch/path_join.go@$extra_byte_line" \
         "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
         "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
+memory_length.go:$resize_bound:Assert might fail
+memory_length.go:$zero_bound:Postcondition might not hold
+memory_mutation.go:$scan_line:Precondition of call parent.mu.Lock
+memory_mutation.go:$metadata_bound:Postcondition might not hold
 memory_namespace.go:$root_bound:Postcondition might not hold
 memory_namespace.go:$insert_line:Assignment might fail
 memory_namespace.go:$leaf_bound:Postcondition might not hold
@@ -354,12 +435,15 @@ memory_stream.go:$cursor_bound:Postcondition might not hold
 memory_stream.go:$write_line:Precondition of call f.writeAt
 EOF
 
-    set -- "$@" memory_namespace.go memory_snapshot.go path.go memory_stream.go
+    set -- "$@" memory_mutation.go memory_snapshot.go path.go memory_stream.go
     check_variants "$@" core.go "$scratch/diagnostic/op_error.go@$join_line" \
+        "$scratch/refusal/memory_length.go@$refusal_line" "$scratch/cache/memory_namespace.go@$cache_line" \
         "$scratch/memory_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
         "$scratch/publish/memory_data.go@$publish_line" "$scratch/size/path_encoding.go@$ascii_line" \
         "$scratch/memory.gobra@$close_call_line" <<EOF
 memory_data.go:$publish_bound:Assert might fail
+memory_length.go:$refusal_bound:Assert might fail
+memory_namespace.go:$cache_bound:Assert might fail
 path_encoding.go:$ascii_bound:Postcondition might not hold
 op_error.go:$join_line:Assert might fail
 memory_dir.go:$batch_bound_line:Postcondition might not hold
@@ -368,8 +452,9 @@ memory_range.go:$write_payload_line:Assert might fail
 memory.gobra:$close_line:Postcondition might not hold
 EOF
 
-    set -- "$@" memory_data.go path_encoding.go
+    set -- "$@" memory_length.go memory_namespace.go memory_data.go path_encoding.go
     check_variants "$@" core.go verification/memory.gobra \
+        "$scratch/link_target_text.go@$target_line" \
         verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
         "$scratch/gap/memory_range.go@$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
         "$scratch/fields/op_error.go@$field_line" "$scratch/entry/memory_dir.go@$entry_line" <<EOF
@@ -377,6 +462,7 @@ path_text.go:$text_write_line:Assignment might fail
 path_text.go:$json_slice_line:Precondition of call might not hold
 path_text.go:$nil_name_line:Assignment might fail
 path_text.go:$reset_bound:Postcondition might not hold
+link_target_text.go:$target_bound:Postcondition might not hold
 memory_range.go:$gap_bound:Loop invariant might not be preserved
 path_join.go:$spelling_bound:Loop invariant might not be preserved
 op_error.go:$field_line:Assignment might fail
@@ -390,12 +476,17 @@ memory.gobra:$payload_line:Assert might fail
 EOF
 
     set -- "$@" core.go verification/memory.gobra local.go local_open_linux.go \
-        local_constructor_linux.go local_view_linux.go verification/local.gobra
+        local_constructor_linux.go local_length_linux.go verification/text.gobra verification/local.gobra
     check_variants "$@" "$scratch/tail/memory_range.go@$tail_line" "$scratch/local_metadata_linux.go@$stat_line" \
+        "$scratch/local_view_linux.go@$stat_result_line" "$scratch/local_mutation_linux.go@$link_line" \
+        "$scratch/local_entry_linux.go@$link_count_line" \
         "$scratch/local_errors_linux.go@$as_line" "$scratch/native_linux.go@$missing_fd_line" \
         "$scratch/local_stream_linux.go@$read_count_line" "$scratch/local_policy_linux.go@$local_root_line" \
         "$scratch/local_handles_linux.go@$local_index_line" <<EOF
 memory_range.go:$tail_bound:Postcondition might not hold
+local_view_linux.go:$stat_result_bound:Postcondition might not hold
+local_mutation_linux.go:$link_bound:Postcondition might not hold
+local_entry_linux.go:$link_count_line:Precondition of call might not hold
 local_metadata_linux.go:$stat_line:Precondition of call localStat
 local_errors_linux.go:$as_line:Assignment might fail
 native_linux.go:$missing_fd_contract:Postcondition might not hold
@@ -404,6 +495,7 @@ local_policy_linux.go:$local_root_bound_line:Postcondition might not hold
 local_handles_linux.go:$local_index_line:Assignment might fail.
 EOF
     check_variants "$@" memory_range.go local_errors_linux.go local_handles_linux.go \
+        local_view_linux.go local_mutation_linux.go local_entry_linux.go \
         "$scratch/size/local_metadata_linux.go@$size_line" \
         local_policy_linux.go local_stream_linux.go "$scratch/operand/native_linux.go@$operand_line" <<EOF
 local_metadata_linux.go:$size_bound:Postcondition might not hold
@@ -413,7 +505,7 @@ EOF
 
 mkdir "$scratch/math"
 for width in 64 32; do
-    set -- --backend SILICON --overflow --include "$scratch"
+    set -- --backend SILICON --overflow --noassumeInjectivityOnInhale --include "$scratch"
     max_int=9223372036854775807
     if [ "$width" = 32 ]; then
         set -- "$@" --int32

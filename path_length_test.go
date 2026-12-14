@@ -3,6 +3,7 @@ package gofs
 import (
 	"errors"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +23,27 @@ func TestAppendedLen(t *testing.T) {
 	}
 }
 
+func FuzzAppendedLen(f *testing.F) {
+	f.Add(-1, 0)
+	f.Add(0, math.MaxInt-1)
+	f.Add(1, math.MaxInt-1)
+	f.Fuzz(func(t *testing.T, prefix, name int) {
+		if name < 0 {
+			return
+		}
+		want := -1
+		if prefix >= 0 {
+			sum := uint64(prefix) + 1 + uint64(name)
+			if sum <= math.MaxInt {
+				want = int(sum)
+			}
+		}
+		if got := appendedLen(prefix, name); got != want {
+			t.Fatalf("appendedLen(%d, %d) = %d, want %d", prefix, name, got, want)
+		}
+	})
+}
+
 func FuzzQuotedContentFits(f *testing.F) {
 	for _, s := range []string{"", "abc", "\x00", "\xff", "\u0080", "\U0010ffff", "\n\t\"\\", "é界🙂", "a\xff界"} {
 		f.Add(s)
@@ -32,6 +54,33 @@ func FuzzQuotedContentFits(f *testing.F) {
 			t.Errorf("wrong diagnostic boundary for %q (escaped content length %d)", s, size)
 		}
 	})
+}
+
+func FuzzEncodingLimit(f *testing.F) {
+	for _, s := range []string{"", "a", "/+%", "\xff", "a/b c\n", "雪"} {
+		f.Add(s, uint16(0))
+		f.Add(s, uint16(len(s)))
+	}
+	f.Fuzz(func(t *testing.T, s string, budget uint16) {
+		// Slashes survive as separators even in an arbitrary link target.
+		ascii := strings.ReplaceAll(url.PathEscape(s), "%2F", "/")
+		quoted := strconv.Quote(s)
+		for _, limit := range []int{int(budget), len(ascii), max(0, len(ascii)-1), len(quoted), len(quoted) - 1} {
+			checkEncodingBudget(t, s, limit, ascii, boundedASCII)
+			checkEncodingBudget(t, s, limit, quoted, boundedQuote)
+		}
+	})
+}
+
+func checkEncodingBudget(t *testing.T, raw string, limit int, want string, encode func(string, int) (string, bool)) {
+	t.Helper()
+	fits := len(want) <= limit
+	if !fits {
+		want = ""
+	}
+	if got, ok := encode(raw, limit); ok != fits || got != want {
+		t.Fatalf("encoding %q within %d bytes = %q, %t, want %q, %t", raw, limit, got, ok, want, fits)
+	}
 }
 
 func TestReserveUnrepresentableJoinedPath(t *testing.T) {
@@ -69,6 +118,7 @@ func TestEncodingLimit(t *testing.T) {
 	}{
 		{"", 0, "", "", false, true},
 		{"", 2, "\"\"", "", true, true},
+		{"abc", 2, "", "", false, false},
 		{"/+%", 4, "", "", false, false},
 		{"/+%", 5, "\"/+%\"", "/+%25", true, true},
 		{"\xff", 2, "", "", false, false},

@@ -611,9 +611,16 @@ func TestLocalConformance(t *testing.T) {
 	checkLocalConformance(t, t.TempDir())
 }
 
+func localProfile() gofs.ConformanceProfile {
+	profile := fullProfile
+	profile.LinkChmod = false
+	profile.Chown = true
+	return profile
+}
+
 func checkLocalConformance(t *testing.T, host string) {
 	t.Helper()
-	gofs.RunConformance(t, fullProfile, func(t *testing.T) gofs.FS {
+	gofs.RunConformance(t, localProfile(), func(t *testing.T) gofs.FS {
 		dir, err := os.MkdirTemp(host, "fixture-")
 		if err != nil {
 			t.Fatal(err)
@@ -623,23 +630,28 @@ func checkLocalConformance(t *testing.T, host string) {
 				t.Error(err)
 			}
 		})
-		for _, name := range []string{"dir", "empty"} {
-			if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for name, data := range map[string]string{"file": "abcde", "dir/inner": "inside"} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for name, target := range map[string]string{"link": "dir", "dangling": "missing"} {
-			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
-				t.Fatal(err)
-			}
-		}
+		seedLocalFixture(t, dir)
 		return localView(t, dir)
 	})
+}
+
+func seedLocalFixture(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range []string{"dir", "empty"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string]string{"file": "abcde", "dir/inner": "inside"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"link": "dir", "dangling": "missing"} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestLocalIndependentAppenders(t *testing.T) {
@@ -1149,6 +1161,20 @@ func TestLocalPost2038ModTime(t *testing.T) {
 			if err != nil || len(entries) != 1 || entries[0].Info != info {
 				t.Fatalf("ReadDir = %v, %v, want metadata %v", entries, err, info)
 			}
+			// A statx reader can observe timestamps beyond the setter's
+			// native range. A refused update must preserve the previous time.
+			base := time.Unix(1234567890, 0)
+			checkMutation(t, v.SetModTime(ctx, filePath, base), nil)
+			expected := want
+			var refusal error
+			if _, err := unix.TimeToTimespec(want); err != nil {
+				expected, refusal = base, gofs.ErrNotSupported
+			}
+			checkMutation(t, v.SetModTime(ctx, filePath, want), refusal)
+			updated, err := v.Lstat(ctx, filePath)
+			if err != nil || !updated.ModTimeKnown || !updated.ModTime.Equal(expected) {
+				t.Fatalf("after SetModTime: %v, %v, want %v", updated.ModTime, err, expected)
+			}
 		})
 	}
 }
@@ -1186,8 +1212,17 @@ func TestLocalLargeFileSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer localClose(t, writer)
+	for _, length := range []int64{1<<32 - 1, size} {
+		checkMutation(t, writer.Truncate(ctx, length), nil)
+		if got, err := writer.Size(ctx); err != nil || got != length {
+			t.Fatalf("Size after Truncate(%d) = %d, %v", length, got, err)
+		}
+		if st, err := f.Stat(); err != nil || st.Size() != length {
+			t.Fatalf("host stat after Truncate(%d) = %v, %v", length, st, err)
+		}
+	}
 	n, err := writer.Write([]byte{'!'})
-	localClose(t, writer)
 	if n != 1 || err != nil {
 		t.Fatalf("append = %d, %v", n, err)
 	}

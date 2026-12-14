@@ -92,6 +92,7 @@ func checkSpelling(t *testing.T, s string) {
 		if n != (gofs.Name{}) {
 			t.Fatal("rejected name must be zero")
 		}
+		checkZeroText(t, n, gofs.ErrInvalidName)
 	}
 
 	parts := strings.Split(s, "/")
@@ -109,6 +110,7 @@ func checkSpelling(t *testing.T, s string) {
 		if p != (gofs.Path{}) || p.IsRoot() || p.Parent() != p || ok || base != (gofs.Name{}) {
 			t.Fatalf("invalid path %q acquired a usable value", s)
 		}
+		checkZeroText(t, p, gofs.ErrInvalidPath)
 		return
 	}
 	if err != nil || p.String() != s || p != gofs.MustPath(s) {

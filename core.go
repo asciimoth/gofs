@@ -1,6 +1,23 @@
 package gofs
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// RenameOptions controls collisions at a different destination path.
+type RenameOptions struct {
+	// Replace permits replacing a non-directory with another non-directory,
+	// or an empty directory with a directory. The default requires vacancy.
+	Replace bool
+}
+
+// SymlinkOptions applies to the link itself. Directory requests a directory
+// link on backends that distinguish link kinds. It never inspects the target.
+type SymlinkOptions struct {
+	Security  CreateSecurity
+	Directory bool
+}
 
 // FS is a concurrently usable view rooted at a directory. Paths are absolute
 // within that view. An invalid Path gives ErrInvalidPath. Traversal through
@@ -21,6 +38,8 @@ type FS interface {
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+	// @ ensures err == nil ==> validFlags(opts) && validSecurity(opts.Security)
 	// @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
 	// @ ensures err != nil ==> f == nil
 
@@ -43,12 +62,17 @@ type FS interface {
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+	// @ ensures err != nil ==> result == Info{}
+	// @ ensures err == nil ==> KindFile <= result.Kind && result.Kind <= KindOther
+	// @ ensures result.Kind == KindFile && result.SizeKnown ==> result.Size >= 0
 
 	// Lstat describes the entry, including a final link. Errors return zero Info.
-	Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) (Info, error)
+	Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) (result Info, err error)
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 	// @ ensures err == nil ==> d != nil && d.dirState(false)
 	// @ ensures err != nil ==> d == nil
 
@@ -60,6 +84,75 @@ type FS interface {
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
 	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0 && path.value != "/" && validSecurity(security)
+
+	// Mkdir creates one directory under an existing parent. Apply security at
+	// creation. Any occupied slot, including root or a link, gives ErrExist.
+	Mkdir(ctx context.Context, path Path, security CreateSecurity /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0 && path.value != "/"
+
+	// Remove deletes one entry, including a link itself. A nonempty directory
+	// gives ErrNotEmpty and the view root gives ErrPermission.
+	Remove(ctx context.Context, path Path /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(oldPath.value) > 0 && oldPath.value != "/" && newPath.value != "/" && len(newPath.value) > 0
+
+	// Rename moves an entry without following either final link. By default,
+	// a different occupied destination gives ErrExist. Identical paths succeed
+	// unchanged when the source exists and the backend authorizes the no-op.
+	// Either operand at root gives ErrPermission. After the vacancy check, a
+	// move below the source directory gives ErrInvalidPath.
+	Rename(ctx context.Context, oldPath, newPath Path, opts RenameOptions /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+	// @ ensures err != nil ==> target == LinkTarget{}
+
+	// Readlink returns the literal stored bytes, or ErrNotSymlink for an
+	// existing non-link. On error the result is the zero LinkTarget.
+	Readlink(ctx context.Context, path Path /*@ , ghost q perm @*/) (target LinkTarget, err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0 && path.value != "/" && validSecurity(opts.Security)
+
+	// CreateSymlink inserts a link without resolving or cleaning target.
+	// An occupied slot gives ErrExist. Unrepresentable text gives ErrInvalidLink.
+	CreateSymlink(ctx context.Context, path Path, target LinkTarget, opts SymlinkOptions /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+
+	// Chmod sets permissions on the selected entry. Unsupported bits give
+	// ErrNotSupported. Like Chown and SetModTime, it changes a final link
+	// itself or returns ErrNotSupported without touching the target.
+	Chmod(ctx context.Context, path Path, mode Mode /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0 && (owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group)
+
+	// Chown applies both requested principals together, leaving omitted fields
+	// unchanged. At least one valid principal is required.
+	Chown(ctx context.Context, path Path, owner, group OptionalPrincipal /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+
+	// SetModTime sets the entry's modification time at backend precision.
+	SetModTime(ctx context.Context, path Path, modTime time.Time /*@ , ghost q perm @*/) (err error)
+
+	// @ requires 0 < q && q <= 1 && acc(viewState(), q)
+	// @ ensures acc(viewState(), q)
+	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 	// @ ensures err == nil ==> child != nil && child.viewState()
 	// @ ensures err != nil ==> child == nil
 
@@ -105,6 +198,26 @@ type File interface {
 	// Write follows [io.Writer] semantics. It leaves p unchanged and retains
 	// no reference to it.
 	Write(p []byte /*@ , ghost q perm, ghost read bool, ghost write bool @*/) (n int, err error)
+
+	// @ requires fileState(read, write)
+	// @ ensures fileState(read, write)
+	// @ ensures 0 <= size && (err != nil ==> size == 0)
+	// @ ensures err == nil ==> ctx != nil && (read || write)
+
+	// Size reports the exact logical length of the opened object without
+	// moving the cursor, even on a write-only handle. If the length is
+	// unavailable, Size returns ErrNotSupported. Any error returns size zero.
+	Size(ctx context.Context /*@ , ghost read bool, ghost write bool @*/) (size int64, err error)
+
+	// @ requires fileState(read, write)
+	// @ ensures fileState(read, write)
+	// @ ensures err == nil ==> ctx != nil && size >= 0 && write
+
+	// Truncate resizes the opened object, preserving the cursor and append
+	// mode. New bytes read as zero. A negative size gives ErrInvalidOptions
+	// before checking closure or write access. Read-only handles give
+	// ErrPermission. A refusal leaves the contents unchanged.
+	Truncate(ctx context.Context, size int64 /*@ , ghost read bool, ghost write bool @*/) (err error)
 
 	// @ requires fileState(read, write)
 	// @ ensures fileState(false, false)

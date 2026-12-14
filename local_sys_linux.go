@@ -21,7 +21,15 @@ const (
 )
 
 func rawLinuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
-	how := unix.OpenHow{Flags: flags | unix.O_CLOEXEC, Mode: uint64(mode), Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS}
+	return linuxScopedOpen(dir, name, flags, mode, 0)
+}
+
+func rawLinuxOpenSameMount(dir *os.File, name string) (*os.File, error) {
+	return linuxScopedOpen(dir, name, linuxLstatFlags, 0, unix.RESOLVE_NO_XDEV)
+}
+
+func linuxScopedOpen(dir *os.File, name string, flags uint64, mode uint32, extraResolve uint64) (*os.File, error) {
+	how := unix.OpenHow{Flags: flags | unix.O_CLOEXEC, Mode: uint64(mode), Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | extraResolve}
 	fd, err := unix.Openat2(int(dir.Fd()), name, &how)
 	runtime.KeepAlive(dir)
 	if err != nil {

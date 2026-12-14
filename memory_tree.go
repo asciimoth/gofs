@@ -3,21 +3,25 @@ package gofs
 import (
 	"io/fs"
 	"sync"
+	"time"
 )
 
 // @ ensures view != nil && view.viewState()
 
 // NewMemory returns an independent, empty, volatile filesystem. File reads
 // see completed writes across handles. Directory cursors snapshot names and
-// metadata at open and enumerate by ascending raw name bytes. Modification
-// times and principal identities are unknown. OpenDir uses memory proportional
-// to the entire directory, even if the caller only reads one entry.
+// metadata at open and enumerate by ascending raw name bytes. Principal
+// identities are unknown. Modification times are unknown until explicitly
+// set, then retained at nanosecond precision until set again. OpenDir uses
+// memory proportional to the whole directory, even for a one-entry read.
 // Retaining a partial batch keeps only that batch's entries alive.
 //
 // All views act as the same owner. The root directory has permissions 0700
-// and files default to 0600. Explicit permission bits apply to subsequent
-// opens. Explicit principal assignment is unsupported. A creating handle
-// retains its requested access.
+// as do new directories. Files default to 0600. Links store arbitrary bytes
+// and default to 0777 (0700 with OwnerOnly). Directory search, listing and
+// namespace changes require owner execute, read and write respectively.
+// Explicit permissions apply to subsequent opens. A creating handle keeps
+// its access. Explicit principal assignment is unsupported.
 func NewMemory() (view FS) {
 	v := &memoryFS{mu: new(sync.RWMutex), root: &memoryNode{
 		kind: KindDirectory, mode: fs.ModeDir | 0700,
@@ -42,10 +46,17 @@ type memoryDirectory struct {
 	order    *memoryNameOrder
 }
 
+type memoryStamp struct {
+	modTime time.Time
+	known   bool
+}
+
 type memoryNode struct {
-	kind Kind
-	mode Mode
-	dir  *memoryDirectory
+	target LinkTarget
+	stamp  memoryStamp
+	kind   Kind
+	mode   Mode
+	dir    *memoryDirectory
 	// For a file, mu protects data. For a directory, mu serializes snapshot
 	// capture. Path operations acquire the namespace lock before any node lock.
 	mu   sync.RWMutex

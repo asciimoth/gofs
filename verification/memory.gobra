@@ -24,17 +24,15 @@ pred (f *memoryFile) fileState(read, write bool) {
     read == (f.node != nil && f.readable) && write == (f.node != nil && f.writable) &&
     (f.node != nil) == (read || write) &&
     (f.node != nil ==> acc(f.node.mu.LockP(fileBytes{f.node}), _) && isComparable(io.EOF)) &&
-    ErrClosed != nil && ErrPermission != nil
+    ErrClosed != nil && ErrPermission != nil && ErrInvalidOptions != nil && ErrNotSupported != nil
 }
 
-// The namespace lock protects all roots and child maps. A read lock
-// supplies a fraction of each record. File contents have their own lock.
 ghost
 decreases
 pure func memorySentinels() bool {
     return ErrInvalidOptions != nil && isComparable(ErrInvalidOptions) &&
         ErrInvalidPath != nil && ErrClosed != nil && ErrPermission != nil &&
-        ErrNotExist != nil && ErrSymlink != nil && ErrNotDir != nil &&
+        ErrNotEmpty != nil && ErrNotSymlink != nil && ErrNotExist != nil && ErrSymlink != nil && ErrNotDir != nil &&
         ErrExist != nil && ErrIsDir != nil && ErrNotSupported != nil &&
         ErrNameTooLong != nil && context.Canceled != nil && isComparable(context.Canceled) &&
         io.EOF != nil && isComparable(io.EOF)
@@ -45,10 +43,13 @@ ensures memorySentinels()
 decreases
 func establishMemorySentinels()
 
+// The namespace lock protects all roots and child maps. A read lock
+// supplies a fraction of each record. File contents have their own lock.
 pred record(n *memoryNode) {
-    acc(&n.kind) && acc(&n.mode) && acc(&n.dir, 1/2) &&
+    acc(&n.target) && acc(&n.stamp) && acc(&n.kind, 1/2) && KindFile <= n.kind && n.kind <= KindSymlink &&
+    acc(&n.mode) && acc(&n.dir, 1/2) &&
     (n.dir != nil ==> acc(&n.dir.children, 1/2) && n.dir.children != nil && acc(n.dir.children, 1/2)) &&
-    (n.kind == KindFile ? acc(n.mu.LockP(fileBytes{n}), _) : acc(&n.data) && acc(n.mu.LockP(scan{n}), _))
+    (n.kind == KindFile ? acc(n.mu.LockP(fileBytes{n}), _) : acc(&n.data))
 }
 
 ghost
@@ -66,9 +67,9 @@ pred forest(nodes set[*memoryNode]) {
 
 pred (v *memoryFS) held(write bool, r perm)
 pred (v *memoryFS) locked(write bool, nodes set[*memoryNode], r perm) {
-    (write ==> (forall n *memoryNode :: { scan(n) } n elem nodes ==> scan(n))) &&
     v.held(write, r) && 0 < r && r <= 1 && (write == (r == 1)) &&
-    acc(&v.root, r) && (v.root != nil ==> v.root elem nodes) && acc(forest(nodes), r)
+    acc(&v.root, r) && (v.root != nil ==> v.root elem nodes) && acc(forest(nodes), r) &&
+    (forall n *memoryNode :: { scanAccess(n, write) } n elem nodes ==> acc(scanAccess(n, write), r))
 }
 
 // Model registration of a root slot and the projection of the shared
@@ -129,17 +130,19 @@ func memoryClient(ctx context.Context, s string, p []byte) {
     }
     // Reading and closing one handle leaves the other usable after view close.
     second, secondErr := view.Open(ctx, path, OpenOptions{}, 1/4)
-    consumeMemoryFile(f, p)
+    consumeMemoryFile(f, ctx, p)
     _ = view.Close(1/4)
     if secondErr == nil {
-        consumeMemoryFile(second, p)
+        consumeMemoryFile(second, ctx, p)
     }
 }
 
 requires f != nil && f.fileState(true, false) && buffer(p)
 ensures buffer(p)
 ensures f.fileState(false, false)
-func consumeMemoryFile(f File, p []byte) {
+func consumeMemoryFile(f File, ctx context.Context, p []byte) {
+    resizeErr := f.Truncate(ctx, 0, true, false)
+    assert resizeErr != nil
     // Even a small read-only borrow suffices for a denied write. The client
     // recovers all buffer permissions and may immediately read into it.
     unfold buffer(p)
@@ -156,6 +159,29 @@ func consumeMemoryFile(f File, p []byte) {
     _ = f.Close(true, false)
     n, readErr = f.Read(p, false, false)
     assert n == 0 && readErr != nil
+    size, sizeErr := f.Size(ctx, false, false)
+    assert size == 0 && sizeErr != nil
+}
+
+// Exercise refusals through FS alone, including the metadata returned
+// when a lookup fails. Each call must restore the borrowed view.
+requires v != nil && acc(v.viewState(), 1/4)
+ensures acc(v.viewState(), 1/4)
+func viewClient(v FS, ctx context.Context, p Path, target LinkTarget) {
+    info, err := v.Lstat(ctx, p, 1/4)
+    if err != nil {
+        assert info == Info{}
+    } else {
+        assert info.Kind != KindUnknown
+        assert info.Kind == KindFile && info.SizeKnown ==> info.Size >= 0
+    }
+    root := Root()
+    err = v.Mkdir(ctx, root, CreateSecurity{}, 1/4)
+    assert err != nil
+    err = v.CreateSymlink(ctx, root, target, SymlinkOptions{}, 1/4)
+    assert err != nil
+    err = v.Rename(ctx, p, root, RenameOptions{Replace:true}, 1/4)
+    assert err != nil
 }
 
 ensures !isNil ==> ctx != nil
@@ -299,3 +325,27 @@ preserves acc(children, r)
 ensures len(children) <= maxMemoryLen
 decreases
 func mapLength(children map[Name]*memoryNode, r perm)
+
+// The namespace writer owns scan(n) directly. Only readers may acquire
+// it from the mutex. Sharing the immutable kind with record(n) keeps a
+// file's byte mutex out of the scan protocol in both modes.
+pred scanAccess(n *memoryNode, write bool) {
+    acc(&n.kind, 1/2) && (write ==> scan(n)) &&
+    (n.kind != KindFile ==> (write ? idleScan(n) : acc(n.mu.LockP(scan{n}), _)))
+}
+
+// Registration starts in writer mode. takeTree and giveTree model the
+// transition between an idle mutex and access through the read lock.
+pred idleScan(n *memoryNode)
+
+ghost
+requires acc(&n.mu) && n.mu == sync.RWMutex{}
+ensures idleScan(n)
+decreases
+func registerScan(n *memoryNode)
+
+preserves acc(children)
+requires forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+ensures domain(children) == old(domain(children)) setminus set[Name]{name}
+ensures forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+func deleteMemoryName(children map[Name]*memoryNode, name Name, ghost nodes set[*memoryNode])

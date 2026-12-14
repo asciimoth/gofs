@@ -25,8 +25,18 @@ package gofs
 // Creating a file requires atomic O_CREAT|O_EXCL and any requested access
 // restrictions at insertion. Append needs O_APPEND placement at EOF.
 // Coherent needs live visibility of completed writes and truncations across
-// participating handles. OpenLocal does not test these properties or filter
-// mount types.
+// participating handles. Size needs an authoritative length and declines
+// known pseudo-filesystems such as procfs. OpenLocal does not test the
+// storage guarantees of a mount.
+//
+// Mkdir, Remove, CreateSymlink and Rename act on pinned parents. Concurrent
+// moves can carry these parents outside the view before the change. Default
+// rename between distinct paths requires RENAME_NOREPLACE. Rename with
+// identical paths or replacement enabled needs faccessat2 for parent access.
+// An identical-path rename refuses an active mount point.
+// Chmod requires fchmodat2 with empty-path support. Chown accepts canonical
+// UID and GID principals from the current authority. SetModTime uses host
+// precision.
 //
 // Create accepts nested paths under existing directories. It resolves the
 // full path from the view root at creation. A concurrent rename during the

@@ -38,3 +38,6 @@ var EROFS Errno
 var ENAMETOOLONG Errno
 var EOPNOTSUPP Errno
 var ENXIO Errno
+
+var ENOTEMPTY Errno
+var EIO Errno

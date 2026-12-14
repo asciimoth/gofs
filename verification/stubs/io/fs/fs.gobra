@@ -1,3 +1,4 @@
 package fs
 type FileMode uint32
 const ModeDir = 1 << 31
+const ModeSymlink = 1 << 27

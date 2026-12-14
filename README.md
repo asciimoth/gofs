@@ -52,9 +52,8 @@ or trailing separators, dot components, and NUL bytes. Use
 See [Paths and names](docs/filesystem-abstraction-design.md#paths-and-names)
 for text and JSON encoding.
 
-Check the error before using `Lstat` metadata. The zero value of `Kind`
-is now `KindUnknown`. This changes the numeric values of the existing
-kinds. Update any stored numeric kinds before loading them.
+Check the error before using `Lstat` metadata. A failed lookup returns
+zero metadata with `KindUnknown`.
 
 Use `info.IsRegular()`, `info.IsDir()` and `info.IsSymlink()` to check the
 entry type. All three use `Kind` and return false for zero metadata.
@@ -83,10 +82,6 @@ another writer appends.
 [Exclusive creation](#exclusive-creation) returns `ErrExist` if the name
 is taken and leaves the existing entry untouched.
 
-If you relied on `ErrInvalidOptions` to reject a missing access flag or
-the combination of `Write`, `Append` and `Truncate`, check those flags
-before calling `Open`. These requests can now create or empty a file.
-
 Every regular-file cursor starts at byte zero. On a read/write append
 handle, you can read from the beginning and still append on every write.
 Reads and writes share one cursor. After you append, the next read starts
@@ -100,6 +95,29 @@ current offsets. In memory and on Linux, if one handle writes `"abc"`,
 another opens with `Truncate`, and the first resumes by writing `"d"`
 without append mode, the file contains three zero bytes followed by `d`.
 Open a fresh handle to write from byte zero.
+
+Use `f.Size(ctx)` for the logical length of the open file, including on
+write-only handles. Use `f.Truncate(ctx, size)` to resize it. Growth adds
+zero bytes. Both calls preserve the offset and keep operating on the opened
+object after a rename, an unlink or reuse of the original name. On append
+handles the next write still goes to the current end. Check the error
+from `Size` before using the result. A failed call also returns zero.
+
+### Changing entries
+
+`Mkdir` creates one directory under an existing parent. `Remove` deletes
+one entry and refuses nonempty directories. Neither `Remove` nor `Rename`
+can move or delete the view root. By default, `Rename` requires a vacant
+destination for distinct paths. To permit replacement, pass
+`gofs.RenameOptions{Replace: true}`. Both paths refer to entries in the
+same view. See [ExampleFS_Rename](example_test.go) for a move that keeps
+an open handle usable.
+
+`CreateSymlink` stores the bytes from `gofs.NewLinkTarget(text)`.
+`Readlink` returns those bytes unchanged, even when the target is missing.
+Both backends ignore the directory hint. Removing or renaming a link
+operates on the link itself. The same rule holds for `Chmod`, `Chown`
+and `SetModTime`. An unavailable operation returns `ErrNotSupported`.
 
 ### Creation permissions and ownership
 
@@ -120,9 +138,8 @@ invalid UTF-8 with `gofs.ErrInvalidOptions`. Decoding also rejects unpaired
 surrogates. An explicit U+FFFD is valid. A failed decode leaves the
 principal unchanged.
 
-When `Set` is false, `OptionalMode` and `OptionalPrincipal` now encode a
-zero `Value` in JSON. Unused values no longer appear in logs or cause
-encoding failures. A present mode of `0000` still has `Set: true`.
+When `Set` is false, `OptionalMode` and `OptionalPrincipal` encode a
+zero `Value` in JSON. A present mode of `0000` has `Set: true`.
 Decoding either optional value updates `Set` and `Value` together.
 Omitted fields keep their previous values. If decoding fails, both
 fields stay unchanged. Call `CreateSecurity.Validate` to check the
@@ -140,10 +157,8 @@ See [ExampleDir_ReadDir](example_test.go) for a complete batch loop.
   result is a non-nil slice and encodes as `[]` in JSON. On failure or
   cancellation, process any returned entries before handling the error.
 
-Nonpositive limits previously returned `ErrInvalidOptions`. If the batch
-size comes from configuration, check that it is positive before using it
-in a loop. A zero limit now reads the entire directory and repeated calls
-after exhaustion succeed with empty slices.
+Use a positive batch size in a loop. With a nonpositive limit, repeated
+calls after exhaustion succeed with empty slices.
 
 In memory and on Linux, resume a canceled read with a fresh context.
 The next call starts at the first undelivered entry. A terminal error
@@ -151,9 +166,14 @@ repeats until close. Close the cursor when you finish or abandon the scan.
 
 ## In-memory files
 
-`gofs.NewMemory()` creates an independent tree on each call. The public
-API currently lets you create files in the root. Directory creation
-is planned.
+`gofs.NewMemory()` creates an independent tree on each call. Views share
+one implicit owner. Directories default to `0700`, files to `0600` and links
+to `0777`. Traversal needs the owner execute bit. Listing needs read access
+and changing a directory's children also requires write access on the parent.
+Memory stores arbitrary link bytes and supports setting the nine permission
+bits on any entry. Modification times are unknown until explicitly set and
+then retain the supplied value. Principal assignment is unsupported.
+
 Completed writes are visible immediately across handles. `OpenDir` snapshots
 the whole directory in raw byte order. Memory use is proportional to the
 directory size even if you read only one entry. Retaining a partial batch
@@ -175,6 +195,19 @@ If inspection fails, `OpError.Path` identifies the directory and
 `OpError.Component` gives the child's virtual path when available.
 After restoring access, open a new cursor. The old one repeats the error.
 
+Linux changes metadata through a descriptor for the literal entry.
+`Chmod` requires kernel support for `fchmodat2` with an empty path. Linux
+symlink permissions are fixed, and link creation accepts only default
+security settings. Empty targets, embedded NUL bytes and targets of
+`PATH_MAX` bytes or more give `ErrInvalidLink`. The host filesystem can
+impose a shorter target limit.
+
+`Chown` accepts observed Unix UID and GID principals in the current
+authority. `SetModTime` preserves access time and uses the filesystem's
+timestamp precision. On Linux with 32-bit timestamp arguments, `Lstat`
+can report a time outside the setter's range. Setting such a time gives
+`ErrNotSupported` and preserves the previous timestamp.
+
 ### Host filesystem assumptions
 
 **The view trusts the host filesystem.** It starts lookups at the bound
@@ -188,6 +221,13 @@ underlying mount to honor the Linux semantics it uses. gofs does not probe
 the mount for correctness.
 
 - Ordinary streams need regular files and independent offsets.
+- `Size` needs an authoritative file length. It refuses known generated
+  filesystems such as procfs and sysfs.
+- Default rename between different paths needs `RENAME_NOREPLACE`.
+- Rename with identical paths or replacement enabled uses `faccessat2`
+  to check parent access. An identical-path rename also rejects an active
+  mount point. A successful no-op gives no assurance that the kernel would
+  allow moving the entry to a different name.
 - Creating a new file needs an atomic name reservation and enforcement of
   the requested permissions from first exposure.
 - `Append` needs writes placed at the current end of the file, including
@@ -205,6 +245,12 @@ again on the opened descriptor. A concurrent replacement can select a different
 regular file. A substituted FIFO or device can briefly open and cause side
 effects. gofs closes it without reading, writing or truncating it. Prevent
 such substitutions if the open itself would be unacceptable.
+
+For `Mkdir`, `CreateSymlink`, `Remove` and `Rename`, Linux holds the
+selected parent directories through the change. A concurrent move can take
+either parent outside the view. Prevent such moves when the change must
+stay beneath the root. Reusing a parent's old name cannot redirect a call
+that already holds its descriptor.
 
 ### Exclusive creation
 
@@ -278,6 +324,12 @@ func lookupDiagnostic(path gofs.Path, err error) ([]byte, error) {
 
 ## Testing a backend
 
+**Updating a wrapper** — `FS` now includes namespace and metadata changes,
+and `File` includes `Size` and `Truncate`. Embedding either interface can
+forward new methods automatically. A read-only wrapper must deny mutations
+with `ErrPermission`, including on returned subviews and files. See the
+[wrapper contract](docs/filesystem-abstraction-design.md#wrapping-optional-operations).
+
 Call [`gofs.RunConformance`](conformance.go) once per backend configuration.
 For example, a read-only image with known file sizes and coherent reads
 can register its fixture like this.
@@ -302,10 +354,49 @@ The zero profile expects a read-only view that refuses coherent opens.
 Set `Writable` for creation and overwrite. Declare `Exclusive`, `Append`,
 `Truncate` and `Coherent` individually. The suite checks all 256 flag
 combinations on both vacant and occupied names, including the effects
-of refusals. Use disposable storage for writable tests.
+of refusals. Declare each supported namespace and metadata mutation in
+the profile. Use `LinkChmod` and `LinkSetModTime` when those changes also
+apply to a link's own metadata. `Size` requires exact handle lengths
+independently of the `KnownSize` metadata flag. `Resize` covers handle
+truncation independently of open-time `Truncate`. Use disposable storage
+for writable tests.
 
 Run `just test -run Conformance` for the built-in fixtures. To isolate a
 case, try `just test -run 'TestMemoryConformance/independent-reads'`.
+
+### Optional application scenarios
+
+Set `profile.Scenarios` before calling `RunConformance`. For example, a
+writable backend with exclusive creation, exact lengths, resizing and
+removal can exercise database rollback with this profile.
+
+```go
+profile := gofs.ConformanceProfile{
+    Writable: true, Exclusive: true, Size: true, Resize: true, Remove: true,
+    Scenarios: gofs.ConformanceScenarios{Database: true},
+}
+```
+
+Each selected scenario gets a fresh fixture and requires `Writable`.
+Missing prerequisites fail the selected subtest. The zero value adds
+no scenarios.
+
+- `Git` installs loose objects, retries a branch update after an abort,
+  checks lock contention and replaces a ref while a reader holds the old
+  version. Requires `Exclusive`, `Mkdir`, `Rename` and `Remove`.
+- `Database` journals a 4 KiB page, interrupts an update, restores the
+  original page and length, then commits another update. Requires
+  `Exclusive`, `Size`, `Resize` and `Remove`.
+- `Rsync` scans two directories, stages changed files, preserves executable
+  permissions and timestamps, skips matching data and prunes stale entries.
+  Requires `Exclusive`, `Rename`, `Remove`, `Chmod` and `SetModTime`.
+- `LogRotation` keeps a tailer and writer on a rotated log while a new
+  writer reuses the active name. Requires `Append`, `Coherent` and `Rename`.
+
+Run `just test -run 'Test(Memory|Local)Conformance/scenario'` to exercise
+all four. They use synthetic data and core gofs operations. They check
+visible state after each sequence. Storage durability scenarios are
+planned for [milestone 10](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
 
 ## Development
 

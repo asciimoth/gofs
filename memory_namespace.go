@@ -13,21 +13,27 @@ type memoryOpen struct {
 }
 
 type memoryInfo struct {
-	size int
-	mode Mode
-	kind Kind
+	stamp memoryStamp
+	size  int
+	mode  Mode
+	kind  Kind
 }
 
-// @ preserves 0 < r && r <= 1 && acc(&n.kind, r) && acc(&n.mode, r)
+// @ preserves 0 < r && r <= 1 && acc(&n.kind, r) && acc(&n.mode, r) && acc(&n.stamp, r)
 // @ preserves 0 < d && d <= 1 && acc(&n.data, d)
 // @ ensures n.kind == old(n.kind) && n.data === old(n.data)
+// @ ensures result.stamp == n.stamp
 // @ ensures result.kind == n.kind && result.mode == n.mode && result.size == len(n.data)
 func (n *memoryNode) info( /*@ ghost r perm, ghost d perm @*/ ) (result memoryInfo) {
-	return memoryInfo{kind: n.kind, mode: n.mode, size: len(n.data)}
+	return memoryInfo{stamp: n.stamp, kind: n.kind, mode: n.mode, size: len(n.data)}
 }
 
-func (i memoryInfo) publicInfo() Info {
-	return Info{Kind: i.kind, Mode: i.mode, ModeKnown: true, Size: int64(i.size), SizeKnown: i.kind == KindFile}
+// @ ensures result.Kind == i.kind && result.ModeKnown && result.Mode == i.mode
+// @ ensures result.ModTimeKnown == i.stamp.known && result.ModTime == i.stamp.modTime
+// @ ensures result.SizeKnown == (i.kind == KindFile) && result.Size == int64(i.size)
+// @ ensures !result.Owner.Set && !result.Group.Set
+func (i memoryInfo) publicInfo() (result Info) {
+	return Info{ModTime: i.stamp.modTime, ModTimeKnown: i.stamp.known, Kind: i.kind, Mode: i.mode, ModeKnown: true, Size: int64(i.size), SizeKnown: i.kind == KindFile}
 }
 
 // lockPath validates the operands and returns Done with lock held on success.
@@ -36,7 +42,7 @@ func (i memoryInfo) publicInfo() Info {
 //
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q) && memorySentinels()
-// @ ensures err == nil ==> ctx != nil && v.locked(write, nodes, r) && (unfolding v.locked(write, nodes, r) in v.root != nil)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0 && v.locked(write, nodes, r) && (unfolding v.locked(write, nodes, r) in v.root != nil)
 func (v *memoryFS) lockPath(ctx context.Context, op string, path Path, write bool /*@ , ghost q perm @*/) (done memorySignal, err error /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) {
 	// @ unfold acc(v.viewState(), q)
 	// @ fold acc(v.viewState(), q)
@@ -80,13 +86,17 @@ func (v *memoryFS) lockLiveTree(ctx context.Context, op string, path Path, write
 // @ requires memorySentinels() && 0 < r && r <= 1 && acc(&v.root, r) && v.root elem nodes
 // @ preserves acc(forest(nodes), r)
 // @ ensures acc(&v.root, r) && v.root == old(v.root)
+// @ ensures err == nil && path.value == "/" ==> node != nil && parent == nil
 // @ ensures err == nil && node != nil ==> node elem nodes
+// @ ensures err == nil && parent != nil ==> parent elem nodes
 // @ ensures err == nil && node == nil ==> parent != nil && parent elem nodes
 func (v *memoryFS) lookup(path Path /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (node, parent *memoryNode, leaf Name, err error) {
 	node = v.root
 	// Stop at the first failing directory without copying the remaining names.
 	// @ unfold acc(forest(nodes), r)
+	// @ invariant path.value == "/" ==> rest == "" && node != nil && parent == nil
 	// @ invariant node != nil ==> node elem nodes
+	// @ invariant parent != nil ==> parent elem nodes
 	// @ invariant node == nil ==> parent != nil && parent elem nodes
 	// @ invariant !(nil elem nodes)
 	// @ invariant forall n *memoryNode :: { record(n) } n elem nodes ==> acc(record(n), r)
@@ -98,10 +108,15 @@ func (v *memoryFS) lookup(path Path /*@ , ghost nodes set[*memoryNode], ghost r 
 		}
 		// @ assert linked(node, nodes)
 		// @ unfold acc(record(node), r)
-		if err := node.directoryError( /*@ r @*/ ); err != nil {
+		if err := node.directoryError( /*@ r/2 @*/ ); err != nil {
 			// @ fold acc(record(node), r)
 			// @ fold acc(forest(nodes), r)
 			return nil, nil, Name{}, err
+		}
+		if node.mode&0100 == 0 {
+			// @ fold acc(record(node), r)
+			// @ fold acc(forest(nodes), r)
+			return nil, nil, Name{}, ErrPermission
 		}
 		component, tail, _ := strings.Cut(rest, "/")
 		parent, leaf = node, Name{component: component}
@@ -132,6 +147,7 @@ func (n *memoryNode) directoryError( /*@ ghost r perm @*/ ) (err error) {
 }
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 // @ ensures err == nil ==> node != nil && ErrClosed != nil && ErrPermission != nil
 // @ ensures err == nil ==> acc(node.mu.LockP(fileBytes{node}), _) && isComparable(io.EOF)
 // @ ensures acc(v.viewState(), q)
@@ -176,7 +192,7 @@ func (v *memoryFS) selectFileLocked(path Path, opts memoryOpen, done memorySigna
 	if node != nil {
 		// @ unfold acc(forest(nodes), r)
 		// @ unfold acc(record(node), r)
-		selected, err = node.selectExisting(opts, done /*@ , r @*/)
+		selected, err = node.selectExisting(opts, done /*@ , r/2 @*/)
 		// @ fold acc(record(node), r)
 		// @ fold acc(forest(nodes), r)
 		// @ fold v.locked(write, nodes, r)
@@ -185,6 +201,9 @@ func (v *memoryFS) selectFileLocked(path Path, opts memoryOpen, done memorySigna
 	// @ fold v.locked(write, nodes, r)
 	if !opts.create {
 		return nil, ErrNotExist /*@ , nodes @*/
+	}
+	if !v.canChange(parent /*@ , write, nodes, r @*/) {
+		return nil, ErrPermission /*@ , nodes @*/
 	}
 	if opts.principal {
 		return nil, ErrNotSupported /*@ , nodes @*/
@@ -212,11 +231,22 @@ func (v *memoryFS) selectFileLocked(path Path, opts memoryOpen, done memorySigna
 	}
 	// @ unfold v.locked(true, nodes, r)
 	// @ fold scan(node)
+	// @ fold scanAccess(node, true)
 	// @ fold record(node)
 	// @ addRecord(nodes, node)
 	// @ updated = nodes union set[*memoryNode]{node}
-	// @ unfold forest(updated)
+	// @ fold v.locked(true, updated, r)
+	v.put(parent, name, node /*@ , updated @*/)
+	return node, nil /*@ , updated @*/
+}
+
+// @ requires parent elem nodes && node elem nodes
+// @ preserves v.locked(true, nodes, 1/1)
+func (v *memoryFS) put(parent *memoryNode, name Name, node *memoryNode /*@ , ghost nodes set[*memoryNode] @*/) {
+	// @ unfold v.locked(true, nodes, 1/1)
+	// @ unfold forest(nodes)
 	// @ unfold record(parent)
+	// @ unfold scanAccess(parent, true)
 	// @ unfold scan(parent)
 	if parent.dir == nil {
 		parent.dir = &memoryDirectory{children: make(map[Name]*memoryNode)}
@@ -224,11 +254,12 @@ func (v *memoryFS) selectFileLocked(path Path, opts memoryOpen, done memorySigna
 	parent.dir.children[name] = node
 	// Detach the old order even if a concurrent scan is still sorting it.
 	parent.dir.order = nil
+	// @ assert parent.dir.children[name] == node && parent.dir.order == nil
 	// @ fold scan(parent)
+	// @ fold scanAccess(parent, true)
 	// @ fold record(parent)
-	// @ fold forest(updated)
-	// @ fold v.locked(true, updated, r)
-	return node, nil /*@ , updated @*/
+	// @ fold forest(nodes)
+	// @ fold v.locked(true, nodes, 1/1)
 }
 
 // @ requires memorySentinels() && 0 < r && r <= 1
@@ -270,7 +301,11 @@ func copyMemoryName(name Name) (result Name, err error) {
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-func (v *memoryFS) Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) (Info, error) {
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
+// @ ensures err != nil ==> result == Info{}
+// @ ensures err == nil ==> KindFile <= result.Kind && result.Kind <= KindOther
+// @ ensures result.SizeKnown ==> result.Kind == KindFile && result.Size >= 0
+func (v *memoryFS) Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) (result Info, err error) {
 	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "Lstat", path, false /*@ , q @*/)
 	if err != nil {
 		return Info{}, err
@@ -290,7 +325,8 @@ func (v *memoryFS) Lstat(ctx context.Context, path Path /*@ , ghost q perm @*/) 
 //
 // @ requires memorySentinels() && v.locked(false, nodes, r) && (unfolding v.locked(false, nodes, r) in v.root != nil)
 // @ ensures v.locked(false, nodes, r)
-func (v *memoryFS) statLocked(path Path /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (memoryInfo, error) {
+// @ ensures err == nil ==> KindFile <= result.kind && result.kind <= KindSymlink && result.size >= 0
+func (v *memoryFS) statLocked(path Path /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (result memoryInfo, err error) {
 	// @ unfold v.locked(false, nodes, r)
 	n, _, _, err := v.lookup(path /*@ , nodes, r @*/)
 	if err != nil {
@@ -308,11 +344,11 @@ func (v *memoryFS) statLocked(path Path /*@ , ghost nodes set[*memoryNode], ghos
 		/*@ d := @*/
 		n.mu.RLock( /*@ fileBytes{n} @*/ )
 		// @ unfold acc(fileBytes{n}(), d)
-		info = n.info( /*@ r, d @*/ )
+		info = n.info( /*@ r/2, d @*/ )
 		// @ fold acc(fileBytes{n}(), d)
 		n.mu.RUnlock( /*@ fileBytes{n}, d @*/ )
 	} else {
-		info = n.info( /*@ r, r @*/ )
+		info = n.info( /*@ r/2, r @*/ )
 	}
 	// @ fold acc(record(n), r)
 	// @ fold acc(forest(nodes), r)
@@ -337,7 +373,7 @@ func (v *memoryFS) directory(path Path /*@ , ghost nodes set[*memoryNode], ghost
 	}
 	// @ unfold acc(forest(nodes), r)
 	// @ unfold acc(record(n), r)
-	err = n.directoryError( /*@ r @*/ )
+	err = n.directoryError( /*@ r/2 @*/ )
 	// @ fold acc(record(n), r)
 	// @ fold acc(forest(nodes), r)
 	// @ fold v.locked(false, nodes, r)
@@ -345,6 +381,7 @@ func (v *memoryFS) directory(path Path /*@ , ghost nodes set[*memoryNode], ghost
 }
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 // @ ensures err == nil ==> child != nil && child.viewState()
 // @ ensures err != nil ==> child == nil
 // @ ensures acc(v.viewState(), q)
@@ -409,4 +446,18 @@ func (v *memoryFS) unlockTree(write bool /*@ , ghost q perm, ghost nodes set[*me
 		v.mu.RUnlock( /*@ region{v.mu}, r @*/ )
 	}
 	// @ fold acc(v.viewState(), q)
+}
+
+// Traversal already checked search permission on the parent.
+// @ requires parent elem nodes
+// @ preserves v.locked(write, nodes, r)
+func (v *memoryFS) canChange(parent *memoryNode /*@ , ghost write bool, ghost nodes set[*memoryNode], ghost r perm @*/) bool {
+	// @ unfold v.locked(write, nodes, r)
+	// @ unfold acc(forest(nodes), r)
+	// @ unfold acc(record(parent), r)
+	allowed := parent.mode&0200 != 0
+	// @ fold acc(record(parent), r)
+	// @ fold acc(forest(nodes), r)
+	// @ fold v.locked(write, nodes, r)
+	return allowed
 }

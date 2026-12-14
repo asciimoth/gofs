@@ -21,6 +21,7 @@ func snapshotTooLarge(path Path) (err error) {
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
+// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 // @ ensures err == nil ==> entryBuffer(entries) && len(entries) <= maxMemoryLen && memorySentinels()
 func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost q perm @*/) (entries []Entry, err error) {
 	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "OpenDir", path, false /*@ , q @*/)
@@ -37,6 +38,14 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	// @ assert linked(n, nodes)
 	// @ unfold acc(record(n), r)
 	// @ assert n.dir != nil ==> forall k Name :: { n.dir.children[k] } k elem domain(n.dir.children) ==> n.dir.children[k] != nil && n.dir.children[k] elem nodes
+	if n.mode&0400 == 0 {
+		// @ fold acc(record(n), r)
+		// @ fold acc(forest(nodes), r)
+		// @ fold v.locked(false, nodes, r)
+		v.unlockTree(false /*@ , q, nodes, r @*/)
+		// @ fold entryBuffer(nil)
+		return nil, ErrPermission
+	}
 	if n.dir == nil || len(n.dir.children) == 0 {
 		// @ fold acc(record(n), r)
 		// @ fold acc(forest(nodes), r)
@@ -47,7 +56,9 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	}
 	// Serialize captures so scans cannot acquire file locks in different orders.
 	// Each file belongs to one directory slot.
+	// @ unfold acc(scanAccess(n, false), r)
 	n.mu.Lock( /*@ scan{n} @*/ )
+	// @ fold acc(scanAccess(n, false), r)
 	if doneReady(done) {
 		n.mu.Unlock( /*@ scan{n} @*/ )
 		// @ fold acc(record(n), r)
@@ -58,7 +69,7 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	}
 	// @ mapLength(n.dir.children, r/4)
 	count := len(n.dir.children)
-	var scratch [inlineSnapshotSize]memoryDirEntry // @ addressable: scratch
+	scratch := make([]memoryDirEntry, inlineSnapshotSize)
 	var snapshot []memoryDirEntry
 	if count > len(scratch) {
 		records, ok := allocateRecords(count)
@@ -99,10 +110,10 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	if doneReady(done) {
 		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
 	}
-	var indexScratch [inlineSnapshotSize]int // @ addressable: indexScratch
+	indexScratch := make([]int, inlineSnapshotSize)
 	var order []int
 	if !ordered {
-		order = snapshotOrder(snapshot, indexScratch[:], cache)
+		order = snapshotOrder(snapshot, indexScratch, cache)
 	}
 	entries, ok := allocateEntries(len(snapshot))
 	if !ok {
@@ -202,10 +213,10 @@ func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost 
 				/*@ d := @*/ child.mu.RLock( /*@ fileBytes{child} @*/ )
 				// @ e.readPerm = d
 				// @ unfold acc(fileBytes{child}(), d)
-				e.info = child.info( /*@ r, d @*/ )
+				e.info = child.info( /*@ r/2, d @*/ )
 				// @ fold acc(fileBytes{child}(), d)
 			} else {
-				e.info = child.info( /*@ r, r @*/ )
+				e.info = child.info( /*@ r/2, r @*/ )
 				e.node = nil
 			}
 			// @ fold captured(e)

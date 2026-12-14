@@ -17,5 +17,22 @@ requires acc(b) && b.remaining == 0
 ensures s == old(b.text)
 func (b *Builder) String() (s string)
 
-func TrimPrefix(s, prefix string) string
+// Keep the index precondition local to the guarded byte access.
+ghost
+requires 0 <= i && i < len(s)
+decreases
+pure func byteIs(s string, i integer, c byte) bool { return s[i] == c }
+
+ghost
+requires 0 <= n && n <= len(s)
+decreases n
+pure func ContainsByte(s string, c byte, n integer) bool {
+    return n == 0 ? false : byteIs(s, n-1, c) || ContainsByte(s, c, n-1)
+}
+
+ensures (index < 0) == !ContainsByte(s, c, len(s))
+func IndexByte(s string, c byte) (index int)
+
+ensures s == prefix ==> rest == ""
+func TrimPrefix(s, prefix string) (rest string)
 func Cut(s, sep string) (string, string, bool)
