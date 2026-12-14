@@ -183,13 +183,16 @@ requested access. Subsequent opens in memory fail with `ErrPermission`.
 
 ## Local files on Linux
 
-`gofs.OpenLocal("", gofs.LocalOptions{})` selects the filesystem root on
-systems with a single root. On Linux this is equivalent to passing `"/"`.
+On Linux, `gofs.OpenLocal("", gofs.LocalOptions{})` selects the same
+filesystem root as passing `"/"`.
 For a specific directory, pass a canonical absolute host path without
 symlinks. One trailing slash is allowed, so `/srv/data` and `/srv/data/`
 select the same directory.
 Linux 5.6 or newer with scoped `openat2` is required. Other platforms
-return `gofs.ErrNotSupported`.
+currently return `gofs.ErrNotSupported`. The [proposed Windows backend][win]
+would expose drives as directories such as `/diskC` under a read-only `/`.
+
+[win]: docs/filesystem-abstraction-design.md#windows-virtual-root
 
 On Linux, `OpenDir` can succeed on a readable directory even when you lack
 search permission. `ReadDir` needs that permission to inspect each child.

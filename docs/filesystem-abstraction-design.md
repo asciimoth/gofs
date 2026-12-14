@@ -97,7 +97,7 @@ func NewMountFS(ctx context.Context, base FS, mounts []Mount) (FS, error)
 | Entry point | What the caller owns on success |
 | --- | --- |
 | `NewMemory()` | An empty, writable, volatile tree. Each call has its own root and storage. |
-| `OpenLocal(hostDir, LocalOptions{})` | A view bound to the selected host directory. Pass `""` for the filesystem root on systems with a single root. See the [native construction rules](#native-construction-and-traversal). |
+| `OpenLocal(hostDir, LocalOptions{})` | A view of the selected host directory. Pass `""` or `"/"` for the filesystem root, including the [virtual drive tree on Windows](#windows-virtual-root). See [native construction](#native-construction-and-traversal). |
 | `ReadOnly(ctx, base)` | A read-only view of the same directory. Acquire an independent root reference with `base.Sub(ctx, Root())` and apply the [wrapper policy](#wrapping-optional-operations) to every view and handle issued. |
 | `NewMountFS(ctx, base, mounts)` | A composite that owns its base and child references. It copies the table at construction. The caller can reuse the input slice and close its original views. See [mount construction](#6-mounts-and-composite-namespaces). |
 
@@ -2290,12 +2290,13 @@ time. Files such as `native_linux.go`, `native_windows.go` and
 `native_darwin.go` use Go’s OS filename constraints for Linux, Windows and macOS
 respectively. Additional platforms follow the same layout.
 
-`OpenLocal("", LocalOptions{})` requests the filesystem root visible to the
-process. On systems with a single root, give it the same behavior as passing
-that root explicitly. On systems without a single root, return a nil view and
-`ErrNotSupported`. This convention applies only to `OpenLocal`.
+`OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})` select
+the same root. On Linux and macOS this is the process's filesystem root.
+On Windows it is a [read-only directory of drives](#windows-virtual-root).
+The empty string is special only at construction. A virtual `Path` still
+requires a leading slash.
 
-For a nonempty `root`, require an absolute host directory. Accept one optional
+For any other `root`, require an absolute host directory. Accept one optional
 trailing native separator after a final component. Preserve the volume root
 and reject repeated separators. Do no other cleaning. Document how the host
 path selects the initial directory, including symlink handling. After
@@ -2318,7 +2319,7 @@ such as append, locking or durable publication.
 | Linux | Bind the root once. Use a kernel-scoped lookup for each object acquisition and apply the [slot rules](#linux-namespace-mutations) to name changes. |
 | macOS | Bind a directory descriptor. Use a scoped whole-path operation where available or walk literal directories from that descriptor. See the [Darwin operation mapping](#macos-operations). |
 | Other Unix systems | Use the available descriptor-relative primitives and verify each advertised operation on that OS. The final open, mutation, or metadata call must preserve the no-follow decision. A preliminary metadata check cannot guarantee a later pathname lookup sees the same entry. |
-| Windows | Bind a directory handle and select validated names relative to it. The [Windows mapping](#windows-roots-names-and-reparse-points) covers host roots, NT name syntax, reparse tags and the lifetime of the root. |
+| Windows | Select a bound drive from the [virtual root](#windows-virtual-root) or bind an [explicit host directory](#windows-roots-names-and-reparse-points). Resolve native components relative to that handle. |
 
 Go's `os.Root`, introduced in Go 1.24, is a useful model for a rooted directory
 handle. Its ordinary open permits in-root relative symlinks. The native backend
@@ -2945,21 +2946,26 @@ resource, length and I/O errors.
 
 ### Windows support at a glance
 
-The proposed Windows backend binds a drive-qualified directory by handle.
-Direct and nested operations start at the bound directory handle. Other
-processes can move directories, change ACLs or hold incompatible handles.
-An operation can continue in a moved directory if sharing permits the move.
+The proposed Windows backend presents one tree. From `/`, open
+`/diskC/data/report` to read `C:\data\report`. From `Sub("/diskC")` the
+same file is `/data/report`. A caller that only needs the data directory
+can bind `C:\data` directly and open `/report`.
+
+Once a drive or directory is selected, direct and nested operations start
+at its bound handle. Other processes can move directories, change ACLs or
+hold incompatible handles. An operation can continue in a moved directory
+if sharing permits the move.
 See [nested paths on macOS and Windows](#nested-paths-on-macos-and-windows)
 and the [Windows release cases](#windows-release-cases).
 
 | Caller request | Windows v1 decision |
 | --- | --- |
-| Inspect `/`, scan it, or call `Sub("/")` | Use the bound directory. Each scan has its own position. Each view can close independently. |
-| Read, write or inspect a direct file, bind `Sub("/data")`, exclusively create `/ready`, or make `/inbox` | Support these direct-child operations on the baseline. Select one literal entry relative to the root. A supported private create installs its security descriptor at insertion. |
-| Read or create `/data/report` on the original view | Traverse `data` and open or create `report`. Nested stat, directory scans, subviews and `Mkdir` also work. A missing ancestor, ordinary file or junction gives `ErrNotExist`, `ErrNotDir` or `ErrSymlink`, respectively. |
-| Work in the selected data directory | Bind `data = view.Sub("/data")` once, then open `/report` on `data`. The child remains usable after `view.Close()`. The host may refuse a move while the directory is open. |
+| Inspect or scan the [virtual root](#windows-virtual-root) | List drive directories such as `diskC` and `diskD`. Only the host supplies these entries. |
+| Create `/ready` or `/diskC/ready` | Deny insertion at the virtual root. On C, select the literal name relative to the drive handle. A supported private create installs its security descriptor at insertion. |
+| Read or create `/diskC/data/report` | Traverse `data` and open or create `report`. Nested stat, directory scans, subviews and `Mkdir` also work. A missing ancestor, ordinary file or junction gives `ErrNotExist`, `ErrNotDir` or `ErrSymlink`, respectively. |
+| Work in the selected data directory | Bind `data = view.Sub("/diskC/data")` once, then open `/report` on `data`. The child remains usable after `view.Close()`. The host may refuse a move while the directory is open. |
 | Overwrite an existing file with `gofs.WriteFile` | Overwrite the regular file through its [verified handle](#opening-a-windows-file). An overwrite copy also requires comparable handle identities and handle truncation. |
-| Remove or rename direct or nested entries | Use [handle-relative operations](#windows-removal-rename-and-publication). Check the requested disposition and replacement policy. A sharing violation remains an operational error. |
+| Remove or rename entries within a drive | Use [handle-relative operations](#windows-removal-rename-and-publication). Check the requested disposition and replacement policy. A sharing violation remains an operational error. |
 | Read or create a symlink | Support [losslessly representable targets](#windows-roots-names-and-reparse-points), including relative dangling links. Keep junctions opaque to link expansion. |
 | Publish atomically or sync a directory | Check [publication](#windows-removal-rename-and-publication) and [storage guarantees](#windows-file-io-and-storage-guarantees) separately. |
 
@@ -2969,14 +2975,69 @@ A sharing violation is an operational failure the caller can report. Preserve
 the native error so the caller can distinguish contention from an ACL denial.
 [Windows sharing modes](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
 
+### Windows virtual root
+
+For `OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})`,
+build a synthetic directory at `/`. Enumerate the caller's visible drive
+letters, including mapped drives. Each letter contributes one directory
+named `disk` followed by the uppercase ASCII letter. For example, with C
+and D available, the view contains the following paths.
+
+```text
+/
+├── diskC/
+│   └── data/
+│       └── report
+└── diskD/
+```
+
+**Route one component.** Compare the first name byte for byte. Looking up
+`/diskc`, `/diskC-old` or an absent drive gives `ErrNotExist`. An exact
+`/diskC` selects the root of `C:\`. Pass only the remaining components to
+the native directory operations below. A directory named `diskD` inside
+`/diskC` is an ordinary entry on C. No lookup falls back to the current
+drive. The [path grammar](#paths-and-names) is unchanged. Neither `/C:/work`
+nor `/C:\work` selects a drive.
+
+**Bind once per view.** Capture the drive table and acquire a root handle
+for each drive at construction. If enumeration fails, fail construction.
+If an individual drive cannot be opened, keep its directory visible and
+return the recorded error on access to its contents or acquisition of a
+drive subview. Other drives remain usable. Never reopen a drive by letter
+after removal or reassignment. An existing binding continues to select the
+original drive or reports failure. Open a new view to refresh the table.
+
+`Lstat("/")` reports `KindDirectory` with unknown optional metadata.
+Each `OpenDir("/")` has its own cursor over the table and lists each drive
+once. Listing and `Lstat` agree on `KindDirectory` even for an unavailable
+drive. `Sub("/")` retains the same table independently.
+`Sub("/diskC")` binds just that drive and rebases its paths at `/`.
+Closing the parent leaves existing cursors, files and subviews usable.
+Release each drive handle when its last reference closes.
+
+**Protect the root.** Apply the [core root rules](#core-interfaces) to
+`/` and deny changes to its metadata. After argument and lifetime checks,
+return `ErrPermission / EffectNone` for any attempt to change an immediate
+child slot. This includes `Open` with `Create`, `Mkdir`, `CreateSymlink`,
+`Remove`, either operand of `Rename` and the corresponding atomic operations.
+Check both rename paths before dispatch, even for identical paths or
+replacement. Deny publication before staging or consuming input.
+
+Treat drive entries as [protected mounts](#6-mounts-and-composite-namespaces).
+Report `Info.MountProtected` in listings, lookup and rebased views so
+default `RemoveAll("/diskC")` stops before descent. Inside each drive,
+native permissions and operation support govern changes. A rename between
+entries on different drives gives `ErrCrossDevice` without changing either
+entry.
+
 ### Windows roots, names and reparse points
 
-**Bind once.** Return `ErrNotSupported` for `""` because Windows has no
-single filesystem root. Accept a canonical, drive-qualified directory such as
-`C:\work` or `C:\`. Allow a single trailing backslash, as in `C:\work\`, and preserve
-the drive root separator. Bind the selected drive root first. Resolve the
-remaining host components from it using a qualified whole-path no-reparse lookup
-or a literal component walk. A constructor symlink or junction gives
+**Explicit host directory.** For a narrower initial view, accept a canonical,
+drive-qualified directory such as `C:\work` or `C:\`. Allow a single trailing
+backslash, as in `C:\work\`, and preserve the drive root separator. Bind the
+selected drive root first. Resolve the remaining host components from it
+using a qualified whole-path no-reparse lookup or a literal component
+walk. A constructor symlink or junction gives
 `ErrSymlink`. Relative or drive-relative roots, dot components, redundant
 separators, raw device paths and caller-supplied NT namespace prefixes give
 `ErrInvalidPath`. A UNC path is outside this drive-qualified constructor and
@@ -3032,8 +3093,9 @@ Preserve every component and any trailing separator without cleaning.
 Accept this mapping only when reversible. Reject literal backslashes in
 virtual targets, invalid UTF-8, NUL, drive and device prefixes and any
 absolute spelling without a lossless view-relative interpretation. Never
-map a host volume into a virtual root. A junction, unsupported target
-representation or unpaired surrogate on read gives `ErrNotSupported`.
+rewrite a native absolute target such as `C:\data` to `/diskC/data` based
+on the drive table. A junction, unsupported target representation or
+unpaired surrogate on read gives `ErrNotSupported`.
 An unrepresentable target at creation gives `ErrInvalidLink`.
 
 Create a complete link with the requested security before exposing its
@@ -3066,6 +3128,10 @@ one-time enumeration cannot identify all future aliases.
 [Windows long and short names](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
 
 ### Windows handles and directory cursors
+
+The following native operations use paths relative to a bound drive or
+directory. The [virtual root](#windows-virtual-root) handles the drive
+component before native traversal.
 
 Acquire a noninheritable anchor with the access required for traversal and
 attributes. Keep `FILE_TRAVERSE` distinct from `FILE_LIST_DIRECTORY`. Request
@@ -3207,9 +3273,10 @@ own creation policy.
 
 ### Windows removal, rename and publication
 
-Support ordinary removal and rename for direct and nested entries.
-Select the literal source with the required delete access. Prefer a
-name-based operation relative to the bound parent or hold a handle that
+Apply [virtual root protection](#windows-virtual-root) before native
+dispatch. Within a drive, support removal and rename for direct and
+nested entries. Select the literal source with the required delete access.
+Prefer a name-based operation relative to the bound parent or hold a handle that
 excludes conflicting moves through completion. Otherwise check the source
 binding as close as possible to submission. A confirmed change before
 effects gives `ErrConflict` or a bounded restart from the view root.
@@ -3409,8 +3476,9 @@ and every protected ancestor, real or synthetic, including accepted aliases.
 A nested composite preserves protection reported by its child. Keep this
 flag consistent in `Lstat`, directory listings, wrappers and rebased
 subviews. An ordinary path inside a mounted child has the child's normal
-protection status. The flag describes configured namespace boundaries only.
-Native backends do not inspect host mount tables or detect bind mounts.
+protection status. The flag covers configured namespace boundaries, including the
+[Windows drive entries](#windows-virtual-root). It does not require
+detecting native mounts within a drive or host directory.
 
 A composite `Sub` binds the selected directory and rebases only descendant
 mounts visible through it. Resolve link text from the root of the receiving
@@ -4094,7 +4162,7 @@ Run these additional cases at the boundary where a caller would make its decisio
 | Optional creation fields | Compare `WithMode(0400)`, `WithMode(0)` and an absent field carrying `0400`. Verify the first two are present. Use `WithPrincipal` for both owner and group. Validate malformed IDs and disallowed bits at the policy boundary. |
 | Metadata | Check `KindUnknown` on zero metadata and failed lookups. Verify all three type predicates for every kind with an unknown mode. They all return false for `KindOther` and `KindUnknown`. Reject a full directory mode in creation settings and accept its ordinary permission bits. |
 | Reported size | Have a regular file report `SizeKnown` with size zero and yield bytes. Verify content helpers read through EOF or enforce their actual byte limit. |
-| Filesystem root | On systems with a single root, look up the same file by absolute path through views opened with `""` and the explicit root. On systems without one, expect a nil view and `ErrNotSupported` for `""`. |
+| Filesystem root | On a stable tree, look up the same file by absolute path through views opened with `""` and `"/"`. On Windows include the [drive component](#windows-virtual-root) in that path. |
 | Host directory | Bind the same directory with and without a final native separator. Check the volume root, duplicate separators, dot components, a symlink and a regular file with a trailing separator. |
 | Path operands | Check invalid receiver, invalid base and two zero paths for `RelativeTo`. Expect `nil, false` with `ErrInvalidPath`. A valid mismatch has no error. A backend length refusal matches `ErrNameTooLong` and retains its native cause. |
 | Directory expressions | Accept `/reports/` in directory helpers and metadata lookups. Verify canonical `Resolve`, `ErrNotDir` for a file, `ErrNotSymlink` from `ReadlinkAt` on a directory and normal absence rules. Reject `/reports//` everywhere. Reject `/reports/` in `ParsePath`, `ResolveLexically`, file writes, removal and rename before mutation. Verify both directories survive `MkdirAll("/a/../b")` and a file at `/a` prevents creating `/b`. |
@@ -4275,6 +4343,19 @@ principal for ACL cases. Use barriers in the test adapter to pause between
 selection and native submission. The tables are acceptance criteria. A result of
 **passed**, **refused as specified**, **failed** or **unverified** belongs to a
 particular configuration and operation.
+
+Test the [virtual root](#windows-virtual-root) with a controlled drive table
+and a writable fixture on C. Use a second drive for cross-drive cases.
+
+| Virtual root case | Required observation |
+| --- | --- |
+| Discover drives | Open both `""` and `"/"`. Check root stat and alternate reads from two independent root cursors. Each lists `diskC` and `diskD` once as protected directories. Look up `/diskc`, `/diskC-old` and an absent letter and expect `ErrNotExist`. |
+| Protect the namespace | Try file and symlink creation, `Mkdir`, `Remove` and atomic publication at an immediate child. Try both rename policies into and out of `/`, onto `/diskC` and from `/diskC` to itself. Deny root metadata changes. Expect `ErrPermission / EffectNone`, zero input consumed, an unchanged listing and intact drive contents. Default `RemoveAll("/diskC")` must refuse before listing C. |
+| Work inside a drive | Create, read, rename and remove a file under `/diskC/work`. Compare its bytes through `Sub("/diskC")`, `Sub("/diskC/work")` and an explicit `C:\work` view before removal. Renaming `/diskC/work/file` to a vacant `/diskD/work/file` gives `ErrCrossDevice`. The source retains its bytes and the destination stays vacant. |
+| Keep bindings stable | Keep a root cursor, `Sub("/")` and a drive subview across parent close. Reassign a letter and verify the old views never read a replacement marker. A fresh view sees the new mapping. Inject a drive binding failure and verify its error on access while another drive stays usable. |
+
+Run the shared suite and the following native cases in a bound directory.
+There, `/` names that directory and its children use native permissions.
 
 | Baseline case | Required observation |
 | --- | --- |
@@ -4536,7 +4617,7 @@ that an annotated declaration is distinguishable from a checked implementation.
 | **3. Linux core** | Implement `OpenLocal` on Linux for the same interface set. Bind the root, select literal entries, stream file data, enumerate directories and qualify direct and nested file creation. Keep the syscall layer separate from Go validation and reference management. | Run the core workloads on a named Linux filesystem. Check file and subview lifetime across a rename by another actor, regular-file admission, and parent replacement before nested creation. Record the kernel, filesystem and options exercised. [Linux profile](#linux-support-at-a-glance) |
 | **4. Reusable conformance suite** | Extract the shared memory and Linux assertions into a runner usable by any `FS` implementer. Provide a fixture adapter for each backend and a minimal implementation exposing the core methods delivered so far. | One suite invocation per backend runs the same core cases in CI on memory and Linux. Confirm the suite catches a deliberately broken fixture, such as two opens sharing a stream offset. A new backend can register its fixtures without copying the assertions. [Maintaining the conformance suite](#maintaining-the-conformance-suite) |
 | **5. Complete the core interfaces** | Add `Mkdir`, `Remove` and `Rename` directly to `FS` on memory and Linux first. Then add `Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, and `Size` and `Truncate` to `File`. Extend the minimal backend and shared suite with each change. | Create a directory and file, rename the file and remove both. Test security at creation, nonempty directories, collisions, literal links, metadata, handle length and resize across name reuse. Check unsupported operations, root refusals and state after failure. [Core methods](#core-interfaces) · [Error precedence](#dispatch-and-error-precedence) · [Linux mutations](#linux-namespace-mutations) |
-| **6. Windows backend** | Implement the drive-qualified directory profile. Cover root, direct and nested operations, reparse points, share modes, independent directory cursors and file creation under the requested access policy. | Run the shared suite on Windows, including direct and nested `Mkdir`, `Remove`, `Rename` and representable symlink operations. Check operation-specific limitations and source moves. On NTFS, exercise direct and nested paths, concurrent ancestor moves and a handle that remains bound after name reuse. [Windows release cases](#windows-release-cases) |
+| **6. Windows backend** | Implement the [read-only virtual root](#windows-virtual-root), drive routing and explicit directory views. Cover reparse points, share modes, independent cursors and creation security. | Check protected drive entries, cross-drive refusal and view lifetime. Run the shared suite in a writable directory, including `Mkdir`, `Remove`, `Rename` and representable symlink operations. Check operation-specific limitations and source moves. On NTFS, exercise direct and nested paths, concurrent ancestor moves and a handle that remains bound after name reuse. [Windows release cases](#windows-release-cases) |
 | **7. macOS backend** | Implement the bound-directory profile on macOS. Cover direct and nested access, no-follow selection, independent subviews and regular-file admission for the operations claimed on the target volume. | Run the shared suite on macOS, including namespace mutations and the supported rename policies. Show a child view still reads its original directory after a move. Exercise the fallback walk and check the documented outcomes of moves during nested operations. [macOS confinement cases](#macos-confinement-cases) |
 | **8. Tar and ZIP** | Implement `fsarchive.Open` with a bounded, pinned image and a shared read-only namespace. Deliver plain tar first, then single-member tar.gz and single-disk ZIP. Give each format its own decoder and qualification fixtures. | Each format passes the read-only core suite with two independent opens and a subview. Test traversal names, conflicting members, byte limits, truncated data and format-specific integrity checks. Verify denial of write opens. Record the accepted formats and limits separately. [Archive release cases](#archive-image-release-cases) |
 | **9. First remote backend — WebDAV** | Bind one immutable export revision in `webdav/`. Implement metadata, directory scans, file reads and independent subviews. Use a controlled service for faults and a named deployment for the support claim. | Bind revision A, open a file and a child view, switch the service’s current revision to B, and close the parent. While A remains available, both existing references still read A. After retirement they may serve pinned bytes or report the loss of A. Check exact EOF, interrupted listings, early close, and denial of writes before submission. [Remote release cases](#remote-release-cases) |

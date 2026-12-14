@@ -382,6 +382,17 @@ memory after each step.
 
 ## Proposed macOS and Windows backends
 
+On Windows, `OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})`
+select a [read-only virtual root][drives]. Each visible drive has one
+protected directory, such as `/diskC` for `C:\`. The view keeps its drive
+bindings until close. Callers can list `/` and open subviews. They cannot
+add, remove, rename or replace entries there. Changes inside a drive use
+native permissions. A rename across drives gives `ErrCrossDevice`.
+
+For example, `/diskC/work/file` becomes `/work/file` in `Sub("/diskC")` and
+`/file` in a view opened directly on `C:\work`. Only the full tree interprets
+the first component as a drive name.
+
 The [native proposals][nested] allow nested paths wherever the underlying
 operation is supported. They prefer a single lookup from the bound root
 and otherwise walk directories using live handles without following links.
@@ -395,6 +406,7 @@ They prefer a native type check or access to the same pinned object, with
 special file may briefly open. Only a verified regular handle can be used
 for a regular-file operation.
 
+[drives]: docs/filesystem-abstraction-design.md#windows-virtual-root
 [nested]: docs/filesystem-abstraction-design.md#nested-paths-on-macos-and-windows
 [regular]: docs/filesystem-abstraction-design.md#native-regular-file-opens
 
