@@ -1,13 +1,14 @@
 package gofs
 
 // @ requires len(root) <= maxPathLen
-// @ ensures err == nil ==> canonicalPath(root) || (len(root) > 2 && byteIs(root, len(root)-1, '/') && canonicalPath(root[:len(root)-1]))
+// @ ensures err == nil ==> root == "" || canonicalPath(root) || (len(root) > 2 && byteIs(root, len(root)-1, '/') && canonicalPath(root[:len(root)-1]))
 // @ ensures err != nil ==> view == nil
 // @ ensures err == nil ==> view != nil && view.viewState()
 
-// OpenLocal binds an absolute Linux directory. It accepts one trailing slash
-// on an otherwise canonical path. It rejects symlinks in the host path and
-// returns a view that owns a directory descriptor.
+// OpenLocal binds a view to a host directory. An empty root selects the
+// filesystem root, equivalent to "/" on Linux. A nonempty root must be a
+// canonical absolute path with at most one trailing slash. OpenLocal rejects
+// symlinks in the host path. The view owns a directory descriptor.
 // Linux 5.6 or newer with scoped openat2 is required.
 //
 // The view restricts path traversal and trusts the host filesystem. A
@@ -44,9 +45,11 @@ package gofs
 // Prevent such moves when confinement at creation is required. Use [FS.Sub]
 // to target a particular directory even if it moves.
 func OpenLocal(root string, opts LocalOptions) (view FS, err error) {
-	// Keep "/" intact and reject "//" as a repeated separator.
 	name := root
-	if len(root) > 2 {
+	if root == "" {
+		name = "/"
+	} else if len(root) > 2 {
+		// Keep "/" intact and reject "//" as a repeated separator.
 		last := len(root) - 1
 		if root[last] == '/' {
 			name = root[:last]

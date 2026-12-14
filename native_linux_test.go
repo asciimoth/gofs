@@ -75,7 +75,7 @@ func TestLocalLiteral(t *testing.T) {
 		path string
 		want error
 	}{
-		{"", gofs.ErrInvalidPath},
+		{".", gofs.ErrInvalidPath},
 		{"//", gofs.ErrInvalidPath},
 		{host + "//", gofs.ErrInvalidPath},
 		{host + "/./", gofs.ErrInvalidPath},
@@ -98,8 +98,14 @@ func TestLocalLiteral(t *testing.T) {
 		t.Fatal(info, err)
 	}
 	localClose(t, trailing)
-	base := localView(t, "/")
-	localClose(t, base)
+	for _, root := range []string{"", "/"} {
+		base := localView(t, root)
+		info, err := base.Lstat(ctx, gofs.MustPath(filepath.Join(dir, "file")))
+		localClose(t, base)
+		if err != nil || info.Kind != gofs.KindFile {
+			t.Fatalf("lookup from root %q = (%v, %v), want a regular file", root, info, err)
+		}
+	}
 	v := localView(t, host)
 	defer localClose(t, v)
 	read := gofs.OpenOptions{Read: true, RegularOnly: true}

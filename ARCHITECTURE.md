@@ -100,9 +100,10 @@ or append flag. The caller serializes operations on each handle.
 
 ### Linux core
 
-`OpenLocal` binds a canonical absolute host directory on Linux. It accepts
-a single trailing slash without changing the virtual path grammar. On other
-platforms it returns a nil view and `ErrNotSupported`. Each Linux path call takes
+On Linux, `OpenLocal` maps an empty root to the process root `/` before
+validating the canonical absolute host path. It accepts a single trailing
+slash. Both rules apply only to the constructor. On other platforms
+`OpenLocal` returns a nil view and `ErrNotSupported`. Each Linux path call takes
 a close-on-exec reference under the view lock. Scoped lookups pass the full
 relative path to `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
 Stream opens check the full relative operand against `PATH_MAX` before

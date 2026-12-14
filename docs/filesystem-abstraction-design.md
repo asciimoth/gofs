@@ -97,7 +97,7 @@ func NewMountFS(ctx context.Context, base FS, mounts []Mount) (FS, error)
 | Entry point | What the caller owns on success |
 | --- | --- |
 | `NewMemory()` | An empty, writable, volatile tree. Each call has its own root and storage. |
-| `OpenLocal(hostDir, LocalOptions{})` | A view bound to the selected host directory under the [native construction rules](#native-construction-and-traversal). |
+| `OpenLocal(hostDir, LocalOptions{})` | A view bound to the selected host directory. Pass `""` for the filesystem root on systems with a single root. See the [native construction rules](#native-construction-and-traversal). |
 | `ReadOnly(ctx, base)` | A read-only view of the same directory. Acquire an independent root reference with `base.Sub(ctx, Root())` and apply the [wrapper policy](#wrapping-optional-operations) to every view and handle issued. |
 | `NewMountFS(ctx, base, mounts)` | A composite that owns its base and child references. It copies the table at construction. The caller can reuse the input slice and close its original views. See [mount construction](#6-mounts-and-composite-namespaces). |
 
@@ -2290,16 +2290,20 @@ time. Files such as `native_linux.go`, `native_windows.go` and
 `native_darwin.go` use Go’s OS filename constraints for Linux, Windows and macOS
 respectively. Additional platforms follow the same layout.
 
-`OpenLocal(root string, opts LocalOptions) (FS, error)` accepts the explicit
-host directory at construction. Accept one optional trailing native separator
-after a final component. Preserve the volume root and reject repeated
-separators. Do no other cleaning. Document how the host path selects the
-initial directory, including symlinks in that path. After construction, the acquired
-directory handle anchors all operations. For example, the virtual path
-`/src/main.go` uses the same spelling whether the host root is `C:\work` or
-`/srv/work`. A `Sub` repeats the selection within the current view. Validated
-path strings alone cannot preserve directory identity through concurrent
-renames.
+`OpenLocal("", LocalOptions{})` requests the filesystem root visible to the
+process. On systems with a single root, give it the same behavior as passing
+that root explicitly. On systems without a single root, return a nil view and
+`ErrNotSupported`. This convention applies only to `OpenLocal`.
+
+For a nonempty `root`, require an absolute host directory. Accept one optional
+trailing native separator after a final component. Preserve the volume root
+and reject repeated separators. Do no other cleaning. Document how the host
+path selects the initial directory, including symlink handling. After
+construction, the acquired directory handle anchors all operations. For
+example, the virtual path `/src/main.go` uses the same spelling whether the
+host root is `C:\work` or `/srv/work`. A `Sub` repeats the selection within
+the current view. Validated path strings alone cannot preserve directory
+identity through concurrent renames.
 
 Native backends accept any filesystem type that the host exposes through
 the supported path and handle interfaces. Never gate an operation on a list
@@ -2411,7 +2415,7 @@ remains. Use `Sub` to target a specific directory wherever it moves.
 
 ### Linux path resolution
 
-**Bind the root.** Accept an absolute host directory. Strip one optional
+**Bind the root.** Map `""` to `"/"` before validation. Strip one optional
 trailing slash after a component, keeping `/` intact and rejecting `//`.
 Apply the canonical path grammar to the host bytes, including its checks for dot
 components, redundant separators and NUL. Preserve non-UTF-8 names. Open the
@@ -2734,7 +2738,7 @@ original view. If a later step fails, directories already created remain.
 
 ### macOS root and handle lifetime
 
-**Construction.** Require an absolute host directory. Allow one trailing
+**Construction.** Map `""` to `"/"` before validation. Allow one trailing
 slash as on Linux. Validate the remaining canonical bytes before calling
 Darwin. Open the host root `/` as a directory with
 close-on-exec. For another path, strip its leading slash and open the relative
@@ -2967,7 +2971,8 @@ the native error so the caller can distinguish contention from an ACL denial.
 
 ### Windows roots, names and reparse points
 
-**Bind once.** Accept a canonical, drive-qualified host directory such as
+**Bind once.** Return `ErrNotSupported` for `""` because Windows has no
+single filesystem root. Accept a canonical, drive-qualified directory such as
 `C:\work` or `C:\`. Allow a single trailing backslash, as in `C:\work\`, and preserve
 the drive root separator. Bind the selected drive root first. Resolve the
 remaining host components from it using a qualified whole-path no-reparse lookup
@@ -4089,6 +4094,7 @@ Run these additional cases at the boundary where a caller would make its decisio
 | Optional creation fields | Compare `WithMode(0400)`, `WithMode(0)` and an absent field carrying `0400`. Verify the first two are present. Use `WithPrincipal` for both owner and group. Validate malformed IDs and disallowed bits at the policy boundary. |
 | Metadata | Check `KindUnknown` on zero metadata and failed lookups. Verify all three type predicates for every kind with an unknown mode. They all return false for `KindOther` and `KindUnknown`. Reject a full directory mode in creation settings and accept its ordinary permission bits. |
 | Reported size | Have a regular file report `SizeKnown` with size zero and yield bytes. Verify content helpers read through EOF or enforce their actual byte limit. |
+| Filesystem root | On systems with a single root, look up the same file by absolute path through views opened with `""` and the explicit root. On systems without one, expect a nil view and `ErrNotSupported` for `""`. |
 | Host directory | Bind the same directory with and without a final native separator. Check the volume root, duplicate separators, dot components, a symlink and a regular file with a trailing separator. |
 | Path operands | Check invalid receiver, invalid base and two zero paths for `RelativeTo`. Expect `nil, false` with `ErrInvalidPath`. A valid mismatch has no error. A backend length refusal matches `ErrNameTooLong` and retains its native cause. |
 | Directory expressions | Accept `/reports/` in directory helpers and metadata lookups. Verify canonical `Resolve`, `ErrNotDir` for a file, `ErrNotSymlink` from `ReadlinkAt` on a directory and normal absence rules. Reject `/reports//` everywhere. Reject `/reports/` in `ParsePath`, `ResolveLexically`, file writes, removal and rename before mutation. Verify both directories survive `MkdirAll("/a/../b")` and a file at `/a` prevents creating `/b`. |

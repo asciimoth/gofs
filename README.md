@@ -183,9 +183,11 @@ requested access. Subsequent opens in memory fail with `ErrPermission`.
 
 ## Local files on Linux
 
-`gofs.OpenLocal(hostDir, gofs.LocalOptions{})` binds a view to a canonical
-absolute host directory without symlinks. One trailing slash is allowed,
-so `/srv/data` and `/srv/data/` select the same directory.
+`gofs.OpenLocal("", gofs.LocalOptions{})` selects the filesystem root on
+systems with a single root. On Linux this is equivalent to passing `"/"`.
+For a specific directory, pass a canonical absolute host path without
+symlinks. One trailing slash is allowed, so `/srv/data` and `/srv/data/`
+select the same directory.
 Linux 5.6 or newer with scoped `openat2` is required. Other platforms
 return `gofs.ErrNotSupported`.
 
