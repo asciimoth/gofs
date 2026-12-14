@@ -57,10 +57,10 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	// Serialize captures so scans cannot acquire file locks in different orders.
 	// Each file belongs to one directory slot.
 	// @ unfold acc(scanAccess(n, false), r)
-	n.mu.Lock( /*@ scan{n} @*/ )
+	n.mu.Lock( /*@ readScan{n} @*/ )
 	// @ fold acc(scanAccess(n, false), r)
 	if doneReady(done) {
-		n.mu.Unlock( /*@ scan{n} @*/ )
+		n.mu.Unlock( /*@ readScan{n} @*/ )
 		// @ fold acc(record(n), r)
 		// @ fold acc(forest(nodes), r)
 		// @ fold v.locked(false, nodes, r)
@@ -74,7 +74,7 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	if count > len(scratch) {
 		records, ok := allocateRecords(count)
 		if !ok {
-			n.mu.Unlock( /*@ scan{n} @*/ )
+			n.mu.Unlock( /*@ readScan{n} @*/ )
 			// @ fold acc(record(n), r)
 			// @ fold acc(forest(nodes), r)
 			// @ fold v.locked(false, nodes, r)
@@ -85,7 +85,8 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	} else {
 		snapshot = scratch[:count]
 	}
-	// @ unfold scan{n}()
+	// @ unfold readScan{n}()
+	// @ unfold scan(n)
 	var cache *memoryNameOrder
 	ordered := false
 	if count > inlineSnapshotSize {
@@ -98,11 +99,12 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	if !ordered {
 		fillSnapshot(n.dir.children, snapshot /*@ , nodes @*/)
 	}
-	// @ fold scan{n}()
+	// @ fold scan(n)
+	// @ fold readScan{n}()
 	// @ fold acc(record(n), r)
 	// @ fold acc(forest(nodes), r)
-	captureMemoryInfo(snapshot, done /*@ , nodes, r/2 @*/)
-	n.mu.Unlock( /*@ scan{n} @*/ )
+	captureMemoryInfo(snapshot, done /*@ , n, nodes, r/2 @*/)
+	n.mu.Unlock( /*@ readScan{n} @*/ )
 	// @ fold v.locked(false, nodes, r)
 	v.unlockTree(false /*@ , q, nodes, r @*/)
 
@@ -138,13 +140,18 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 }
 
 // @ requires len(snapshot) <= maxMemoryLen && acc(children, 1/2) && len(children) == len(snapshot) && acc(snapshot)
+// @ requires uniqueChildren(children)
 // @ requires forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
-// @ ensures acc(children, 1/2) && prepared(snapshot, nodes)
+// @ ensures acc(children, 1/2) && uniqueChildren(children) && prepared(snapshot, nodes)
 func fillSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry /*@ , ghost nodes set[*memoryNode] @*/) {
 	i := 0
 	// @ invariant acc(children, 1/2) && acc(snapshot) && i == len(visited) && i <= len(snapshot) && len(children) == len(snapshot)
+	// @ invariant uniqueChildren(children)
 	// @ invariant forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
 	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].node != nil && snapshot[j].node elem nodes
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name elem domain(children) && snapshot[j].node == children[snapshot[j].name]
+	// @ invariant forall j, k int :: { &snapshot[j], &snapshot[k] } 0 <= j && j < k && k < i ==> snapshot[j].name != snapshot[k].name
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name elem visited
 	for name, child := range children /*@ with visited @*/ {
 		// @ assert child == children[name] && name elem domain(children)
 		// @ assert child != nil && child elem nodes
@@ -160,16 +167,21 @@ func fillSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry /*@ ,
 // map and sample its current metadata just as for a first scan.
 //
 // @ requires len(snapshot) <= maxMemoryLen && acc(children, 1/2) && len(children) == len(snapshot) && acc(snapshot)
+// @ requires uniqueChildren(children)
 // @ requires forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
 // @ requires acc(names, 1/2)
-// @ ensures acc(children, 1/2) && (ordered ? prepared(snapshot, nodes) : acc(snapshot))
+// @ requires forall j, k int :: { &names[j], &names[k] } 0 <= j && j < k && k < len(names) ==> names[j] != names[k]
+// @ ensures acc(children, 1/2) && uniqueChildren(children) && (ordered ? prepared(snapshot, nodes) : acc(snapshot))
 func fillOrderedSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry, names []Name /*@ , ghost nodes set[*memoryNode] @*/) (ordered bool) {
 	if len(names) != len(snapshot) {
 		return false
 	}
 	// @ invariant acc(children, 1/2) && acc(snapshot) && acc(names, 1/2) && 0 <= i && i <= len(snapshot)
+	// @ invariant uniqueChildren(children)
 	// @ invariant forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
 	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].node != nil && snapshot[j].node elem nodes
+	// @ invariant forall j, k int :: { &names[j], &names[k] } 0 <= j && j < k && k < len(names) ==> names[j] != names[k]
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name == names[j] && names[j] elem domain(children) && snapshot[j].node == children[names[j]]
 	for i := 0; i < len(snapshot); i++ {
 		name := names[i]
 		child, ok := children[name]
@@ -187,10 +199,12 @@ func fillOrderedSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntr
 // one instant when the last file lock is acquired. On cancellation, release
 // the captured prefix before trying another file.
 //
+// @ preserves dir != nil && dir.mu.UnlockP(readScan{dir})
 // @ requires 0 < r && r < 1 && acc(forest(nodes), r) && prepared(snapshot, nodes) && len(snapshot) <= maxMemoryLen
 // @ ensures acc(forest(nodes), r) && acc(snapshot)
-func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) {
+func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost dir *memoryNode, ghost nodes set[*memoryNode], ghost r perm @*/) {
 	// @ unfold prepared(snapshot, nodes)
+	// @ ghost held := set[*memoryNode]{}
 	count := 0
 	canceled := false
 	// @ unfold acc(forest(nodes), r)
@@ -198,8 +212,11 @@ func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost 
 	// @ invariant forall n *memoryNode :: { record(n) } n elem nodes ==> acc(record(n), r)
 	// @ invariant forall n *memoryNode :: { n elem nodes } n elem nodes ==> linked(n, nodes)
 	// @ invariant forall i int :: { &snapshot[i] } 0 <= i && i < count ==> captured(&snapshot[i])
+	// @ invariant forall i int :: { &snapshot[i] } 0 <= i && i < count ==> (capturedNode(&snapshot[i]) != nil ==> capturedNode(&snapshot[i]) elem held)
 	// @ invariant forall i int :: { &snapshot[i] } count <= i && i < len(snapshot) ==> acc(&snapshot[i])
 	// @ invariant forall i int :: { &snapshot[i] } count <= i && i < len(snapshot) ==> snapshot[i].node != nil && snapshot[i].node elem nodes
+	// @ invariant forall i, j int :: { &snapshot[i], &snapshot[j] } count <= i && i < j && j < len(snapshot) ==> snapshot[i].node != snapshot[j].node
+	// @ invariant forall i int :: { &snapshot[i] } count <= i && i < len(snapshot) ==> !(snapshot[i].node elem held)
 	for count < len(snapshot) && !canceled {
 		if doneReady(done) {
 			canceled = true
@@ -210,7 +227,10 @@ func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost 
 			child := e.node
 			// @ unfold acc(record(child), r)
 			if child.kind == KindFile {
-				/*@ d := @*/ child.mu.RLock( /*@ fileBytes{child} @*/ )
+				// @ assert validWait(memoryWait{target: child, tree: true, scan: dir, files: held})
+				/*@ d := @*/
+				child.mu.RLock( /*@ fileBytes{child} @*/ )
+				// @ held = held union set[*memoryNode]{child}
 				// @ e.readPerm = d
 				// @ unfold acc(fileBytes{child}(), d)
 				e.info = child.info( /*@ r/2, d @*/ )
@@ -220,6 +240,7 @@ func captureMemoryInfo(snapshot []memoryDirEntry, done memorySignal /*@ , ghost 
 				e.node = nil
 			}
 			// @ fold captured(e)
+			// @ assert capturedNode(e) == nil || capturedNode(e) elem held
 			// @ fold acc(record(child), r)
 			count++
 		}

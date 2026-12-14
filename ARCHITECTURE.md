@@ -406,7 +406,8 @@ permissions, so distinct indices must identify distinct locations.
 for each run. The classifier runs separately so its proof can
 require read access to a stable error chain. Declarations without bodies in
 the companion files and stubs are assumptions. The checks cover partial
-correctness, leaving termination and deadlock freedom open.
+correctness. A separate [memory lock proof](#memory-lock-cycles) rules
+out cycles in a model of blocked acquisitions. Termination remains open.
 
 ### Linux and shared diagnostics
 
@@ -550,8 +551,7 @@ directly and has no permission to acquire it again from the mutex.
 `registerScan` models a fresh non-file node's idle mutex. The transition
 between lock modes belongs to the trusted namespace model.
 The proof also relies on typed-nil detection, channel polling, sorting,
-allocation adapters and Go's length bounds. It does not prove deadlock
-freedom or a particular scheduling order.
+allocation adapters and Go's length bounds.
 
 The interface clients in [verification/memory.gobra](verification/memory.gobra)
 check metadata, root refusals, a denied resize on a read-only handle and
@@ -664,6 +664,51 @@ before the ASCII check runs. The adapters convert recoverable allocation
 failures into a failed decode or encode. Go tests and fuzzing check exact
 byte spellings, JSON semantics and independence from mutable input.
 
+### Memory lock cycles
+
+The [wait model](verification/memory_locks.gobra) considers one memory
+tree, including all its subviews and retained handles. Each row describes
+an operation **while waiting** for a lock. The rank belongs to the wait,
+so the same file mutex can appear at ranks 2 and 3.
+
+| Rank | Requested lock | Already held | Source |
+| --- | --- | --- | --- |
+| 0 | Namespace | None | `lockTree`, including close and retry |
+| 1 | Directory | Namespace read | `directorySnapshot` |
+| 2 | One file | None | `readAt`, `writeAt`, `Size`, `Truncate` |
+| 2 | One file | Namespace | `statLocked`, `selectExisting` |
+| 3 | Next file | Namespace read, directory, prior files | `captureMemoryInfo` |
+
+The review maps the Go call paths to these rows. `Open` drops the read
+lock before retrying with the write lock. No single-file operation waits
+for another lock while holding the file. Context methods run outside
+critical sections. Inside them, cancellation checks only poll a previously
+obtained channel without blocking. Directory cursors use no mutex.
+
+The model includes dependencies on every current holder of the requested
+lock. This covers a reader blocked behind a queued writer that needs the
+current readers to leave. In particular, a second read lock on the same
+file could deadlock a scan. Gobra checks in [the Go loops](memory_snapshot.go)
+that both map iteration and cached lookup prepare distinct nodes and that
+each requested file is absent from the captured prefix. The proof assumes
+distinct cached names and distinct children for distinct map keys.
+
+The exclusive directory mutex serializes captures of the same directory,
+even through different views. Concurrent captures of different directories
+use disjoint file sets. Creation inserts fresh nodes, links are never
+followed, and rename removes the old binding before releasing the namespace
+write lock. Sorting permutes the keys of a single map and a mutation
+detaches its cache. These namespace and cache properties are reviewed
+assumptions, exercised by [lock tests](memory_locks_test.go).
+
+Under those conditions, Gobra proves that each dependency between blocked
+operations strictly increases rank. By induction, no nonempty chain can
+return to its starting wait. The argument assumes normal lock release,
+Go's mutex semantics and caller serialization of each individual handle.
+It does not establish scheduler fairness, bounded waits, or progress of
+caller-supplied context methods. Adding hard links or a new nested lock
+would require revisiting the model.
+
 ### Negative controls
 
 `just verify` groups independent changes to function bodies in a single run and
@@ -686,8 +731,9 @@ The controls cover several kinds of mistakes.
   Namespace controls admit a closed root, skip child map initialization,
   pair a read lock with a write unlock, acquire the scan share twice,
   keep a stale name order, discard a name-copy failure or write past the
-  last snapshot record. Other controls silently accept a refused resize
-  or an unsupported metadata update.
+  last snapshot record. Lock controls repeat a cached name and allow a
+  capture to request a file it already holds. Other controls silently
+  accept a refused resize or an unsupported metadata update.
 - **Linux** — accepting a nil descriptor as success, passing an absolute
   operand for virtual root, admitting a full `PATH_MAX` operand, overrunning
   a directory batch, dropping a `MaxInt64` size, or returning an impossible

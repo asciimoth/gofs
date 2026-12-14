@@ -299,8 +299,11 @@ func allocateEntries(count int) (entries []Entry, ok bool)
 // A name order is published atomically and its contents are immutable.
 type memoryNameOrder struct { state int }
 
+// The published order is a permutation of map keys, even if another
+// scan wins publication. The sorting adapter is outside this proof.
 requires cache != nil
 ensures acc(names, 1/2)
+ensures forall j, k int :: { &names[j], &names[k] } 0 <= j && j < k && k < len(names) ==> names[j] != names[k]
 func (cache *memoryNameOrder) load() (names []Name)
 
 requires acc(snapshot) && acc(scratch)
@@ -310,7 +313,8 @@ func snapshotOrder(snapshot []memoryDirEntry, scratch []int, cache *memoryNameOr
 
 pred prepared(snapshot []memoryDirEntry, nodes set[*memoryNode]) {
     acc(snapshot) && (forall i int :: { &snapshot[i] } 0 <= i && i < len(snapshot) ==>
-        snapshot[i].node != nil && snapshot[i].node elem nodes)
+        snapshot[i].node != nil && snapshot[i].node elem nodes) &&
+    (forall i, j int :: { &snapshot[i], &snapshot[j] } 0 <= i && i < j && j < len(snapshot) ==> snapshot[i].node != snapshot[j].node)
 }
 
 pred captured(e *memoryDirEntry) {
@@ -320,18 +324,38 @@ pred captured(e *memoryDirEntry) {
 }
 
 ghost
+requires captured(e)
+decreases
+pure func capturedNode(e *memoryDirEntry) *memoryNode {
+    return unfolding captured(e) in e.node
+}
+
+ghost
 requires 0 < r && r < 1
 preserves acc(children, r)
 ensures len(children) <= maxMemoryLen
 decreases
 func mapLength(children map[Name]*memoryNode, r perm)
 
+// The namespace model supplies this property only during a read phase.
+// Rename can briefly bind one node twice while holding the write lock.
+ghost
+requires acc(children, 1/2)
+decreases
+pure func uniqueChildren(children map[Name]*memoryNode) bool {
+    return (forall a, b Name :: { children[a], children[b] } a elem domain(children) && b elem domain(children) && a != b ==> children[a] != children[b])
+}
+
+pred readScan(n *memoryNode) {
+    scan(n) && (unfolding scan(n) in n.dir != nil ==> uniqueChildren(n.dir.children))
+}
+
 // The namespace writer owns scan(n) directly. Only readers may acquire
 // it from the mutex. Sharing the immutable kind with record(n) keeps a
 // file's byte mutex out of the scan protocol in both modes.
 pred scanAccess(n *memoryNode, write bool) {
     acc(&n.kind, 1/2) && (write ==> scan(n)) &&
-    (n.kind != KindFile ==> (write ? idleScan(n) : acc(n.mu.LockP(scan{n}), _)))
+    (n.kind != KindFile ==> (write ? idleScan(n) : acc(n.mu.LockP(readScan{n}), _)))
 }
 
 // Registration starts in writer mode. takeTree and giveTree model the

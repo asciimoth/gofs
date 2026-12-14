@@ -122,7 +122,7 @@ leaf_bound=$(line_of memory_namespace.go 'ensures err == nil ==> result == name'
 # would duplicate permission to the child map and the order cache.
 # Also check that unsupported metadata requests cannot silently succeed.
 sed '/unfold scanAccess(parent, true)/a\
-    if parent.kind == KindDirectory { parent.mu.Lock( /*@ scan{parent} @*/ ) }
+    if parent.kind == KindDirectory { parent.mu.Lock( /*@ readScan{parent} @*/ ) }
 s/err = ErrNotSupported/err = nil/
 ' memory_mutation.go > "$scratch/memory_mutation.go"
 scan_line=$(line_of "$scratch/memory_mutation.go" 'parent.mu.Lock(')
@@ -139,6 +139,18 @@ cache_bound=$(line_of memory_namespace.go 'assert parent.dir.children[name] == n
 # A directory with exactly enough space cannot accept an extra child.
 sed 's/snapshot\[i\] = memoryDirEntry/snapshot[len(snapshot)] = memoryDirEntry/' memory_snapshot.go > "$scratch/memory_snapshot.go"
 snapshot_line=$(line_of "$scratch/memory_snapshot.go" 'snapshot[len(snapshot)] = memoryDirEntry')
+
+# Reusing the first cached name could recursively read-lock its file.
+mkdir "$scratch/repeat"
+sed 's/name := names\[i\]/name := names[0]/' memory_snapshot.go > "$scratch/repeat/memory_snapshot.go"
+repeat_line=$(line_of "$scratch/repeat/memory_snapshot.go" 'name := names[0]')
+repeat_bound=$(line_of memory_snapshot.go 'snapshot[j].name == names[j]')
+
+# Allowing a capture to wait on a file it holds admits a self-edge when
+# a writer queues between the two RLock calls.
+sed 's/w.tree && !(w.target elem w.files)/w.tree/' verification/memory_locks.gobra > "$scratch/memory_locks.gobra"
+wait_step=$(line_of "$scratch/memory_locks.gobra" 'func memoryWaitStep(')
+wait_bound=$(line_of verification/memory_locks.gobra 'ensures waitRank(a) < waitRank(b)')
 
 # A matching relative path must propagate failure to allocate the suffix.
 sed 's/^	return names, true, err$/	return names, true, nil/' path.go > "$scratch/path.go"
@@ -394,7 +406,7 @@ verify_sources() {
         grammar.go path_length.go verification/diagnostics.gobra \
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
-    check_proofs "$@" memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
+    check_proofs "$@" verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
         path_join.go path_encoding.go path.go op_error.go \
         path_text.go link_target_text.go verification/text.gobra \
         core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
@@ -407,7 +419,7 @@ verify_sources() {
 
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
-    check_variants "$@" core.go verification/memory.gobra \
+    check_variants "$@" core.go verification/memory.gobra "$scratch/memory_locks.gobra@$wait_step" \
         "$scratch/memory_mutation.go@$scan_line,$metadata_line" \
         "$scratch/memory_length.go@$resize_line,$zero_line" \
         "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
@@ -415,6 +427,7 @@ verify_sources() {
         "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
         "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
+memory_locks.gobra:$wait_bound:Postcondition might not hold
 memory_length.go:$resize_bound:Assert might fail
 memory_length.go:$zero_bound:Postcondition might not hold
 memory_mutation.go:$scan_line:Precondition of call parent.mu.Lock
@@ -435,12 +448,13 @@ memory_stream.go:$cursor_bound:Postcondition might not hold
 memory_stream.go:$write_line:Precondition of call f.writeAt
 EOF
 
-    set -- "$@" memory_mutation.go memory_snapshot.go path.go memory_stream.go
-    check_variants "$@" core.go "$scratch/diagnostic/op_error.go@$join_line" \
+    set -- "$@" verification/memory_locks.gobra memory_mutation.go path.go memory_stream.go
+    check_variants "$@" core.go "$scratch/repeat/memory_snapshot.go@$repeat_line" "$scratch/diagnostic/op_error.go@$join_line" \
         "$scratch/refusal/memory_length.go@$refusal_line" "$scratch/cache/memory_namespace.go@$cache_line" \
         "$scratch/memory_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
         "$scratch/publish/memory_data.go@$publish_line" "$scratch/size/path_encoding.go@$ascii_line" \
         "$scratch/memory.gobra@$close_call_line" <<EOF
+memory_snapshot.go:$repeat_bound:Loop invariant might not be preserved
 memory_data.go:$publish_bound:Assert might fail
 memory_length.go:$refusal_bound:Assert might fail
 memory_namespace.go:$cache_bound:Assert might fail
@@ -452,7 +466,7 @@ memory_range.go:$write_payload_line:Assert might fail
 memory.gobra:$close_line:Postcondition might not hold
 EOF
 
-    set -- "$@" memory_length.go memory_namespace.go memory_data.go path_encoding.go
+    set -- "$@" memory_snapshot.go memory_length.go memory_namespace.go memory_data.go path_encoding.go
     check_variants "$@" core.go verification/memory.gobra \
         "$scratch/link_target_text.go@$target_line" \
         verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
