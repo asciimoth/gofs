@@ -92,6 +92,36 @@ func BenchmarkMemoryRegrow(b *testing.B) {
 	}
 }
 
+func BenchmarkMemorySequentialWrite(b *testing.B) {
+	const size = 1 << 20
+	for _, chunk := range []int{1024, 32 << 10, size} {
+		b.Run(strconv.Itoa(chunk), func(b *testing.B) {
+			ctx := context.Background()
+			v := gofs.NewMemory()
+			defer v.Close()
+			path := gofs.MustPath("/file")
+			data := make([]byte, chunk)
+			b.ReportAllocs()
+			b.SetBytes(size)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				f, err := v.Open(ctx, path, gofs.OpenOptions{Write: true, Create: true, Truncate: true})
+				if err != nil {
+					b.Fatal(err)
+				}
+				for written := 0; written < size; written += chunk {
+					if n, err := f.Write(data); err != nil || n != chunk {
+						b.Fatal(n, err)
+					}
+				}
+				if err := f.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkMemorySnapshot(b *testing.B) {
 	ctx := context.Background()
 	for _, count := range []int{1, 16, 1024, 8192} {

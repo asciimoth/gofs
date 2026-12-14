@@ -36,10 +36,16 @@ type memoryFS struct {
 	root *memoryNode
 }
 
-type memoryNode struct {
-	kind     Kind
-	mode     Mode
+// Keep the name order alongside the map so file nodes pay no cache cost.
+type memoryDirectory struct {
 	children map[Name]*memoryNode
+	order    *memoryNameOrder
+}
+
+type memoryNode struct {
+	kind Kind
+	mode Mode
+	dir  *memoryDirectory
 	// For a file, mu protects data. For a directory, mu serializes snapshot
 	// capture. Path operations acquire the namespace lock before any node lock.
 	mu   sync.RWMutex
@@ -50,20 +56,20 @@ type memoryNode struct {
 // For truncation its caller also holds the file write lock.
 //
 // @ requires 0 < r && r <= 1 && acc(&node.kind, r) && acc(&node.mode, r)
-// @ requires opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
+// @ requires opts.truncate && !opts.mustCreate && node.kind == KindFile ==> acc(&node.data)
 // @ requires ErrExist != nil && ErrIsDir != nil && ErrSymlink != nil
 // @ requires ErrNotSupported != nil && ErrPermission != nil
 // @ ensures acc(&node.kind, r) && acc(&node.mode, r)
 // @ ensures node.kind == old(node.kind) && node.mode == old(node.mode)
-// @ ensures opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> acc(&node.data)
-// @ ensures (err == nil) == (!opts.Exclusive && node.kind == KindFile && (!opts.readable() || node.mode & 0400 != 0) && (!opts.Write || node.mode & 0200 != 0))
+// @ ensures opts.truncate && !opts.mustCreate && node.kind == KindFile ==> acc(&node.data)
+// @ ensures (err == nil) == (!opts.mustCreate && node.kind == KindFile && (!opts.read || node.mode & 0400 != 0) && (!opts.write || node.mode & 0200 != 0))
 // @ ensures err == nil ==> selected == node
 // @ ensures err != nil ==> selected == nil
-// @ ensures err == nil && opts.Truncate ==> len(node.data) == 0
-// @ ensures err != nil && opts.Truncate && !opts.Exclusive && node.kind == KindFile ==> node.data === old(node.data)
-func (node *memoryNode) openExisting(opts OpenOptions /*@ , ghost r perm @*/) (selected *memoryNode, err error) {
+// @ ensures err == nil && opts.truncate ==> len(node.data) == 0
+// @ ensures err != nil && opts.truncate && !opts.mustCreate && node.kind == KindFile ==> node.data === old(node.data)
+func (node *memoryNode) openExisting(opts memoryOpen /*@ , ghost r perm @*/) (selected *memoryNode, err error) {
 	switch {
-	case opts.Exclusive:
+	case opts.mustCreate:
 		return nil, ErrExist
 	case node.kind == KindDirectory:
 		return nil, ErrIsDir
@@ -71,10 +77,10 @@ func (node *memoryNode) openExisting(opts OpenOptions /*@ , ghost r perm @*/) (s
 		return nil, ErrSymlink
 	case node.kind != KindFile:
 		return nil, ErrNotSupported
-	case opts.readable() && node.mode&0400 == 0, opts.Write && node.mode&0200 == 0:
+	case opts.read && node.mode&0400 == 0, opts.write && node.mode&0200 == 0:
 		return nil, ErrPermission
 	}
-	if opts.Truncate {
+	if opts.truncate {
 		node.data = nil
 	}
 	return node, nil

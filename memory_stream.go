@@ -17,11 +17,24 @@ type memoryFile struct {
 // @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
 // @ ensures err != nil ==> f == nil
 func (v *memoryFS) Open(ctx context.Context, path Path, opts OpenOptions /*@ , ghost q perm @*/) (f File, err error) {
-	node, err := v.selectFile(ctx, path, opts) // @ with: q
+	// @ unfold acc(v.viewState(), q)
+	// @ fold acc(v.viewState(), q)
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	// Pass only the validated selection flags through the lookup and retry.
+	// Memory accepts no explicit principals, so it only needs their presence.
+	request := memoryOpen{
+		read: opts.readable(), write: opts.Write, create: opts.Create,
+		mustCreate: opts.Exclusive, truncate: opts.Truncate,
+		principal: opts.Security.Owner.Set || opts.Security.Group.Set,
+		perm:      opts.Security.Perm,
+	}
+	node, err := v.selectFile(ctx, path, request) // @ with: q
 	if err != nil {
 		return nil, err
 	}
-	f = &memoryFile{node: node, readable: opts.readable(), writable: opts.Write, appendMode: opts.Append}
+	f = &memoryFile{node: node, readable: request.read, writable: request.write, appendMode: opts.Append}
 	// @ fold f.fileState(opts.readable(), opts.Write)
 	return f, nil
 }

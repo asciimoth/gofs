@@ -36,8 +36,8 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 	// @ unfold acc(forest(nodes), r)
 	// @ assert linked(n, nodes)
 	// @ unfold acc(record(n), r)
-	// @ assert forall k Name :: { n.children[k] } k elem domain(n.children) ==> n.children[k] != nil && n.children[k] elem nodes
-	if len(n.children) == 0 {
+	// @ assert n.dir != nil ==> forall k Name :: { n.dir.children[k] } k elem domain(n.dir.children) ==> n.dir.children[k] != nil && n.dir.children[k] elem nodes
+	if n.dir == nil || len(n.dir.children) == 0 {
 		// @ fold acc(record(n), r)
 		// @ fold acc(forest(nodes), r)
 		// @ fold v.locked(false, nodes, r)
@@ -56,8 +56,8 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 		v.unlockTree(false /*@ , q, nodes, r @*/)
 		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
 	}
-	// @ mapLength(n.children, r/4)
-	count := len(n.children)
+	// @ mapLength(n.dir.children, r/4)
+	count := len(n.dir.children)
 	var scratch [inlineSnapshotSize]memoryDirEntry // @ addressable: scratch
 	var snapshot []memoryDirEntry
 	if count > len(scratch) {
@@ -75,7 +75,18 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 		snapshot = scratch[:count]
 	}
 	// @ unfold scan{n}()
-	fillSnapshot(n.children, snapshot /*@ , nodes @*/)
+	var cache *memoryNameOrder
+	ordered := false
+	if count > inlineSnapshotSize {
+		if n.dir.order == nil {
+			n.dir.order = new(memoryNameOrder)
+		}
+		cache = n.dir.order
+		ordered = fillOrderedSnapshot(n.dir.children, snapshot, cache.load() /*@ , nodes @*/)
+	}
+	if !ordered {
+		fillSnapshot(n.dir.children, snapshot /*@ , nodes @*/)
+	}
 	// @ fold scan{n}()
 	// @ fold acc(record(n), r)
 	// @ fold acc(forest(nodes), r)
@@ -89,18 +100,25 @@ func (v *memoryFS) directorySnapshot(ctx context.Context, path Path /*@ , ghost 
 		return nil, contextError(ctx, "OpenDir", path, ctx.Err())
 	}
 	var indexScratch [inlineSnapshotSize]int // @ addressable: indexScratch
-	order := snapshotOrder(snapshot, indexScratch[:])
+	var order []int
+	if !ordered {
+		order = snapshotOrder(snapshot, indexScratch[:], cache)
+	}
 	entries, ok := allocateEntries(len(snapshot))
 	if !ok {
 		return nil, snapshotTooLarge(path)
 	}
 	// @ invariant 0 <= i && i <= len(snapshot) && acc(snapshot)
-	// @ invariant len(order) == len(snapshot) && acc(order)
-	// @ invariant forall j int :: { order[j] } 0 <= j && j < len(order) ==> 0 <= order[j] && order[j] < len(snapshot)
+	// @ invariant !ordered ==> len(order) == len(snapshot) && acc(order)
+	// @ invariant !ordered ==> forall j int :: { order[j] } 0 <= j && j < len(order) ==> 0 <= order[j] && order[j] < len(snapshot)
 	// @ invariant forall j int :: { &entries[j] } i <= j && j < len(entries) ==> acc(&entries[j])
 	// @ invariant forall j int :: { &entries[j] } 0 <= j && j < i ==> ownedEntry(&entries[j])
 	for i := 0; i < len(snapshot); i++ {
-		child := snapshot[order[i]]
+		index := i
+		if !ordered {
+			index = order[i]
+		}
+		child := snapshot[index]
 		entries[i] = Entry{Name: child.name, Info: child.info.publicInfo()}
 		// @ fold ownedEntry(&entries[i])
 	}
@@ -125,6 +143,33 @@ func fillSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry /*@ ,
 	}
 	// @ assert i == len(snapshot)
 	// @ fold prepared(snapshot, nodes)
+}
+
+// Use the cached names only for ordering. Resolve each child in the locked
+// map and sample its current metadata just as for a first scan.
+//
+// @ requires len(snapshot) <= maxMemoryLen && acc(children, 1/2) && len(children) == len(snapshot) && acc(snapshot)
+// @ requires forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+// @ requires acc(names, 1/2)
+// @ ensures acc(children, 1/2) && (ordered ? prepared(snapshot, nodes) : acc(snapshot))
+func fillOrderedSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntry, names []Name /*@ , ghost nodes set[*memoryNode] @*/) (ordered bool) {
+	if len(names) != len(snapshot) {
+		return false
+	}
+	// @ invariant acc(children, 1/2) && acc(snapshot) && acc(names, 1/2) && 0 <= i && i <= len(snapshot)
+	// @ invariant forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].node != nil && snapshot[j].node elem nodes
+	for i := 0; i < len(snapshot); i++ {
+		name := names[i]
+		child, ok := children[name]
+		if !ok {
+			return false
+		}
+		snapshot[i].name = name
+		snapshot[i].node = child
+	}
+	// @ fold prepared(snapshot, nodes)
+	return true
 }
 
 // captureMemoryInfo freezes each size as it is sampled. The samples describe

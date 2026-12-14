@@ -44,11 +44,17 @@ func (o OpenOptions) readable() bool {
 // Validate returns ErrInvalidOptions for invalid flags or a malformed creation
 // policy.
 func (o OpenOptions) Validate() (err error) {
-	switch {
-	case o.Exclusive && !o.Create,
-		(o.Truncate || o.Append) && !o.Write,
-		!o.Create && !o.Security.Equal(CreateSecurity{}):
+	if (o.Truncate || o.Append) && !o.Write {
 		return ErrInvalidOptions
 	}
-	return o.Security.Validate()
+	if o.Create {
+		return o.Security.Validate()
+	}
+	// Absent fields can have arbitrary payloads. Only their presence
+	// and the access policy matter when creation is disabled.
+	if o.Exclusive || o.Security.Access != BackendDefault || o.Security.Perm.Set ||
+		o.Security.Owner.Set || o.Security.Group.Set {
+		return ErrInvalidOptions
+	}
+	return nil
 }

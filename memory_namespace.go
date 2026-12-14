@@ -7,6 +7,11 @@ import (
 
 /*@ import "io" @*/
 
+type memoryOpen struct {
+	read, write, create, mustCreate, truncate, principal bool
+	perm                                                 OptionalMode
+}
+
 type memoryInfo struct {
 	size int
 	mode Mode
@@ -100,7 +105,10 @@ func (v *memoryFS) lookup(path Path /*@ , ghost nodes set[*memoryNode], ghost r 
 		}
 		component, tail, _ := strings.Cut(rest, "/")
 		parent, leaf = node, Name{component: component}
-		node = parent.children[leaf]
+		node = nil
+		if parent.dir != nil {
+			node = parent.dir.children[leaf]
+		}
 		// @ fold acc(record(parent), r)
 		rest = tail
 	}
@@ -127,12 +135,7 @@ func (n *memoryNode) directoryError( /*@ ghost r perm @*/ ) (err error) {
 // @ ensures err == nil ==> node != nil && ErrClosed != nil && ErrPermission != nil
 // @ ensures err == nil ==> acc(node.mu.LockP(fileBytes{node}), _) && isComparable(io.EOF)
 // @ ensures acc(v.viewState(), q)
-func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions /*@ , ghost q perm @*/) (node *memoryNode, err error) {
-	// @ unfold acc(v.viewState(), q)
-	// @ fold acc(v.viewState(), q)
-	if err := opts.Validate(); err != nil {
-		return nil, err
-	}
+func (v *memoryFS) selectFile(ctx context.Context, path Path, opts memoryOpen /*@ , ghost q perm @*/) (node *memoryNode, err error) {
 	// Selection of an existing file does not change the namespace. In
 	// particular, a truncating open may have to wait for that file's lock.
 	done, err /*@ , nodes, r @*/ := v.lockPath(ctx, "Open", path, false /*@ , q @*/)
@@ -161,9 +164,9 @@ func (v *memoryFS) selectFile(ctx context.Context, path Path, opts OpenOptions /
 // @ requires memorySentinels() && v.locked(write, nodes, r) && (unfolding v.locked(write, nodes, r) in v.root != nil)
 // @ ensures v.locked(write, updated, r)
 // @ ensures err == nil && selected != nil ==> acc(selected.mu.LockP(fileBytes{selected}), _)
-// @ ensures err == nil && selected == nil ==> !write && opts.Create
+// @ ensures err == nil && selected == nil ==> !write && opts.create
 // @ ensures err != nil ==> selected == nil && updated == nodes
-func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySignal, write bool /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (selected *memoryNode, err error /*@ , ghost updated set[*memoryNode] @*/) {
+func (v *memoryFS) selectFileLocked(path Path, opts memoryOpen, done memorySignal, write bool /*@ , ghost nodes set[*memoryNode], ghost r perm @*/) (selected *memoryNode, err error /*@ , ghost updated set[*memoryNode] @*/) {
 	// @ unfold v.locked(write, nodes, r)
 	node, parent, name, err := v.lookup(path /*@ , nodes, r @*/)
 	if err != nil {
@@ -180,18 +183,18 @@ func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySign
 		return selected, err /*@ , nodes @*/
 	}
 	// @ fold v.locked(write, nodes, r)
-	if !opts.Create {
+	if !opts.create {
 		return nil, ErrNotExist /*@ , nodes @*/
 	}
-	if opts.Security.Owner.Set || opts.Security.Group.Set {
+	if opts.principal {
 		return nil, ErrNotSupported /*@ , nodes @*/
 	}
 	if !write {
 		return nil, nil /*@ , nodes @*/
 	}
 	mode := Mode(0600)
-	if opts.Security.Perm.Set {
-		mode = opts.Security.Perm.Value
+	if opts.perm.Set {
+		mode = opts.perm.Value
 	}
 	// Keep only the leaf bytes. The name from lookup borrows the full path's storage.
 	name, err = copyMemoryName(name)
@@ -215,10 +218,12 @@ func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySign
 	// @ unfold forest(updated)
 	// @ unfold record(parent)
 	// @ unfold scan(parent)
-	if parent.children == nil {
-		parent.children = make(map[Name]*memoryNode)
+	if parent.dir == nil {
+		parent.dir = &memoryDirectory{children: make(map[Name]*memoryNode)}
 	}
-	parent.children[name] = node
+	parent.dir.children[name] = node
+	// Detach the old order even if a concurrent scan is still sorting it.
+	parent.dir.order = nil
 	// @ fold scan(parent)
 	// @ fold record(parent)
 	// @ fold forest(updated)
@@ -233,8 +238,8 @@ func (v *memoryFS) selectFileLocked(path Path, opts OpenOptions, done memorySign
 // @ ensures node.kind == KindFile ==> acc(node.mu.LockP(fileBytes{node}), _)
 // @ ensures err == nil ==> selected == node && acc(selected.mu.LockP(fileBytes{selected}), _)
 // @ ensures err != nil ==> selected == nil
-func (node *memoryNode) selectExisting(opts OpenOptions, done memorySignal /*@ , ghost r perm @*/) (selected *memoryNode, err error) {
-	if opts.Truncate && !opts.Exclusive && node.kind == KindFile {
+func (node *memoryNode) selectExisting(opts memoryOpen, done memorySignal /*@ , ghost r perm @*/) (selected *memoryNode, err error) {
+	if opts.truncate && !opts.mustCreate && node.kind == KindFile {
 		node.mu.Lock( /*@ fileBytes{node} @*/ )
 		defer node.mu.Unlock( /*@ fileBytes{node} @*/ )
 		// Truncation can wait for an ongoing write after lookup.

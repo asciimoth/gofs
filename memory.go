@@ -2,9 +2,11 @@ package gofs
 
 import (
 	"context"
+	"math/bits"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // nilContext handles typed nils before invoking caller-supplied methods.
@@ -38,8 +40,7 @@ func reserveMemory(data []byte, end int) (grown []byte, ok bool) {
 	return append(data, make([]byte, end-len(data))...), true
 }
 
-// When the payload extends beyond capacity, append can allocate and copy
-// directly without first zeroing the bytes that the write will replace.
+// writeMemory has checked start+len(p) and needs a fresh backing array.
 // The old backing array remains untouched if allocation fails.
 func appendMemory(data, p []byte, start int) (grown []byte, ok bool) {
 	defer func() {
@@ -47,6 +48,17 @@ func appendMemory(data, p []byte, start int) (grown []byte, ok bool) {
 			grown, ok = data, false
 		}
 	}()
+	// Repeated chunk writes otherwise copy the growing prefix many times.
+	// Round medium appends up to a power of two, limiting spare space to
+	// 512 KiB. Keep native append for small files, large files, suffix
+	// replacements and payloads larger than the existing buffer.
+	end := start + len(p)
+	if start == len(data) && len(p) <= cap(data) && end > 4<<10 && end <= 1<<20 {
+		grown = make([]byte, end, 1<<bits.Len(uint(end-1)))
+		copy(grown, data)
+		copy(grown[start:], p)
+		return grown, true
+	}
 	return append(data[:start], p...), true
 }
 
@@ -58,8 +70,21 @@ func allocateEntries(count int) ([]Entry, bool) {
 	return allocateSlice[Entry](count)
 }
 
+// A scan sorts after unlocking the namespace. Publishing to its own order
+// object lets a concurrent insertion invalidate the cache without waiting.
+type memoryNameOrder struct {
+	names atomic.Pointer[[]Name]
+}
+
+func (cache *memoryNameOrder) load() []Name {
+	if names := cache.names.Load(); names != nil {
+		return *names
+	}
+	return nil
+}
+
 // Sort indexes so comparisons and swaps leave the snapshot records in place.
-func snapshotOrder(snapshot []memoryDirEntry, scratch []int) []int {
+func snapshotOrder(snapshot []memoryDirEntry, scratch []int, cache *memoryNameOrder) []int {
 	if len(snapshot) > len(scratch) {
 		// The snapshot already occupies more bytes than this index array.
 		scratch = make([]int, len(snapshot))
@@ -71,6 +96,13 @@ func snapshotOrder(snapshot []memoryDirEntry, scratch []int) []int {
 	slices.SortFunc(order, func(a, b int) int {
 		return strings.Compare(snapshot[a].name.String(), snapshot[b].name.String())
 	})
+	if cache != nil {
+		names := make([]Name, len(order))
+		for i, index := range order {
+			names[i] = snapshot[index].name
+		}
+		cache.names.CompareAndSwap(nil, &names)
+	}
 	return order
 }
 

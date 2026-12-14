@@ -46,8 +46,8 @@ decreases
 func establishMemorySentinels()
 
 pred record(n *memoryNode) {
-    acc(&n.kind) && acc(&n.mode) && acc(&n.children, 1/2) &&
-    (n.children != nil ==> acc(n.children, 1/2)) &&
+    acc(&n.kind) && acc(&n.mode) && acc(&n.dir, 1/2) &&
+    (n.dir != nil ==> acc(&n.dir.children, 1/2) && n.dir.children != nil && acc(n.dir.children, 1/2)) &&
     (n.kind == KindFile ? acc(n.mu.LockP(fileBytes{n}), _) : acc(&n.data) && acc(n.mu.LockP(scan{n}), _))
 }
 
@@ -55,7 +55,7 @@ ghost
 requires acc(record(n), _)
 decreases
 pure func linked(n *memoryNode, nodes set[*memoryNode]) bool {
-    return unfolding acc(record(n), _) in (forall k Name :: { n.children[k] } k elem domain(n.children) ==> n.children[k] != nil && n.children[k] elem nodes)
+    return unfolding acc(record(n), _) in (n.dir != nil ==> (forall k Name :: { n.dir.children[k] } k elem domain(n.dir.children) ==> n.dir.children[k] != nil && n.dir.children[k] elem nodes))
 }
 
 pred forest(nodes set[*memoryNode]) {
@@ -75,7 +75,7 @@ pred (v *memoryFS) locked(write bool, nodes set[*memoryNode], r perm) {
 // namespace onto a particular view under the namespace RWMutex.
 ghost
 requires acc(&v.mu) && v.mu != nil && acc(&v.root) && v.root != nil
-requires acc(v.root) && v.root.kind == KindDirectory && v.root.children == nil
+requires acc(v.root) && v.root.kind == KindDirectory && v.root.dir == nil
 ensures acc(&v.mu) && v.mu == old(v.mu) && registered(v, v.mu) && region{v.mu}()
 decreases
 func startRegion(v *memoryFS)
@@ -259,7 +259,7 @@ type memorySignal = context.Signal
 // owns the other half while iterating. An exclusive namespace lock
 // excludes all captures and supplies both halves for insertion.
 pred scan(n *memoryNode) {
-    acc(&n.children, 1/2) && (n.children != nil ==> acc(n.children, 1/2))
+    acc(&n.dir, 1/2) && (n.dir != nil ==> acc(&n.dir.children, 1/2) && acc(n.dir.children, 1/2) && acc(&n.dir.order))
 }
 
 requires count >= 0
@@ -270,10 +270,17 @@ requires count >= 0
 ensures ok ==> len(entries) == count && acc(entries)
 func allocateEntries(count int) (entries []Entry, ok bool)
 
+// A name order is published atomically and its contents are immutable.
+type memoryNameOrder struct { state int }
+
+requires cache != nil
+ensures acc(names, 1/2)
+func (cache *memoryNameOrder) load() (names []Name)
+
 requires acc(snapshot) && acc(scratch)
 ensures acc(snapshot) && acc(order) && len(order) == len(snapshot)
 ensures forall j int :: { order[j] } 0 <= j && j < len(order) ==> 0 <= order[j] && order[j] < len(snapshot)
-func snapshotOrder(snapshot []memoryDirEntry, scratch []int) (order []int)
+func snapshotOrder(snapshot []memoryDirEntry, scratch []int, cache *memoryNameOrder) (order []int)
 
 pred prepared(snapshot []memoryDirEntry, nodes set[*memoryNode]) {
     acc(snapshot) && (forall i int :: { &snapshot[i] } 0 <= i && i < len(snapshot) ==>

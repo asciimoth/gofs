@@ -98,7 +98,7 @@ func TestMemoryCanceledCreateAtInsertion(t *testing.T) {
 	// Exercise the publication check with the namespace lock already held,
 	// as when cancellation follows Open's initial context check.
 	v.mu.Lock()
-	node, err := v.selectFileLocked(path, OpenOptions{Create: true, Write: true}, ctx.Done(), true)
+	node, err := v.selectFileLocked(path, memoryOpen{create: true, write: true}, ctx.Done(), true)
 	v.mu.Unlock()
 	if node != nil || err != context.Canceled {
 		t.Fatalf("canceled file selection = %v, %v", node, err)
@@ -120,7 +120,7 @@ func checkMemoryCancelWhileTruncateWaitsForFile(t *testing.T, create bool) {
 	t.Helper()
 	v := memoryFixture()
 	path := MustPath("/dir/inner")
-	node := v.root.children[MustName("dir")].children[MustName("inner")]
+	node := v.root.dir.children[MustName("dir")].dir.children[MustName("inner")]
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -178,7 +178,7 @@ func checkMemoryCancelWhileTruncateWaitsForFile(t *testing.T, create bool) {
 
 func TestMemoryCancelDuringLstat(t *testing.T) {
 	v := memoryFixture()
-	child := v.root.children[MustName("dir")].children[MustName("inner")]
+	child := v.root.dir.children[MustName("dir")].dir.children[MustName("inner")]
 	ctx, cancel := context.WithCancelCause(context.Background())
 	why := errors.New("stop metadata lookup")
 	defer cancel(why)
@@ -221,7 +221,7 @@ func TestMemoryCancelDuringSnapshotCapture(t *testing.T) {
 	v := memoryFixture()
 	path := MustPath("/dir")
 	name := MustName("inner")
-	child := v.root.children[MustName("dir")].children[name]
+	child := v.root.dir.children[MustName("dir")].dir.children[name]
 	ctx, cancel := context.WithCancelCause(context.Background())
 	why := errors.New("stop directory snapshot")
 	defer cancel(why)
@@ -315,8 +315,8 @@ func memoryCaptureWaitingForFile(stacks []runtime.StackRecord) bool {
 
 func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
 	v := memoryFixture()
-	dir := v.root.children[MustName("dir")]
-	child := dir.children[MustName("inner")]
+	dir := v.root.dir.children[MustName("dir")]
+	child := dir.dir.children[MustName("inner")]
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -402,16 +402,23 @@ func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
 	}
 }
 
+func fixtureDirectory() *memoryNode {
+	return &memoryNode{
+		kind: KindDirectory, mode: fs.ModeDir | 0700,
+		dir: &memoryDirectory{children: make(map[Name]*memoryNode)},
+	}
+}
+
 // The core has no directory or link creation primitive. Build the fixture
 // before handing out any references, then exercise the normal public methods.
 func memoryFixture() *memoryFS {
 	v := NewMemory().(*memoryFS)
-	v.root.children = make(map[Name]*memoryNode)
-	v.root.children[MustName("dir")] = &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: map[Name]*memoryNode{
-		MustName("inner"): {kind: KindFile, mode: 0600, data: []byte("old")},
-	}}
-	v.root.children[MustName("link")] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
-	v.root.children[MustName("fifo")] = &memoryNode{kind: KindOther, mode: fs.ModeNamedPipe}
+	v.root.dir = &memoryDirectory{children: make(map[Name]*memoryNode)}
+	child := fixtureDirectory()
+	child.dir.children[MustName("inner")] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("old")}
+	v.root.dir.children[MustName("dir")] = child
+	v.root.dir.children[MustName("link")] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
+	v.root.dir.children[MustName("fifo")] = &memoryNode{kind: KindOther, mode: fs.ModeNamedPipe}
 	return v
 }
 
@@ -548,10 +555,10 @@ func checkMemoryNestedLookup(t *testing.T, spelling string, subview, blocker uin
 	blockIndex := subIndex + int(blocker/3)%(len(dirs)-subIndex)
 	var blockParent *memoryNode
 	node := v.root
-	node.children = make(map[Name]*memoryNode)
+	node.dir = &memoryDirectory{children: make(map[Name]*memoryNode)}
 	for i, part := range dirs {
-		child := &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: make(map[Name]*memoryNode)}
-		node.children[MustName(part)] = child
+		child := fixtureDirectory()
+		node.dir.children[MustName(part)] = child
 		node = child
 		if i == blockIndex {
 			blockParent = node
@@ -561,10 +568,10 @@ func checkMemoryNestedLookup(t *testing.T, spelling string, subview, blocker uin
 	wantErr := ErrNotExist
 	switch blocker % 3 {
 	case 1:
-		blockParent.children[blockName] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("keep")}
+		blockParent.dir.children[blockName] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("keep")}
 		wantErr = ErrNotDir
 	case 2:
-		blockParent.children[blockName] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
+		blockParent.dir.children[blockName] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
 		wantErr = ErrSymlink
 	}
 
@@ -710,8 +717,8 @@ func TestMemoryBoundObjects(t *testing.T) {
 	// Rebind both names before exercising the issued handles. A fresh lookup
 	// through the child sees the replacement, while h retains the old bytes.
 	replacement := &memoryNode{kind: KindFile, mode: 0600, data: []byte("replacement")}
-	v.root.children[MustName("dir")].children[MustName("inner")] = replacement
-	v.root.children[MustName("dir")] = &memoryNode{kind: KindDirectory, mode: fs.ModeDir | 0700, children: make(map[Name]*memoryNode)}
+	v.root.dir.children[MustName("dir")].dir.children[MustName("inner")] = replacement
+	v.root.dir.children[MustName("dir")] = fixtureDirectory()
 	if err = v.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -993,7 +1000,7 @@ func TestMemoryExclusiveCreatePrecedesPermissions(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeNamespaceHandle(t, reader)
-			v.root.children[MustName("dir")].children[MustName("inner")].mode = tc.mode
+			v.root.dir.children[MustName("dir")].dir.children[MustName("inner")].mode = tc.mode
 			before, err := v.Lstat(ctx, path)
 			if err != nil {
 				t.Fatal(err)

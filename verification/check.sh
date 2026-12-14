@@ -85,12 +85,12 @@ bounds_line=$(line_of grammar.go 'if s[i-1] == 0')
 # and propagation of a failed leaf reservation.
 sed '/^func (v \*memoryFS) lockLiveTree(/,/^}/s/if v.root == nil {/if false {/
      s|v.mu.RUnlock( .*|v.mu.Unlock( /*@ region{v.mu} @*/ )|
-     s/if parent.children == nil {/if false {/
+     s/if parent.dir == nil {/if false {/
      s/return Name{}, ErrNameTooLong/return Name{}, nil/' memory_namespace.go > "$scratch/memory_namespace.go"
 root_guard=$(line_of memory_namespace.go 'v.lockTree(write')
 unlock_line=$(line_of memory_namespace.go 'v.mu.RUnlock(')
 root_bound=$(line_of memory_namespace.go 'ensures err == nil ==> v.locked')
-insert_line=$(line_of memory_namespace.go 'parent.children[name] = node')
+insert_line=$(line_of memory_namespace.go 'parent.dir.children[name] = node')
 leaf_line=$(line_of "$scratch/memory_namespace.go" 'return Name{}, nil')
 leaf_bound=$(line_of memory_namespace.go 'ensures err == nil ==> result == name')
 

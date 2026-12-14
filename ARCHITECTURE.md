@@ -47,15 +47,29 @@ succeeds with a non-nil empty slice in this mode, even on a repeated call.
 
 `NewMemory` creates an independent in-memory filesystem. Handles on the same
 file share its contents and maintain independent offsets. Directory cursors
-enumerate snapshots in raw name byte order. `OpenDir` sorts indexes into the
-captured records after releasing the locks. Memory use at `OpenDir` scales
-with the entire listing regardless of batch size. Cancellation of `ReadDir` leaves
-the unread snapshot intact. A single read of the whole snapshot transfers
+enumerate snapshots in raw name byte order. Memory use at `OpenDir` scales
+with the entire listing regardless of batch size. Cancellation of `ReadDir`
+leaves the unread snapshot intact. A single read of the whole snapshot transfers
 its backing array. Once a cursor splits the snapshot, it copies each
 returned batch, including the final remainder. Draining or closing that
 cursor releases its snapshot even when the caller retains a batch.
 
-Open uses the shared namespace lock for existing files. For an allowed
+`OpenDir` sorts indexes into the captured records after releasing the locks.
+Above 16 children the directory caches the sorted names, sharing the name
+bytes with its map. Subsequent scans look up those names under the namespace
+lock and capture fresh metadata. Insertion detaches the cache under the write
+lock, so a scan that finishes sorting later can only publish to the old
+cache. Small directories use stack scratch space and retain no order.
+
+Sequential writes that outgrow the buffer can repeatedly copy the entire
+file. For appends no larger than the current capacity that bring the file
+above 4 KiB and up to 1 MiB, the new capacity rounds up to a power of two.
+This leaves less than 512 KiB of spare capacity. Other growth uses Go's
+append policy. Truncation drops the backing array.
+
+`Open` validates the full options and passes only the access, creation and
+truncation fields needed for memory selection through lookup and retry.
+It uses the shared namespace lock for existing files. For an allowed
 creation at a vacant slot, it takes the exclusive lock and repeats lookup
 before insertion. Creating a file copies just the final name so a small
 directory entry does not retain the full path. If the runtime rejects the
@@ -357,11 +371,13 @@ takes the file lock before examining or replacing its contents.
 For [directory snapshots](memory_snapshot.go), the read lock pins the
 child map and the directory lock serializes captures. The loop counts
 visited names to bound the index into either the inline array or a larger
-allocation. Each stored child belongs to the locked namespace. A captured
+allocation. The cached path checks the name count and looks up every name
+in the locked map. Each stored child belongs to the locked namespace. A captured
 file carries the read permission needed to unlock it. Other entries drop
 their node pointer immediately. Cancellation stops acquisition and the
 release loop visits only the captured prefix. The conversion loop uses the
-sorted indexes to transfer each public entry to the cursor.
+sorted indexes or the existing order to transfer each entry to the cursor.
+Atomic publication and the ordering of cached names are outside the proof.
 
 The source proofs check which lock mode each operation uses and the
 permissions required by each unlock. The model assumes that `startRegion`

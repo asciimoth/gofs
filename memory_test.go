@@ -623,11 +623,13 @@ func TestMemoryIgnoresUnsetCreationFields(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Security: gofs.CreateSecurity{
+	policy := gofs.CreateSecurity{
 		Perm:  gofs.OptionalMode{Value: 0400},
 		Owner: gofs.OptionalPrincipal{Value: gofs.PrincipalID{Authority: "local", Scheme: "uid", ID: "1"}},
 		Group: gofs.OptionalPrincipal{Value: gofs.PrincipalID{Authority: "local", Scheme: "gid", ID: "2"}},
-	}})
+	}
+	openFile(t, v, gofs.OpenOptions{Write: true, Create: true, Security: policy})
+	openFile(t, v, gofs.OpenOptions{Security: policy})
 	want := gofs.Info{Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, SizeKnown: true}
 	if got, err := v.Lstat(ctx, filePath); err != nil || got != want {
 		t.Fatalf("Lstat after creation = (%+v, %v), want (%+v, nil)", got, err, want)
@@ -764,6 +766,62 @@ func TestMemoryDirectoryOrder(t *testing.T) {
 	// Exercise both sides of the inline snapshot allocation boundary.
 	for _, count := range []int{15, 16, 17, len(wide)} {
 		checkDirOrder(t, wide[:count], 3, nil)
+	}
+}
+
+func TestMemoryRepeatedSnapshots(t *testing.T) {
+	v := gofs.NewMemory()
+	ownHandle(t, v)
+	peer, err := v.Sub(ctx, gofs.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownHandle(t, peer)
+
+	// Exercise the large-directory path, including names outside UTF-8.
+	var want []gofs.Entry
+	add := func(name string) {
+		f, err := peer.Open(ctx, gofs.MustPath("/"+name), gofs.OpenOptions{Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, gofs.Entry{Name: gofs.MustName(name), Info: gofs.Info{
+			Kind: gofs.KindFile, Mode: 0600, ModeKnown: true, SizeKnown: true,
+		}})
+	}
+	for i := range 64 {
+		add(fmt.Sprintf("file-%02d", i))
+	}
+	scan := func() []gofs.Entry {
+		d, err := v.OpenDir(ctx, gofs.Root())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ownHandle(t, d)()
+		got, err := d.ReadDir(ctx, 0)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("snapshot = %v, %v, want %v", got, err, want)
+		}
+		return got
+	}
+	scan()[0] = gofs.Entry{}
+	before := scan()
+	writer, err := peer.Open(ctx, gofs.MustPath("/file-13"), gofs.OpenOptions{Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownHandle(t, writer)
+	writeBytes(t, writer, []byte("updated"))
+	want[13].Info.Size = 7
+	scan()
+	add("\xff")
+	scan()
+	scan()
+	if before[13].Info.Size != 0 || len(before) != 64 {
+		t.Fatal("later scans changed a returned snapshot")
 	}
 }
 
@@ -1124,6 +1182,31 @@ func FuzzMemoryLifetime(f *testing.F) {
 	})
 }
 
+func TestMemoryChunkedGrowth(t *testing.T) {
+	v := gofs.NewMemory()
+	ownHandle(t, v)
+	writer := openFile(t, v, gofs.OpenOptions{Create: true, Write: true})
+	reader := openFile(t, v, gofs.OpenOptions{})
+	// Cross both growth boundaries with unaligned chunks, reusing the
+	// caller's buffer and checking the complete prefix after growth.
+	chunk := make([]byte, 32767)
+	var want []byte
+	for i := 1; len(want) <= 1<<20; i++ {
+		for j := range chunk {
+			chunk[j] = byte(i + j)
+		}
+		writeBytes(t, writer, chunk)
+		want = append(want, chunk...)
+	}
+	clear(chunk)
+	checkRemaining(t, reader, string(want))
+
+	openFile(t, v, gofs.OpenOptions{Write: true, Truncate: true})
+	writeBytes(t, writer, []byte("tail"))
+	clear(want)
+	checkRemaining(t, openFile(t, v, gofs.OpenOptions{}), string(want)+"tail")
+}
+
 func TestMemoryConcurrentReadAndResize(t *testing.T) {
 	v := gofs.NewMemory()
 	t.Cleanup(func() {
@@ -1219,6 +1302,17 @@ func TestMemoryConcurrentSnapshots(t *testing.T) {
 	close(start)
 	defer scans.Wait()
 	for i := 0; i < 256; i++ {
+		// Cross the inline snapshot boundary and invalidate larger name
+		// orders while other goroutines scan. Keep /a and /b first.
+		if i%4 == 0 {
+			f, err := v.Open(ctx, gofs.MustPath(fmt.Sprintf("/z%d", i)), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		writeBytes(t, a, []byte{1})
 		writeBytes(t, b, []byte{1})
 	}
