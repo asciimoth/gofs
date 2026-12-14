@@ -358,6 +358,8 @@ check open flags, I/O bounds, offsets, contents and refusal effects.
 [Write cases](conformance_write.go) exercise byte names, racing exclusive
 creates through two views, append ordering and preservation of each
 writer's input buffer.
+With coherent appenders and known sizes, lengths must never decrease
+across alternating calls to `Lstat` and fresh directory scans.
 [Namespace cases](conformance_mutation.go) cover both rename policies,
 collisions, creation security, links, metadata, traversal and root refusals.
 After a timestamp update on a file or link, the suite checks the requested
@@ -371,8 +373,9 @@ The [optional scenarios](conformance_scenarios.go) combine core calls into
 Git ref updates, database rollback and commit, directory mirroring and log
 rotation. The memory and Linux profiles enable all four. Each runs on its
 own fixture with the [declared prerequisites](README.md#optional-application-scenarios).
-The database case reaches the second page through the shared stream cursor
-and replays a saved page after closing and reopening the file. Milestone 10
+The database case reaches the second page through the shared stream cursor,
+replays a saved page after reopening the file and verifies the journal
+again before committing the next transaction. Milestone 10
 adds [storage barriers](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
 Kernel-specific races and injected syscall faults stay in Linux tests.
 The runner itself is outside the Gobra proof set.
@@ -380,10 +383,17 @@ The runner itself is outside the Gobra proof set.
 `FuzzConformance` varies the profile and read chunk size.
 `FuzzConformanceFileSize` checks that the runner accepts missing sizes
 only when the profile allows them and rejects incorrect reported sizes.
+[`FuzzConformanceModes`](conformance_mutation_test.go) varies the permissions
+reported after creation and checks that a successful chmod makes the
+requested permissions observable.
 [`FuzzConformanceFaults`](conformance_test.go) exercises negative controls
 including shared offsets, impossible counts, false lengths, skipped
 resizes, late failures and silent data corruption in each scenario.
 Each control requires the diagnostic for the injected fault.
+The [handle tests](conformance_length_test.go) simulate a size lookup
+through a reused name and stale coherent reads after rename and unlink.
+[`FuzzConformanceDatabase`](conformance_scenarios_test.go) corrupts a byte
+in one write at a time and checks which transaction step reports it.
 [`FuzzMemoryWriteGrowth`](memory_fixture_test.go) compares overwrites and
 extensions against a fresh zero-filled buffer, including when a gap
 overlaps stale bytes in spare capacity.

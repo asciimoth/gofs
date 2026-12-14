@@ -424,6 +424,14 @@ func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled snapshot waited for a child file")
 	}
+	if !v.mu.TryLock() {
+		t.Fatal("canceled snapshot retained the namespace lock")
+	}
+	v.mu.Unlock()
+	if !dir.mu.TryLock() {
+		t.Fatal("canceled snapshot retained the directory lock")
+	}
+	dir.mu.Unlock()
 }
 
 func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
@@ -465,6 +473,11 @@ func TestMemoryCanceledSnapshotReleasesCapturedFiles(t *testing.T) {
 	}
 	if snapshot[0].info.kind != KindDirectory || snapshot[3].node != last {
 		t.Fatal("cancellation lost a sampled directory or consumed the untouched suffix")
+	}
+	for i, entry := range snapshot[:3] {
+		if entry.node != nil {
+			t.Fatalf("captured entry %d retained its node after releasing the locks", i)
+		}
 	}
 	for _, child := range []*memoryNode{first, busy} {
 		if !child.mu.TryLock() {
@@ -1069,8 +1082,18 @@ func FuzzMemoryWriteGrowth(f *testing.F) {
 }
 
 func TestUnrepresentableMemorySnapshot(t *testing.T) {
-	if entries, ok := allocateSlice[Entry](math.MaxInt); ok || entries != nil {
+	if records, ok := allocateRecords(math.MaxInt); ok || records != nil {
+		t.Fatal("unexpectedly allocated unrepresentable capture records")
+	}
+	if entries, ok := allocateEntries(math.MaxInt); ok || entries != nil {
 		t.Fatal("unexpectedly allocated an unrepresentable snapshot")
+	}
+	p := MustPath("/dir")
+	err := snapshotTooLarge(p)
+	var op *OpError
+	if !errors.As(err, &op) || op.Op != "OpenDir" || op.Path != p || op.Code != nil ||
+		op.Effect != EffectNone || op.Err == nil || op.Err.Error() == "" {
+		t.Fatalf("snapshot allocation failure = %+v", err)
 	}
 }
 

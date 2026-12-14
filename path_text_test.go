@@ -261,7 +261,7 @@ func FuzzTextDecoding(f *testing.F) {
 func FuzzJSONTextDecoding(f *testing.F) {
 	for _, raw := range []string{
 		"", `"`, `""`, `null`, `"/x%FF"`, `"a""b"`, `"a\b"`, ` "\u002f%FF" `, `"%2F"`, "\"a\x00b\"",
-		`a"`, `"a`, `"/abc`, `"\u002f"`, `"a\u0025FF"`,
+		`a"`, `"a`, `!a"`, `"a!`, `"/abc`, `"\u002f"`, `"a\u0025FF"`,
 		`"%FF%"`, `"/%FF%0"`, `"\u0025FF"`, `"/%GG"`, "\"a\\t\xff\"",
 	} {
 		f.Add(raw)

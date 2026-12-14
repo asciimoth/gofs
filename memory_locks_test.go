@@ -8,6 +8,36 @@ import (
 	"time"
 )
 
+func TestMemoryExistingOpenUsesSharedNamespace(t *testing.T) {
+	v := memoryFixture()
+	defer closeNamespaceHandle(t, v)
+	path := MustPath("/dir/inner")
+	child := v.root.dir.children[MustName("dir")].dir.children[MustName("inner")]
+
+	// Create on an existing file needs neither an exclusive namespace
+	// lock nor access to the file's bytes unless it truncates the file.
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		f, err := v.Open(context.Background(), path, OpenOptions{Create: true, Write: true})
+		if err == nil {
+			err = f.Close()
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("non-truncating open blocked on namespace or file data")
+	}
+}
+
 func populateSnapshotDir(t *testing.T, v FS, dir Path) {
 	t.Helper()
 	for i := 0; i < inlineSnapshotSize+2; i++ {

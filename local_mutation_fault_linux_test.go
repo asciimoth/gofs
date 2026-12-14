@@ -96,8 +96,13 @@ func TestLinuxRetiredDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fd.Close(); err != nil {
-		t.Fatal(err)
+	// A successful release preserves the original error identity. A
+	// second release must report both failures.
+	if err := joinLocalClose(syscall.EIO, fd); err != syscall.EIO {
+		t.Fatalf("release changed the original error: %v", err)
+	}
+	if err := joinLocalClose(syscall.EIO, fd); !errors.Is(err, syscall.EIO) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("lost a release or operation error: %v", err)
 	}
 	checkRetiredFile(t, fd, []byte("payload"))
 	view := &localFS{root: fd}
@@ -113,24 +118,38 @@ func checkRetiredFile(t *testing.T, fd *os.File, data []byte) {
 	t.Helper()
 	ctx := context.Background()
 	p := MustPath("/file")
+	checkStage := func(err error, op, stage string) {
+		t.Helper()
+		var failure *OpError
+		if !errors.As(err, &failure) || failure.Op != op || failure.Path != p || failure.Stage != stage {
+			t.Fatalf("%s on retired descriptor: got %v, want path %q and stage %q", op, err, p, stage)
+		}
+	}
 	f := &localFile{file: fd, path: p, read: true, write: true}
 	if n, err := f.Read(make([]byte, 1)); n != 0 {
 		t.Fatalf("read %d bytes from retired descriptor", n)
 	} else {
 		expectLinuxFailure(t, err, ErrClosed, os.ErrClosed, EffectNone)
+		checkStage(err, "Read", "read")
 	}
 	size, err := f.Size(ctx)
 	if size != 0 {
 		t.Fatalf("Size on retired descriptor returned %d", size)
 	}
 	expectLinuxFailure(t, err, nil, syscall.EBADF, EffectNone)
-	expectLinuxFailure(t, f.Truncate(ctx, int64(len(data))), nil, os.ErrClosed, EffectUnknown)
+	checkStage(err, "Size", "filesystem")
+	err = f.Truncate(ctx, int64(len(data)))
+	expectLinuxFailure(t, err, nil, os.ErrClosed, EffectUnknown)
+	checkStage(err, "Truncate", "truncate")
 	n, err := f.Write(data)
 	if n != 0 {
 		t.Fatalf("wrote %d bytes to retired descriptor", n)
 	}
 	expectLinuxFailure(t, err, nil, os.ErrClosed, EffectUnknown)
-	expectLinuxFailure(t, f.Close(), nil, os.ErrClosed, EffectUnknown)
+	checkStage(err, "Write", "write")
+	err = f.Close()
+	expectLinuxFailure(t, err, nil, os.ErrClosed, EffectUnknown)
+	checkStage(err, "Close", "close")
 	if f.path.IsValid() {
 		t.Fatal("failed Close retained the file path")
 	}
@@ -220,11 +239,15 @@ func FuzzLinuxID(f *testing.F) {
 		if valid != ok || ok && strconv.FormatUint(uint64(uint32(got)), 10) != id {
 			t.Fatalf("linuxID(%q) = %d, %v", id, got, ok)
 		}
-		if _, ok := linuxID(p, "local", "unix-gid"); ok {
-			t.Fatal("user ID accepted as a group")
+		for _, scheme := range []string{"unix-gid", "unix-user"} {
+			if _, ok := linuxID(p, "local", scheme); ok {
+				t.Fatalf("user ID accepted under scheme %q", scheme)
+			}
 		}
-		if _, ok := linuxID(p, "foreign", "unix-uid"); ok {
-			t.Fatal("ID accepted in another authority")
+		for _, authority := range []string{"foreign", "remote"} {
+			if _, ok := linuxID(p, authority, "unix-uid"); ok {
+				t.Fatalf("ID accepted under authority %q", authority)
+			}
 		}
 	})
 }

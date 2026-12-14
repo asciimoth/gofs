@@ -110,6 +110,20 @@ func TestUnrepresentableTextSlice(t *testing.T) {
 	}
 }
 
+func TestDiagnosticPrefixBudget(t *testing.T) {
+	// The prefix is accounted for without allocating it. Escaping the
+	// operand takes more space than its raw bytes.
+	raw := strings.Repeat("\xff", 16)
+	want := strconv.Quote(raw)
+	prefix := maxPathLen - len(want)
+	if got := quoteDiagnostic(raw, prefix); got != want {
+		t.Fatalf("exact fit = %q, want %q", got, want)
+	}
+	if got := quoteDiagnostic(raw, prefix+1); got != longOperandDiagnostic {
+		t.Fatalf("overflow = %q, want fallback", got)
+	}
+}
+
 func TestEncodingLimit(t *testing.T) {
 	for _, test := range []struct {
 		raw              string

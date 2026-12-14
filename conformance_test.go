@@ -170,6 +170,19 @@ type faultyFile struct {
 
 func (f faultyFile) Read(p []byte) (int, error) { return f.read(p) }
 
+// Cache exhaustion even after another handle extends the file.
+func stickyEOF(f gofs.File) gofs.File {
+	exhausted := false
+	return faultyFile{f, func(p []byte) (int, error) {
+		if exhausted {
+			return 0, io.EOF
+		}
+		n, err := f.Read(p)
+		exhausted = err == io.EOF
+		return n, err
+	}}
+}
+
 // EOF on a zero-byte read is legal only at exhaustion. Keep access and
 // closure errors from the underlying file in both test cases.
 type emptyReadEOF struct{ gofs.File }
@@ -194,6 +207,17 @@ func (f failingClose) Close() error {
 type shortWriter struct{ gofs.File }
 
 func (f shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+type droppedWriter struct{ gofs.File }
+
+func (f droppedWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+type overcountWriter struct{ gofs.File }
+
+func (f overcountWriter) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	return n + 1, err
+}
 
 type failedWriter struct{ gofs.File }
 
@@ -237,6 +261,16 @@ func (f wrongLength) Size(ctx context.Context) (int64, error) {
 	n, err := f.File.Size(ctx)
 	if (err != nil) == f.onFailure {
 		n += f.extra
+	}
+	return n, err
+}
+
+type uncanceledSize struct{ gofs.File }
+
+func (f uncanceledSize) Size(ctx context.Context) (int64, error) {
+	n, err := f.File.Size(ctx)
+	if errors.Is(err, context.Canceled) {
+		return f.File.Size(context.Background())
 	}
 	return n, err
 }
@@ -286,6 +320,10 @@ func conformanceFaults(value byte) []conformanceFault {
 			_ = f.Close()
 			return (*faultyFile)(nil)
 		}},
+		{"missing-handle", "independent-reads", "inconsistent handle", func(f gofs.File) gofs.File {
+			_ = f.Close()
+			return nil
+		}},
 		{"negative-count", "validation", "Read returned -", func(f gofs.File) gofs.File {
 			return faultyFile{f, func([]byte) (int, error) { return -1 - int(value), io.EOF }}
 		}},
@@ -311,9 +349,26 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"short-append", "concurrent-append", "block 0: append", func(f gofs.File) gofs.File {
 			return shortWriter{f}
 		}},
+		{"overcount-append", "concurrent-append", "block 0: append", func(f gofs.File) gofs.File {
+			return overcountWriter{f}
+		}},
+		{"dropped-append", "concurrent-append", "read after append: 0 bytes", func(f gofs.File) gofs.File {
+			return droppedWriter{f}
+		}},
 		{"short-write", "overwrite", "input after call", func(f gofs.File) gofs.File {
 			return shortWriter{f}
 		}},
+		{"overcount-write", "overwrite", "input after call", func(f gofs.File) gofs.File {
+			return overcountWriter{f}
+		}},
+		{"corrupt-overwrite", "overwrite", `want "aXYde"`, func(f gofs.File) gofs.File {
+			return corruptWrite{f, "XY", value}
+		}},
+		{"corrupt-nested-write", "nested-create", `want "ab"`, func(f gofs.File) gofs.File {
+			return corruptWrite{f, "b", value}
+		}},
+		{"stale-append-eof", "append", `read "", want "?"`, stickyEOF},
+		{"stale-peer-eof", "coherent-cursors", `read "", want "\x00\x00def"`, stickyEOF},
 		{"failed-write", "overwrite", io.ErrClosedPipe.Error(), func(f gofs.File) gofs.File {
 			return failedWriter{f}
 		}},
@@ -355,8 +410,17 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"wrong-length", "length", "want 5", func(f gofs.File) gofs.File {
 			return wrongLength{File: f, extra: 1 + int64(value)}
 		}},
+		{"short-length", "length", "want 5", func(f gofs.File) gofs.File {
+			return wrongLength{File: f, extra: -1 - int64(value%5)}
+		}},
+		{"ignored-size-cancellation", "length", "Size: lost cancellation cause", func(f gofs.File) gofs.File {
+			return uncanceledSize{f}
+		}},
 		{"stale-length", "length", "failed Size returned", func(f gofs.File) gofs.File {
 			return wrongLength{File: f, extra: 1 + int64(value), onFailure: true}
+		}},
+		{"negative-failed-length", "length", "failed Size returned", func(f gofs.File) gofs.File {
+			return wrongLength{File: f, extra: -1 - int64(value), onFailure: true}
 		}},
 		{"skipped-resize", "length", "Size = 5, want 1", func(f gofs.File) gofs.File {
 			return skippedResize{f, 1}
@@ -379,6 +443,12 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"rotated-log", "scenario/log-rotation", "want \"late", func(f gofs.File) gofs.File {
 			return corruptWrite{f, "late", value}
 		}},
+		{"replacement-log", "scenario/log-rotation", "want \"reopened", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "reopened", value}
+		}},
+		{"git-head", "scenario/git", "want \"ref:", func(f gofs.File) gofs.File {
+			return corruptWrite{f, "ref:", value}
+		}},
 	}
 }
 
@@ -396,6 +466,34 @@ func (fault conformanceFault) check(t *testing.T) {
 func TestConformanceDetectsFaults(t *testing.T) {
 	for _, fault := range conformanceFaults(5) {
 		t.Run(fault.name, fault.check)
+	}
+}
+
+// A transient (0, nil) is legal. The runner must give up after exactly
+// 100 consecutive empty reads and restart the count after each byte.
+func TestConformanceReadProgress(t *testing.T) {
+	for _, stalls := range []int{1, 99, 100} {
+		probe := &control{name: "independent-reads"}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+			return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+				left := stalls
+				return faultyFile{f, func(p []byte) (int, error) {
+					if left > 0 {
+						left--
+						return 0, nil
+					}
+					left = stalls
+					return f.Read(p[:min(1, len(p))])
+				}}
+			}}
+		})
+		if stalls == 100 {
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "no progress in 100 calls") {
+				t.Errorf("after %d stalls: %q", stalls, probe.diagnostics)
+			}
+		} else if len(probe.diagnostics) != 0 {
+			t.Errorf("after %d stalls: %q", stalls, probe.diagnostics)
+		}
 	}
 }
 
@@ -434,6 +532,33 @@ func (v faultyStat) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
 	return v.alter(v.FS.Lstat(ctx, p))
 }
 
+// Returning the right error does not excuse stale metadata, including
+// at the old path after a successful rename or removal.
+func TestConformanceStaleMetadata(t *testing.T) {
+	for _, tc := range []struct{ name, diagnostic string }{
+		{"lookup", "failed Lstat"},
+		{"namespace", "missing "},
+		{"rename", "missing "},
+		{"mutation-traversal", "missing "},
+		{"core-validation", "missing "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &control{name: tc.name}
+			gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+				return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+					if errors.Is(err, gofs.ErrNotExist) {
+						info.Kind = gofs.KindFile
+					}
+					return info, err
+				}}
+			})
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
+				t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+			}
+		})
+	}
+}
+
 // Even a correct final file cannot excuse observing a partial append,
 // an impossible length or a missing size during coherent writes.
 func TestConformanceAppendObservations(t *testing.T) {
@@ -455,12 +580,13 @@ func TestConformanceAppendObservations(t *testing.T) {
 }
 
 func TestConformanceCancellationOutcome(t *testing.T) {
-	// Preserve the caller's cause, but break one other part of the
-	// cancellation contract in each case.
+	// Break one part of the cancellation contract in each case.
 	for _, failure := range []*gofs.OpError{
+		{Effect: gofs.EffectNone, Err: context.Canceled},
 		{Effect: gofs.EffectNone, Err: gofs.ErrNotExist},
 		{Effect: gofs.EffectNone, Code: gofs.ErrNotExist, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
 		{Effect: gofs.EffectUnknown, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
+		{Effect: gofs.EffectApplied, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
 	} {
 		probe := &control{name: "validation"}
 		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
@@ -482,6 +608,7 @@ func TestConformanceCancellationOutcome(t *testing.T) {
 func FuzzConformanceFileSize(f *testing.F) {
 	for flags := range byte(4) {
 		f.Add(flags, int64(5))
+		f.Add(flags, int64(6))
 		f.Add(flags, int64(-1))
 	}
 	f.Fuzz(func(t *testing.T, flags byte, size int64) {
@@ -689,20 +816,20 @@ func TestConformanceSetModTime(t *testing.T) {
 	}
 }
 
-// Leave the first batch intact but reuse a later batch on close.
-type recyclingView struct {
+type directoryView struct {
 	gofs.FS
-	limit int
+	wrap func(gofs.Dir) gofs.Dir
 }
 
-func (v recyclingView) OpenDir(ctx context.Context, p gofs.Path) (gofs.Dir, error) {
+func (v directoryView) OpenDir(ctx context.Context, p gofs.Path) (gofs.Dir, error) {
 	d, err := v.FS.OpenDir(ctx, p)
 	if err != nil || !p.IsRoot() {
 		return d, err
 	}
-	return &recyclingDir{Dir: d, limit: v.limit}, nil
+	return v.wrap(d), nil
 }
 
+// Leave the first batch intact but reuse a later batch on close.
 type recyclingDir struct {
 	gofs.Dir
 	limit int
@@ -726,10 +853,117 @@ func TestConformanceDirectoryOwnership(t *testing.T) {
 	for _, limit := range []int{0, -1, 2} {
 		probe := &control{name: "directory"}
 		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			return recyclingView{gofs.ConformanceMemory(true), limit}
+			return directoryView{gofs.ConformanceMemory(true), func(d gofs.Dir) gofs.Dir {
+				return &recyclingDir{Dir: d, limit: limit}
+			}}
 		})
 		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "batch changed") {
 			t.Errorf("ReadDir(%d) diagnostics = %q, want changed batch", limit, probe.diagnostics)
+		}
+	}
+}
+
+// Alter a single class of result while preserving the real cursor's
+// position, close behavior and validation of the context.
+type faultyDir struct {
+	gofs.Dir
+	alter func(int, []gofs.Entry, error) ([]gofs.Entry, error)
+}
+
+func (d faultyDir) ReadDir(ctx context.Context, n int) ([]gofs.Entry, error) {
+	batch, err := d.Dir.ReadDir(ctx, n)
+	return d.alter(n, batch, err)
+}
+
+func TestConformanceDirectoryResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, diagnostic string
+		alter            func(int, []gofs.Entry, error) ([]gofs.Entry, error)
+	}{
+		{"nil-at-end", "at end", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n <= 0 && len(batch) == 0 && err == nil {
+				return nil, nil
+			}
+			return batch, err
+		}},
+		{"entries-with-eof", "positive ReadDir returned entries with EOF", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n == 2 && err == io.EOF {
+				return []gofs.Entry{{}}, err
+			}
+			return batch, err
+		}},
+		{"missing", "missing children", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n == 0 && len(batch) > 0 {
+				batch = batch[1:]
+			}
+			return batch, err
+		}},
+		{"duplicate", "repeated child", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n < 0 && len(batch) >= 2 {
+				batch[1] = batch[0]
+			}
+			return batch, err
+		}},
+		{"oversized", "ReadDir(2) returned 3 entries", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n == 2 && len(batch) == 2 {
+				batch = append(batch, batch[0])
+			}
+			return batch, err
+		}},
+		{"failed-with-data", "returned entries with", func(n int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+			if n == 0 && errors.Is(err, context.Canceled) {
+				return []gofs.Entry{{}}, err
+			}
+			return batch, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &control{name: "directory"}
+			gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+				return directoryView{gofs.ConformanceMemory(true), func(d gofs.Dir) gofs.Dir {
+					return faultyDir{d, tc.alter}
+				}}
+			})
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
+				t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+			}
+		})
+	}
+}
+
+// Each stat precedes a fresh listing, which in turn precedes the next
+// stat. With append-only writers, neither transition can lose bytes.
+func TestConformanceAppendListing(t *testing.T) {
+	for _, tc := range []struct {
+		stat, listed int64
+		known        bool
+		want         string
+	}{
+		{0, 0, false, "listing during append"},
+		{32, 0, true, "listing during append"},
+		{0, 1, true, "listing during append"},
+		{0, 1 << 20, true, "listing during append"},
+		{0, 32, true, "stat during append"},
+	} {
+		probe := &control{name: "concurrent-append"}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+			v := faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+				info.Size, info.SizeKnown = tc.stat, true
+				return info, err
+			}}
+			return directoryView{v, func(d gofs.Dir) gofs.Dir {
+				return faultyDir{d, func(_ int, batch []gofs.Entry, err error) ([]gofs.Entry, error) {
+					for i := range batch {
+						if batch[i].Name.String() == "new" {
+							batch[i].Info.Size, batch[i].Info.SizeKnown = tc.listed, tc.known
+						}
+					}
+					return batch, err
+				}}
+			}}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
+			t.Errorf("observations %+v: diagnostics = %q", tc, probe.diagnostics)
 		}
 	}
 }

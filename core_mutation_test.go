@@ -80,6 +80,15 @@ func checkResizeRefusal(t *testing.T, data []byte) {
 	if _, effect := gofs.Classify(err); err == nil || effect != gofs.EffectNone {
 		t.Fatalf("oversize resize: %v, effect %v", err, effect)
 	}
+	if math.MaxInt < math.MaxInt64 {
+		// Reject lengths that would wrap when converted to a slice index.
+		checkMutation(t, err, gofs.ErrNotSupported)
+	} else {
+		var op *gofs.OpError
+		if !errors.As(err, &op) || op.Op != "Truncate" || op.Err == nil || op.Err.Error() == "" {
+			t.Fatalf("missing allocation diagnostic: %v", err)
+		}
+	}
 	writeBytes(t, f, []byte("!"))
 	checkRemaining(t, openFile(t, v, gofs.OpenOptions{}), string(data)+"!")
 	checkMutation(t, f.Truncate(ctx, 0), nil)

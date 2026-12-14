@@ -100,7 +100,7 @@ func TestComparableExtensionCode(t *testing.T) {
 	for _, code := range []extensionError{{nil}, {"text"}, {[2]any{nil, "text"}}} {
 		e := &gofs.OpError{Code: code, Effect: gofs.EffectNone}
 		checkClass(t, e, code, gofs.EffectNone)
-		if !e.Is(code) || e.Is(extensionError{[]byte("text")}) {
+		if !e.Is(code) || e.Is(extensionError{"different"}) || e.Is(extensionError{[]byte("text")}) {
 			t.Fatalf("incorrect identity match for %#v", code)
 		}
 	}
@@ -289,6 +289,13 @@ func TestOpErrorJSON(t *testing.T) {
 
 func checkCanceledLookup(t *testing.T, v gofs.FS) {
 	t.Helper()
+	plain, stop := context.WithCancel(ctx)
+	stop()
+	_, err := v.Lstat(plain, gofs.Root())
+	var op *gofs.OpError
+	if !errors.As(err, &op) || op.Unwrap() != context.Canceled {
+		t.Fatalf("plain cancellation should retain a single cause, got %v", err)
+	}
 	c, cancel := context.WithCancelCause(ctx)
 	cancel(gofs.ErrNotExist)
 	info, err := v.Lstat(c, gofs.Root())

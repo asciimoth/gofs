@@ -135,6 +135,7 @@ func (c *conformance) database() {
 	writer, closeWriter = c.openDatabase(db, header)
 	c.write(writer, []byte(updated))
 	closeWriter()
+	c.require(c.readFile(v, journal, page) == original, "commit journal lost the original page")
 	c.result("commit", v.Remove(ctx, journal), nil)
 	c.missing(v, journal)
 	c.require(c.readFile(v, db, 2*page) == header+updated, "unexpected pages after commit")

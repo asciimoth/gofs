@@ -381,13 +381,16 @@ func TestLinuxFailureCodes(t *testing.T) {
 
 func TestLinuxComponentLengthRefusal(t *testing.T) {
 	// Simulate a backend component limit independent of the full path limit.
+	var attempts int
 	open := func(_ *os.File, name string, _ uint64, _ uint32) (*os.File, error) {
 		if name == "." {
 			return nil, linuxWrongType()
 		}
+		attempts++
 		return nil, syscall.ENAMETOOLONG
 	}
 	for _, opts := range []OpenOptions{{}, {Create: true, Exclusive: true}} {
+		attempts = 0
 		root, err := os.Open(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -398,6 +401,9 @@ func TestLinuxComponentLengthRefusal(t *testing.T) {
 			t.Fatal("length refusal returned a file")
 		}
 		expectLinuxFailure(t, err, ErrNameTooLong, syscall.ENAMETOOLONG, EffectNone)
+		if attempts != 1 {
+			t.Fatalf("Open(%+v) repeated a definitive length refusal %d times", opts, attempts)
+		}
 	}
 }
 
@@ -648,6 +654,9 @@ func checkLinuxOpenFailure(t *testing.T, input uint8, vanished bool) {
 			}
 		}
 		if flags&linuxPath != 0 {
+			if scenario == 7 || scenario == 11 {
+				t.Fatalf("unexpected confirmation after operational failure in scenario %d", scenario)
+			}
 			if vanished && scenario > lateLookupStart {
 				return nil, syscall.ENOENT
 			}
@@ -1180,7 +1189,7 @@ func TestLinuxDirectoryCancellationBetweenChildren(t *testing.T) {
 		cancel(cause)
 		return info, err
 	})
-	if len(batch) != 1 || batch[0].Info.Kind != KindFile || err != nil {
+	if len(batch) != 1 || cap(batch) != 1 || batch[0].Info.Kind != KindFile || err != nil {
 		t.Fatal(batch, err)
 	}
 	first := batch[0]
@@ -1218,7 +1227,7 @@ func TestLinuxDirectoryCancellationWithPendingFailure(t *testing.T) {
 			return Info{}, syscall.ENOENT
 		})
 		cancel()
-		if len(entries) != 0 || !errors.Is(err, context.Canceled) {
+		if entries != nil || !errors.Is(err, context.Canceled) {
 			t.Fatal(entries, err)
 		}
 		if !closeEarly {

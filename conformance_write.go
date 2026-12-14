@@ -135,14 +135,16 @@ func (c *conformance) concurrentAppend() {
 	}
 }
 
-// With no truncation a listing cannot be smaller than the preceding stat.
+// Without truncation, each fresh observation must be at least as large
+// as the previous one, including the first stat after a listing.
 func (c *conformance) observeAppends(p Path, size, total int64) {
 	name, _ := p.Base()
+	var previous int64
 	for range total / size {
 		info, err := c.root.Lstat(c.ctx, p)
 		c.result("stat during append", err, nil)
-		c.require(info.SizeKnown && info.Size >= 0 && info.Size <= total && info.Size%size == 0,
-			"stat during append: %+v", info)
+		c.require(info.SizeKnown && info.Size >= previous && info.Size <= total && info.Size%size == 0,
+			"stat during append after size %d: %+v", previous, info)
 		d, err := c.root.OpenDir(c.ctx, Root())
 		closeDir := c.acquire("open directory during append", d, err, nil)
 		entries, err := d.ReadDir(c.ctx, 0)
@@ -156,5 +158,6 @@ func (c *conformance) observeAppends(p Path, size, total int64) {
 		}
 		c.require(current.SizeKnown && current.Size >= info.Size && current.Size <= total && current.Size%size == 0,
 			"listing during append after size %d: %+v", info.Size, current)
+		previous = current.Size
 	}
 }

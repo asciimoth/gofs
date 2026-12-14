@@ -229,6 +229,51 @@ func TestLocalSameObjectRenameRequiresParentWrite(t *testing.T) {
 	checkMutation(t, v.Remove(ctx, alias), nil)
 }
 
+func TestLocalMutationDiagnostics(t *testing.T) {
+	v := localView(t, t.TempDir())
+	ownHandle(t, v)
+	checkMutation(t, v.Mkdir(ctx, filePath, gofs.CreateSecurity{}), nil)
+	missing := gofs.MustPath("/missing")
+	nested := gofs.MustPath("/missing/child")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, tc := range []struct {
+		op, stage string
+		path      gofs.Path
+		code      error
+		call      func(context.Context, gofs.Path) error
+	}{
+		{"Mkdir", "mkdirat", filePath, gofs.ErrExist, func(c context.Context, p gofs.Path) error {
+			return v.Mkdir(c, p, gofs.CreateSecurity{})
+		}},
+		{"CreateSymlink", "symlinkat", filePath, gofs.ErrExist, func(c context.Context, p gofs.Path) error {
+			return v.CreateSymlink(c, p, gofs.NewLinkTarget("target"), gofs.SymlinkOptions{})
+		}},
+		{"Remove", "unlinkat", missing, gofs.ErrNotExist, v.Remove},
+		{"Rename", "source", missing, gofs.ErrNotExist, func(c context.Context, p gofs.Path) error {
+			return v.Rename(c, p, p, gofs.RenameOptions{})
+		}},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			check := func(c context.Context, p gofs.Path, stage string, code error) {
+				t.Helper()
+				err := tc.call(c, p)
+				var failure *gofs.OpError
+				if !errors.As(err, &failure) || failure.Op != tc.op || failure.Path != p ||
+					failure.Stage != stage || failure.Code != code || failure.Effect != gofs.EffectNone {
+					t.Fatalf("%s %q at %s = %+v, want code %v without effects", tc.op, p, stage, err, code)
+				}
+				if c.Err() != nil && !errors.Is(err, c.Err()) {
+					t.Fatalf("lost cancellation: %v", err)
+				}
+			}
+			check(canceled, tc.path, "context", nil)
+			check(ctx, nested, "parent", gofs.ErrNotExist)
+			check(ctx, tc.path, tc.stage, tc.code)
+		})
+	}
+}
+
 func TestLocalMutationLimits(t *testing.T) {
 	dir := t.TempDir()
 	v := localView(t, dir)
@@ -249,13 +294,20 @@ func TestLocalMutationLimits(t *testing.T) {
 		}
 	}
 	checkMutation(t, v.Remove(ctx, filePath), nil)
-	for _, target := range []string{"", "a\x00b", strings.Repeat("t", unix.PathMax)} {
+	for _, target := range []string{"", "\x00a", "a\x00b", strings.Repeat("t", unix.PathMax), strings.Repeat("t", unix.PathMax+1)} {
 		err := v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget(target), gofs.SymlinkOptions{})
 		requireLocalError(t, err, gofs.ErrInvalidLink)
 		if errors.Is(err, syscall.ENAMETOOLONG) {
 			t.Fatal("unrepresentable link text reached the filesystem")
 		}
 	}
+	// A nonzero control byte is ordinary link text.
+	target := gofs.NewLinkTarget("\x01")
+	checkMutation(t, v.CreateSymlink(ctx, filePath, target, gofs.SymlinkOptions{}), nil)
+	if got, err := v.Readlink(ctx, filePath); err != nil || got != target {
+		t.Fatalf("one-byte target = %q, %v", got, err)
+	}
+	checkMutation(t, v.Remove(ctx, filePath), nil)
 	for _, security := range []gofs.CreateSecurity{{Perm: gofs.WithMode(0)}, {Access: gofs.OwnerOnly}} {
 		requireLocalError(t, v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget("x"), gofs.SymlinkOptions{Security: security}), gofs.ErrNotSupported)
 	}
@@ -512,10 +564,19 @@ func FuzzLocalMutationInterruption(f *testing.F) {
 
 func checkCanceledMutation(t *testing.T, op string, cause error) {
 	t.Helper()
-	v := localView(t, t.TempDir())
+	host := t.TempDir()
+	v := localView(t, host)
 	ownHandle(t, v)
 	dir := gofs.MustPath("/dir")
-	checkMutation(t, v.Mkdir(ctx, dir, gofs.CreateSecurity{}), nil)
+	if op == "Remove" {
+		// A directory would reach the second cancellation point even if
+		// the initial unlink were submitted without checking the context.
+		if err := os.WriteFile(host+"/dir", []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		checkMutation(t, v.Mkdir(ctx, dir, gofs.CreateSecurity{}), nil)
+	}
 	before, err := v.Lstat(ctx, dir)
 	checkMutation(t, err, nil)
 	canceled, cancel := context.WithCancelCause(ctx)
@@ -566,7 +627,7 @@ func checkCanceledMutation(t *testing.T, op string, cause error) {
 		t.Fatalf("canceled %s diagnostic = %+v", op, failure)
 	}
 	if after, err := v.Lstat(ctx, dir); err != nil || after != before {
-		t.Fatalf("directory changed after canceled %s: %+v, want %+v, error %v", op, after, before, err)
+		t.Fatalf("entry changed after canceled %s: %+v, want %+v, error %v", op, after, before, err)
 	}
 	_, err = v.Lstat(ctx, filePath)
 	requireLocalError(t, err, gofs.ErrNotExist)
@@ -666,7 +727,21 @@ func TestLocalMutationReleasesDescriptors(t *testing.T) {
 	}
 	checkMutation(t, v.Rename(ctx, src, dst, gofs.RenameOptions{}), nil)
 	checkMutation(t, v.Rename(ctx, src, dst, gofs.RenameOptions{}), gofs.ErrNotExist)
+	checkMutation(t, v.Rename(ctx, dst, dst, gofs.RenameOptions{}), nil)
 	checkMutation(t, v.CreateSymlink(ctx, src, gofs.NewLinkTarget("child"), gofs.SymlinkOptions{}), nil)
+	if info, err := v.Lstat(ctx, src); err != nil || !info.IsSymlink() {
+		t.Fatalf("Lstat = %+v, %v", info, err)
+	}
+	if target, err := v.Readlink(ctx, src); err != nil || target.String() != "child" {
+		t.Fatalf("Readlink = %q, %v", target, err)
+	}
+	target, err := v.Readlink(ctx, dst)
+	requireLocalError(t, err, gofs.ErrNotSymlink)
+	var failure *gofs.OpError
+	if target != (gofs.LinkTarget{}) || !errors.As(err, &failure) || failure.Op != "Readlink" ||
+		failure.Path != dst || failure.Stage != "read link" {
+		t.Fatalf("Readlink on directory = %q, %v", target, err)
+	}
 	checkMutation(t, v.Remove(ctx, src), nil)
 	checkMutation(t, v.Chmod(ctx, dst, 0700), nil)
 	checkMutation(t, v.SetModTime(ctx, dst, time.Unix(1234567890, 0)), nil)

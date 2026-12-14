@@ -132,6 +132,7 @@ func FuzzLocalMode(f *testing.F) {
 		{0, maxTime + 1, 0},
 		{1, math.MaxInt64, 0},
 		{1, 0, 1000000000},
+		{1, 0, 1000000001},
 	} {
 		f.Add(uint8(0), uint16(0600), all, tc.size, tc.sec, tc.nsec)
 	}
