@@ -64,6 +64,7 @@ func TestPathHelpers(t *testing.T) {
 		checkPathHelpers(t, "/"+s, "/a")
 	}
 	checkPathHelpers(t, "/a", "/ab")
+	checkPathHelpers(t, "/A/b", "/a")
 	checkPathHelpers(t, "/a/b", "/A")
 	checkPathHelpers(t, "/é/b", "/e\u0301")
 	checkPathHelpers(t, "/\xff/b", "/\xff")

@@ -217,11 +217,24 @@ func (c *conformance) drain(d Dir, limit, maxEntries int) []Entry {
 		c.result("ReadDir", err, nil)
 		if limit <= 0 {
 			c.require(batch != nil, "ReadDir(%d) returned a nil slice", limit)
-			return slices.Clone(batch)
+		} else {
+			c.require(len(batch) > 0 && len(batch) <= limit, "ReadDir(%d) returned %d entries", limit, len(batch))
 		}
-		c.require(len(batch) > 0 && len(batch) <= limit && len(batch) <= maxEntries-len(entries),
+		c.require(len(batch) <= maxEntries-len(entries),
 			"ReadDir(%d) returned %d entries after %d", limit, len(batch), len(entries))
+		// Callers explicitly close the cursor after draining it. Compare
+		// every original batch with its copy after those reads and close.
+		start := len(entries)
 		entries = append(entries, batch...)
+		saved := entries[start:]
+		c.t.Cleanup(func() {
+			if !slices.Equal(batch, saved) {
+				c.t.Errorf("ReadDir(%d) batch changed across read or close at offset %d", limit, start)
+			}
+		})
+		if limit <= 0 {
+			return entries
+		}
 	}
 }
 

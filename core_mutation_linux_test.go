@@ -260,6 +260,48 @@ func TestLocalMutationLimits(t *testing.T) {
 	}
 }
 
+// The parent and basename each fit in a syscall, even when the complete
+// relative operand needs one byte too many including the terminating NUL.
+func TestLocalMutationPathLimit(t *testing.T) {
+	v := localView(t, t.TempDir())
+	ownHandle(t, v)
+	parent := ""
+	for len(parent) < unix.PathMax-255 {
+		parent += "/" + strings.Repeat("p", 250)
+		checkMutation(t, v.Mkdir(ctx, gofs.MustPath(parent), gofs.CreateSecurity{}), nil)
+	}
+	child := func(size int) gofs.Path {
+		return gofs.MustPath(parent + "/" + strings.Repeat("x", size-len(parent)))
+	}
+	src := child(unix.PathMax - 1)
+	checkMutation(t, v.Mkdir(ctx, src, gofs.CreateSecurity{}), nil)
+	for _, size := range []int{unix.PathMax, unix.PathMax + 1} {
+		p := child(size)
+		for _, err := range []error{
+			v.Mkdir(ctx, p, gofs.CreateSecurity{}),
+			v.Remove(ctx, p),
+			v.CreateSymlink(ctx, p, gofs.NewLinkTarget("x"), gofs.SymlinkOptions{}),
+			v.Rename(ctx, p, filePath, gofs.RenameOptions{}),
+			v.Rename(ctx, filePath, p, gofs.RenameOptions{}),
+			v.Rename(ctx, src, p, gofs.RenameOptions{}),
+		} {
+			requireLocalError(t, err, gofs.ErrNameTooLong)
+			if !errors.Is(err, syscall.ENAMETOOLONG) {
+				t.Fatal(err)
+			}
+		}
+	}
+	d, err := v.OpenDir(ctx, src.Parent())
+	checkMutation(t, err, nil)
+	ownHandle(t, d)
+	entries, err := d.ReadDir(ctx, 0)
+	base, _ := src.Base()
+	if err != nil || len(entries) != 1 || entries[0].Name != base || !entries[0].Info.IsDir() {
+		t.Fatalf("after refused mutations: %v, %v", entries, err)
+	}
+	checkMutation(t, v.Remove(ctx, src), nil)
+}
+
 func FuzzLocalPathLimit(f *testing.F) {
 	for _, size := range []uint16{256, unix.PathMax - 1, unix.PathMax, unix.PathMax + 1} {
 		f.Add(size, byte('x'))
@@ -506,6 +548,19 @@ func checkCanceledMutation(t *testing.T, op string, cause error) {
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || code != nil || effect != gofs.EffectNone {
 		t.Fatalf("%v: %v, %v", err, code, effect)
 	}
+	var failure *gofs.OpError
+	wantOp, path := op, dir
+	switch op {
+	case "OpenExclusive":
+		wantOp, path = "Open", filePath
+	case "Mkdir", "CreateSymlink":
+		path = filePath
+	case "RemoveDirectory":
+		wantOp = "Remove"
+	}
+	if !errors.As(err, &failure) || failure.Op != wantOp || failure.Path != path || failure.Stage != "context" {
+		t.Fatalf("canceled %s diagnostic = %+v", op, failure)
+	}
 	if after, err := v.Lstat(ctx, dir); err != nil || after != before {
 		t.Fatalf("directory changed after canceled %s: %+v, want %+v, error %v", op, after, before, err)
 	}
@@ -593,5 +648,41 @@ func applyMutation(v gofs.FS, op byte, p, dst gofs.Path) error {
 	default:
 		_, err := v.Readlink(ctx, p)
 		return err
+	}
+}
+
+// Check only descriptors into this fixture. Other tests and the runtime
+// can open and close unrelated descriptors during the scan.
+func TestLocalMutationReleasesDescriptors(t *testing.T) {
+	host := t.TempDir()
+	v := localView(t, host)
+	src, dst := gofs.MustPath("/a/child"), gofs.MustPath("/b/moved")
+	for _, p := range []gofs.Path{src.Parent(), dst.Parent(), src} {
+		checkMutation(t, v.Mkdir(ctx, p, gofs.CreateSecurity{}), nil)
+	}
+	checkMutation(t, v.Rename(ctx, src, dst, gofs.RenameOptions{}), nil)
+	checkMutation(t, v.Rename(ctx, src, dst, gofs.RenameOptions{}), gofs.ErrNotExist)
+	checkMutation(t, v.CreateSymlink(ctx, src, gofs.NewLinkTarget("child"), gofs.SymlinkOptions{}), nil)
+	checkMutation(t, v.Remove(ctx, src), nil)
+	checkMutation(t, v.Chmod(ctx, dst, 0700), nil)
+	checkMutation(t, v.SetModTime(ctx, dst, time.Unix(1234567890, 0)), nil)
+	checkMutation(t, v.Chown(ctx, dst, gofs.WithPrincipal(gofs.PrincipalID{Authority: "foreign", Scheme: "user", ID: "1"}), gofs.OptionalPrincipal{}), gofs.ErrNotSupported)
+	localClose(t, v)
+
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		path, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue // The descriptor used by ReadDir has already closed.
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path == host || strings.HasPrefix(path, host+"/") {
+			t.Errorf("descriptor %s still open on %q", entry.Name(), path)
+		}
 	}
 }

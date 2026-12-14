@@ -248,11 +248,7 @@ func (c *conformance) links() {
 			stamp := time.Unix(1234567890, 0)
 			c.result("SetModTime link", v.SetModTime(ctx, link, stamp), c.mutationError(c.profile.LinkSetModTime))
 			after := c.stat(v, link, KindSymlink, 0)
-			if c.profile.LinkSetModTime {
-				c.require(after.ModTimeKnown && after.ModTime.Equal(stamp), "link time after SetModTime: %+v", after)
-			} else {
-				c.unchanged(original, after)
-			}
+			c.checkModTime(original, after, stamp, c.profile.LinkSetModTime)
 		}
 		if c.profile.Rename {
 			for _, replace := range []bool{false, true} {
@@ -273,6 +269,16 @@ func (c *conformance) links() {
 	}
 	c.unchanged(before, c.stat(v, dir, KindDirectory, 0))
 	c.contents(v, MustPath("/dir/inner"), "inside")
+}
+
+func (c *conformance) checkModTime(before, after Info, stamp time.Time, applied bool) {
+	if applied {
+		c.require(after.ModTimeKnown && after.ModTime.Equal(stamp), "SetModTime: %+v", after)
+		// Only the timestamp may change. Compare the other fields when
+		// both observations are available, just as for a refused update.
+		before.ModTimeKnown = false
+	}
+	c.unchanged(before, after)
 }
 
 func (c *conformance) metadataChanges() {
@@ -310,12 +316,7 @@ func (c *conformance) metadataChanges() {
 	}
 	c.result("SetModTime", v.SetModTime(ctx, p, stamp), timeErr)
 	timed := c.stat(v, p, KindFile, 5)
-	if timeErr == nil {
-		c.require(timed.ModTimeKnown && timed.ModTime.Equal(stamp), "SetModTime: %+v", timed)
-		c.require(timed.Mode == after.Mode, "SetModTime changed mode")
-	} else {
-		c.unchanged(after, timed)
-	}
+	c.checkModTime(after, timed, stamp, timeErr == nil)
 	c.contents(v, p, "abcde")
 }
 

@@ -129,6 +129,8 @@ func FuzzLocalReopenFailure(f *testing.F) {
 		{errors.Join(&os.PathError{Op: "open", Path: "/proc", Err: syscall.EIO}, syscall.ENOENT), nil},
 		{errors.Join(&os.PathError{Op: "open", Path: "/proc", Err: syscall.ENOENT}), ErrNotSupported},
 		{&os.PathError{Op: "stat", Path: "/proc", Err: syscall.ENOENT}, nil},
+		{&os.PathError{Op: "lstat", Path: "/proc", Err: syscall.ENOENT}, nil},
+		{&os.PathError{Op: "open", Path: "/dev/fd", Err: syscall.ENOENT}, nil},
 		{&os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.ENOENT}, nil},
 	}
 	for i := range cases {
@@ -178,7 +180,7 @@ func FuzzLocalReopenFailure(f *testing.F) {
 		}
 		expectLinuxFailure(t, err, tc.code, tc.cause, EffectNone)
 		var op *OpError
-		if !errors.As(err, &op) || op.Path != MustPath("/file") {
+		if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "reopen selected file" || op.Path != MustPath("/file") {
 			t.Fatal(err)
 		}
 		got, err := os.ReadFile(host + "/file")

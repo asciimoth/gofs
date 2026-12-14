@@ -27,6 +27,7 @@ func FuzzAppendedLen(f *testing.F) {
 	f.Add(-1, 0)
 	f.Add(0, math.MaxInt-1)
 	f.Add(1, math.MaxInt-1)
+	f.Add(2, math.MaxInt-1)
 	f.Fuzz(func(t *testing.T, prefix, name int) {
 		if name < 0 {
 			return

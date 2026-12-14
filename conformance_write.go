@@ -97,9 +97,14 @@ func (c *conformance) concurrentAppend() {
 	var failures [writers]error
 	wait := startWorkers(writers, func(i int) {
 		for j := range blocks {
-			block := bytes.Repeat([]byte{byte(i*blocks + j)}, size)
+			tag := byte(i*blocks + j)
+			block := bytes.Repeat([]byte{tag}, size)
 			if n, err := handles[i].Write(block); n != size || err != nil {
 				failures[i] = fmt.Errorf("block %d: append = %d, %v", j, n, err)
+				return
+			}
+			if bytes.Count(block, []byte{tag}) != size {
+				failures[i] = fmt.Errorf("block %d: append changed input to %x", j, block)
 				return
 			}
 		}

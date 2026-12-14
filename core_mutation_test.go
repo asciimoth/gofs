@@ -330,3 +330,32 @@ func FuzzMemoryLinkMetadata(f *testing.F) {
 		}
 	})
 }
+
+func TestMemoryCreationPermissions(t *testing.T) {
+	v := gofs.NewMemory()
+	ownHandle(t, v)
+	checkMode := func(p gofs.Path, want gofs.Mode) {
+		t.Helper()
+		info, err := v.Lstat(ctx, p)
+		if err != nil || !info.ModeKnown || info.Mode != want {
+			t.Fatalf("Lstat(%v) = %+v, %v, want mode %v", p, info, err, want)
+		}
+	}
+	checkMode(gofs.Root(), fs.ModeDir|0700)
+	for _, tc := range []struct {
+		security  gofs.CreateSecurity
+		dir, link gofs.Mode
+	}{
+		{gofs.CreateSecurity{}, 0700, 0777},
+		{gofs.CreateSecurity{Access: gofs.OwnerOnly}, 0700, 0700},
+		{gofs.CreateSecurity{Perm: gofs.WithMode(0)}, 0, 0},
+		{gofs.CreateSecurity{Perm: gofs.WithMode(0751)}, 0751, 0751},
+	} {
+		checkMutation(t, v.Mkdir(ctx, filePath, tc.security), nil)
+		checkMode(filePath, fs.ModeDir|tc.dir)
+		checkMutation(t, v.Remove(ctx, filePath), nil)
+		checkMutation(t, v.CreateSymlink(ctx, filePath, gofs.NewLinkTarget("dest"), gofs.SymlinkOptions{Security: tc.security}), nil)
+		checkMode(filePath, fs.ModeSymlink|tc.link)
+		checkMutation(t, v.Remove(ctx, filePath), nil)
+	}
+}

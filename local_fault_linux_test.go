@@ -69,6 +69,7 @@ func TestLinuxOpenOperandBounds(t *testing.T) {
 	}{
 		{linuxRelative(Path{}), ErrInvalidPath},
 		{strings.Repeat("a", unix.PathMax), syscall.ENAMETOOLONG},
+		{strings.Repeat("\x00", unix.PathMax+1), syscall.ENAMETOOLONG},
 	} {
 		fd, err := linuxOpenat2(root, tc.name, linuxPath, 0)
 		if fd != nil || err != tc.want {
@@ -351,6 +352,12 @@ func TestLinuxFailureCodes(t *testing.T) {
 		cause := &os.PathError{Op: "read", Path: "entry", Err: err}
 		expectLinuxFailure(t, linuxFailure("Read", Root(), "read", cause, EffectNone), nil, err, EffectNone)
 	}
+	// Neither a late permission error nor a nested sentinel establishes
+	// a refusal when the operation may already have taken effect.
+	for _, effect := range []Effect{EffectUnknown, EffectApplied} {
+		expectLinuxFailure(t, linuxFailure("Write", Root(), "write", syscall.EPERM, effect), nil, syscall.EPERM, effect)
+	}
+	expectLinuxFailure(t, linuxFailure("Write", Root(), "write", ErrClosed, EffectPartial), nil, ErrClosed, EffectPartial)
 }
 
 func TestLinuxComponentLengthRefusal(t *testing.T) {
@@ -697,6 +704,52 @@ func checkLinuxOpenFailure(t *testing.T, input uint8, vanished bool) {
 	}
 }
 
+// Force cleanup of the retained root to fail after acquiring a stream.
+// The stream must be retired, and only the truncating open changed the file.
+func TestLinuxOpenReleaseAfterSelection(t *testing.T) {
+	for _, truncate := range []bool{false, true} {
+		host := t.TempDir()
+		if err := os.WriteFile(host+"/file", []byte("old"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.Open(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var selected *os.File
+		open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+			if name == "." {
+				return nil, linuxWrongType()
+			}
+			selected, err = linuxOpenat2(dir, name, flags&^linuxRegular, mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return selected, nil
+		}
+		p := MustPath("/file")
+		f, err := openLocalStream(context.Background(), root, p, OpenOptions{Write: true, Truncate: truncate}, open, pathrs.Reopen)
+		if f != nil || selected == nil || selected.Fd() != ^uintptr(0) {
+			t.Fatalf("release failure returned %v, selected %v", f, selected)
+		}
+		effect, want := EffectNone, "old"
+		if truncate {
+			effect, want = EffectApplied, ""
+		}
+		expectLinuxFailure(t, err, nil, os.ErrClosed, effect)
+		var op *OpError
+		if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "release" || op.Path != p {
+			t.Fatalf("release diagnostic = %+v", op)
+		}
+		if data, err := os.ReadFile(host + "/file"); err != nil || string(data) != want {
+			t.Fatalf("after failed release: %q, %v, want %q", data, err, want)
+		}
+	}
+}
+
 func TestLinuxFailureAfterInsertion(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EACCES, syscall.EAGAIN, syscall.ENOENT, syscall.EROFS} {
 		t.Run(errno.Error(), func(t *testing.T) {
@@ -1004,6 +1057,30 @@ func FuzzLinuxDescriptorFailures(f *testing.F) {
 	})
 }
 
+func TestLinuxDirectoryEnumerationFailure(t *testing.T) {
+	// A regular descriptor forces Readdirnames itself to fail, before
+	// any child lookup. Later calls must return that same failure.
+	fd, err := os.CreateTemp(t.TempDir(), "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := localDir{file: fd, path: MustPath("/dir")}
+	defer d.Close()
+	batch, err := d.ReadDir(context.Background(), 1)
+	expectLinuxFailure(t, err, nil, syscall.ENOTDIR, EffectNone)
+	var op *OpError
+	if len(batch) != 0 || !errors.As(err, &op) || op.Op != "ReadDir" || op.Stage != "enumerate" || op.Path != d.path {
+		t.Fatal(batch, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, limit := range []int{0, 1, -1} {
+		if batch, again := d.ReadDir(ctx, limit); len(batch) != 0 || again != err {
+			t.Fatalf("ReadDir(%d) after enumeration failure = %v, %v", limit, batch, again)
+		}
+	}
+}
+
 func TestLinuxDirectoryKeepsBothReadErrors(t *testing.T) {
 	host := t.TempDir()
 	for _, name := range []string{"a", "b", "c"} {
@@ -1280,7 +1357,7 @@ func TestLinuxRetainedRoot(t *testing.T) {
 // A failed cleanup changes the whole-call code, independently of the
 // errno that describes the data operation. Keep both diagnostic causes.
 func TestLinuxWriteErrors(t *testing.T) {
-	for _, n := range []uint16{0, 3} {
+	for _, n := range []uint16{0, 1, 3} {
 		checkLinuxWriteError(t, uint16(syscall.EROFS), n, false)
 		checkLinuxWriteError(t, uint16(syscall.EACCES), n, true)
 		checkLinuxWriteError(t, uint16(syscall.ENOSPC), n, false)

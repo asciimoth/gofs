@@ -350,12 +350,18 @@ describes the tree and the factory's cleanup responsibilities.
 
 [View cases](conformance_view.go) check literal traversal, validation,
 cancellation, handle lifetime and read-only policy on subviews.
+Directory scans keep the original batches and compare them with saved
+copies after the cursor closes. This catches reuse of a later batch even
+when the first batch stays intact.
 [Stream cases](conformance_stream.go)
 check open flags, I/O bounds, offsets, contents and refusal effects.
 [Write cases](conformance_write.go) exercise byte names, racing exclusive
-creates through two views and append ordering.
+creates through two views, append ordering and preservation of each
+writer's input buffer.
 [Namespace cases](conformance_mutation.go) cover both rename policies,
 collisions, creation security, links, metadata, traversal and root refusals.
+After a timestamp update on a file or link, the suite checks the requested
+time and compares mode, owner and group when known on both observations.
 [Handle cases](conformance_length.go) check exact sizes, zero on failure,
 zero-filled growth and the opened object across name reuse after rename
 and unlink. The suite checks the unread suffix and reopened contents

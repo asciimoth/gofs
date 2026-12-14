@@ -213,7 +213,7 @@ func TestTextOwnership(t *testing.T) {
 }
 
 func FuzzTextDecoding(f *testing.F) {
-	for _, spelling := range []string{"", "/", "é", "%FF", "/%25FF", "/a%2Fb", "/a/b", "%2e", "%", "%00"} {
+	for _, spelling := range []string{"", "/", "é", "%FF", "/%25FF", "/a%2Fb", "/a/b", "%2e", "%", "%00", "%@0", "%0@"} {
 		f.Add(spelling)
 	}
 	f.Fuzz(func(t *testing.T, spelling string) {
@@ -233,20 +233,22 @@ func FuzzTextDecoding(f *testing.F) {
 			t.Fatalf("invalid target %q decoded as %q, %v", spelling, target, err)
 		}
 		p := gofs.Root()
-		if err := p.UnmarshalText(text); err != nil {
-			if !errors.Is(err, gofs.ErrInvalidPath) || p != gofs.Root() {
-				t.Fatalf("invalid path changed receiver or returned wrong error: %q, %v", p, err)
+		pathErr := p.UnmarshalText(text)
+		if parsed, err := gofs.ParsePath(raw); valid && err == nil {
+			if pathErr != nil || p != parsed {
+				t.Fatalf("canonical path %q decoded as %q, %v", spelling, p, pathErr)
 			}
-		} else if parsed, err := gofs.ParsePath(p.String()); err != nil || parsed != p || formatText(t, p.ASCII) != spelling {
-			t.Fatalf("accepted path spelling %q as %q", spelling, p)
+		} else if !errors.Is(pathErr, gofs.ErrInvalidPath) || p != gofs.Root() {
+			t.Fatalf("invalid path %q decoded as %q, %v", spelling, p, pathErr)
 		}
 		n := gofs.MustName("keep")
-		if err := n.UnmarshalText(text); err != nil {
-			if !errors.Is(err, gofs.ErrInvalidName) || n.String() != "keep" {
-				t.Fatalf("invalid name changed receiver or returned wrong error: %q, %v", n, err)
+		nameErr := n.UnmarshalText(text)
+		if parsed, err := gofs.ParseName(raw); valid && err == nil {
+			if nameErr != nil || n != parsed {
+				t.Fatalf("canonical name %q decoded as %q, %v", spelling, n, nameErr)
 			}
-		} else if parsed, err := gofs.ParseName(n.String()); err != nil || parsed != n || formatText(t, n.ASCII) != spelling {
-			t.Fatalf("accepted name spelling %q as %q", spelling, n)
+		} else if !errors.Is(nameErr, gofs.ErrInvalidName) || n.String() != "keep" {
+			t.Fatalf("invalid name %q decoded as %q, %v", spelling, n, nameErr)
 		}
 	})
 }
@@ -256,6 +258,7 @@ func FuzzTextDecoding(f *testing.F) {
 func FuzzJSONTextDecoding(f *testing.F) {
 	for _, raw := range []string{
 		"", `"`, `""`, `null`, `"/x%FF"`, `"a""b"`, `"a\b"`, ` "\u002f%FF" `, `"%2F"`, "\"a\x00b\"",
+		`a"`, `"a`, `"/abc`, `"\u002f"`, `"a\u0025FF"`,
 		`"%FF%"`, `"/%FF%0"`, `"\u0025FF"`, `"/%GG"`, "\"a\\t\xff\"",
 	} {
 		f.Add(raw)

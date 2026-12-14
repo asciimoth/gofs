@@ -77,7 +77,10 @@ func checkLinuxMutationFailure(t *testing.T, index byte, cleanup bool) {
 			t.Fatalf("lost cause %v in %v", tc.errno, err)
 		}
 	}
-	if tc.errno == syscall.EPERM || tc.errno == syscall.EIO {
+	switch tc.errno {
+	case syscall.EINVAL, syscall.ENOSYS, syscall.EOPNOTSUPP:
+		expectLinuxFailure(t, metadataResult("Chown", Root(), tc.errno), ErrNotSupported, tc.errno, EffectNone)
+	case syscall.EPERM, syscall.EIO:
 		expectLinuxFailure(t, metadataResult("Chown", Root(), tc.errno), tc.code, tc.errno, effect)
 	}
 	switch tc.errno {
@@ -109,8 +112,16 @@ func checkRetiredFile(t *testing.T, fd *os.File, data []byte) {
 	t.Helper()
 	ctx := context.Background()
 	p := MustPath("/file")
-	f := &localFile{file: fd, path: p, write: true}
-	_, err := f.Size(ctx)
+	f := &localFile{file: fd, path: p, read: true, write: true}
+	if n, err := f.Read(make([]byte, 1)); n != 0 {
+		t.Fatalf("read %d bytes from retired descriptor", n)
+	} else {
+		expectLinuxFailure(t, err, ErrClosed, os.ErrClosed, EffectNone)
+	}
+	size, err := f.Size(ctx)
+	if size != 0 {
+		t.Fatalf("Size on retired descriptor returned %d", size)
+	}
 	expectLinuxFailure(t, err, nil, syscall.EBADF, EffectNone)
 	expectLinuxFailure(t, f.Truncate(ctx, int64(len(data))), nil, os.ErrClosed, EffectUnknown)
 	n, err := f.Write(data)
@@ -189,4 +200,34 @@ func FuzzLinuxID(f *testing.F) {
 			t.Fatal("ID accepted in another authority")
 		}
 	})
+}
+
+func TestLinuxCreationModesBeforeUmask(t *testing.T) {
+	for _, tc := range []struct {
+		security  CreateSecurity
+		file, dir Mode
+	}{
+		{CreateSecurity{}, 0666, 0777},
+		{CreateSecurity{Access: OwnerOnly}, 0600, 0700},
+		{CreateSecurity{Perm: WithMode(0)}, 0, 0},
+		{CreateSecurity{Perm: WithMode(0751)}, 0751, 0751},
+	} {
+		file, dir := linuxCreateMode(tc.security), directoryMode(tc.security)
+		if file != tc.file || dir != tc.dir {
+			t.Errorf("%+v: file %v, directory %v, want %v and %v", tc.security, file, dir, tc.file, tc.dir)
+		}
+	}
+}
+
+func TestLocalSizeRequiresKnownLength(t *testing.T) {
+	// A directory has a native st_size but no regular-file length.
+	fd, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	f := &localFile{file: fd, path: Root()}
+	if size, err := f.Size(context.Background()); size != 0 || err != ErrNotSupported {
+		t.Fatalf("unknown length = %d, %v", size, err)
+	}
 }

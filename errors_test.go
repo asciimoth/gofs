@@ -96,6 +96,16 @@ func TestZeroSizeArrayErrorComparability(t *testing.T) {
 	checkClass(t, e, code, gofs.EffectNone)
 }
 
+func TestComparableExtensionCode(t *testing.T) {
+	for _, code := range []extensionError{{nil}, {"text"}, {[2]any{nil, "text"}}} {
+		e := &gofs.OpError{Code: code, Effect: gofs.EffectNone}
+		checkClass(t, e, code, gofs.EffectNone)
+		if !e.Is(code) || e.Is(extensionError{[]byte("text")}) {
+			t.Fatalf("incorrect identity match for %#v", code)
+		}
+	}
+}
+
 func TestEmptyArrayErrorComparability(t *testing.T) {
 	for _, code := range []error{emptyArrayError{}, extensionError{[1]any{emptyArrayError{}}}} {
 		e := &gofs.OpError{Code: code, Err: code, Effect: gofs.EffectNone}
@@ -127,6 +137,9 @@ func TestCoreCodes(t *testing.T) {
 	}
 	seen := map[error]bool{}
 	for _, code := range coreCodes {
+		if strings.TrimSpace(code.Error()) == "" {
+			t.Fatalf("sentinel %d has no diagnostic", len(seen))
+		}
 		if seen[code] {
 			t.Fatalf("duplicate sentinel %v", code)
 		}

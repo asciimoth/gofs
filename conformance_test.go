@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asciimoth/gofs"
 )
@@ -153,6 +154,19 @@ type shortWriter struct{ gofs.File }
 
 func (f shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
+type mutatingWriter struct {
+	gofs.File
+	index byte
+}
+
+func (f mutatingWriter) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	if len(p) != 0 {
+		p[int(f.index)%len(p)] ^= 1
+	}
+	return n, err
+}
+
 type movingReader struct{ gofs.File }
 
 func (f movingReader) ReadAt(p []byte, off int64) (int, error) {
@@ -243,6 +257,31 @@ func conformanceFaults(value byte) []conformanceFault {
 		{"short-append", "concurrent-append", "block 0: append", func(f gofs.File) gofs.File {
 			return shortWriter{f}
 		}},
+		{"write-input", "overwrite", "input after call", func(f gofs.File) gofs.File {
+			return mutatingWriter{f, value}
+		}},
+		{"append-input", "concurrent-append", "append changed input", func(f gofs.File) gofs.File {
+			return mutatingWriter{f, value}
+		}},
+		{"denied-write-input", "independent-reads", "refused I/O: count", func(f gofs.File) gofs.File {
+			return mutatingWriter{f, value}
+		}},
+		{"denied-read-count", "nested-create", "refused I/O: count", func(f gofs.File) gofs.File {
+			return faultyFile{f, func(p []byte) (int, error) {
+				if len(p) == 0 {
+					return 0, gofs.ErrPermission
+				}
+				return 1 + int(value)%len(p), gofs.ErrPermission
+			}}
+		}},
+		{"premature-empty-eof", "open/00000000/file", "empty read", func(f gofs.File) gofs.File {
+			return faultyFile{f, func(p []byte) (int, error) {
+				if len(p) == 0 {
+					return 0, io.EOF
+				}
+				return f.Read(p)
+			}}
+		}},
 		{"positioned-read", "independent-reads", "ReadAt(3)", func(f gofs.File) gofs.File {
 			return movingReader{f}
 		}},
@@ -301,4 +340,215 @@ func FuzzConformanceFaults(f *testing.F) {
 		faults := conformanceFaults(value)
 		faults[int(index)%len(faults)].check(t)
 	})
+}
+
+// Observe the actual Open calls. A subtest name alone cannot show that the
+// requested combination reached the backend, particularly for invalid flags.
+type openMatrix struct {
+	*control
+	calls map[gofs.Path]map[gofs.OpenOptions]bool
+}
+
+func (m *openMatrix) Run(name string, check func(*openMatrix)) bool {
+	if !strings.HasPrefix(name, "open/") {
+		return true
+	}
+	m.name = name
+	return m.control.Run(name, func(*control) { check(m) })
+}
+
+type recordingOpens struct {
+	gofs.FS
+	matrix *openMatrix
+}
+
+func (v recordingOpens) Open(ctx context.Context, p gofs.Path, o gofs.OpenOptions) (gofs.File, error) {
+	if v.matrix.calls[p] == nil {
+		v.matrix.calls[p] = make(map[gofs.OpenOptions]bool)
+	}
+	v.matrix.calls[p][o] = true
+	return v.FS.Open(ctx, p, o)
+}
+
+func TestConformanceOpenMatrix(t *testing.T) {
+	m := &openMatrix{&control{}, make(map[gofs.Path]map[gofs.OpenOptions]bool)}
+	gofs.RunConformance(m, fullProfile, func(*openMatrix) gofs.FS {
+		return recordingOpens{gofs.ConformanceMemory(true), m}
+	})
+	if len(m.diagnostics) > 0 {
+		t.Fatal(m.diagnostics)
+	}
+	for _, p := range []gofs.Path{filePath, gofs.MustPath("/missing")} {
+		if len(m.calls[p]) != 256 {
+			t.Errorf("Open(%v) exercised %d distinct flag combinations, want 256", p, len(m.calls[p]))
+		}
+	}
+}
+
+// Report a metadata change on a refused exclusive create. The suite can
+// compare a field only if both observations were available.
+type changingMetadata struct {
+	gofs.FS
+	field         byte
+	before, after int16
+	refused       bool
+}
+
+func (v *changingMetadata) Open(ctx context.Context, p gofs.Path, opts gofs.OpenOptions) (gofs.File, error) {
+	f, err := v.FS.Open(ctx, p, opts)
+	if p == filePath && opts.Exclusive && errors.Is(err, gofs.ErrExist) {
+		v.refused = true
+	}
+	return f, err
+}
+
+func (v *changingMetadata) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
+	info, err := v.FS.Lstat(ctx, p)
+	if err != nil || p != filePath {
+		return info, err
+	}
+	value := v.before
+	if v.refused {
+		value = v.after
+	}
+	known := value >= 0
+	switch v.field {
+	case 0:
+		info.ModeKnown, info.Mode = known, gofs.Mode(value).Perm()
+	case 1:
+		info.ModTimeKnown, info.ModTime = known, time.Unix(int64(value), 0)
+	case 2, 3:
+		id := gofs.OptionalPrincipal{Set: known, Value: gofs.PrincipalID{Authority: "test", Scheme: "number", ID: fmt.Sprint(value)}}
+		if v.field == 2 {
+			info.Owner = id
+		} else {
+			info.Group = id
+		}
+	}
+	return info, nil
+}
+
+func FuzzConformanceRefusedOpen(f *testing.F) {
+	for field := range byte(4) {
+		f.Add(field, int16(0), int16(1))
+		f.Add(field, int16(1), int16(0))
+		f.Add(field, int16(0), int16(0))
+		f.Add(field, int16(-1), int16(1))
+		f.Add(field, int16(1), int16(-1))
+	}
+	f.Fuzz(func(t *testing.T, field byte, before, after int16) {
+		fields := []string{"mode", "modification time", "owner", "group"}
+		field %= byte(len(fields))
+		probe := &control{name: "open/00001100/file"}
+		v := &changingMetadata{FS: gofs.ConformanceMemory(true), field: field, before: before, after: after}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS { return v })
+		if !v.refused {
+			t.Fatal("missing exclusive create refusal")
+		}
+		// Negative values stand for unavailable observations.
+		changed := before != after
+		if field == 0 {
+			changed = before&0777 != after&0777
+		}
+		if before >= 0 && after >= 0 && changed {
+			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], fields[field]+" changed") {
+				t.Fatalf("missed change in %s: %q", fields[field], probe.diagnostics)
+			}
+		} else if len(probe.diagnostics) != 0 {
+			t.Fatalf("unexpected change in %s: %q", fields[field], probe.diagnostics)
+		}
+	})
+}
+
+// ConformanceMemory starts with unknown timestamps. Change an unrelated
+// observation only after a successful SetModTime on the selected entry.
+type timedMetadata struct {
+	gofs.FS
+	path   gofs.Path
+	change func(*gofs.Info)
+}
+
+func (v timedMetadata) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
+	info, err := v.FS.Lstat(ctx, p)
+	if err == nil && p == v.path {
+		info.Owner = gofs.WithPrincipal(gofs.PrincipalID{Authority: "test", Scheme: "user", ID: "1"})
+		if info.ModTimeKnown {
+			v.change(&info)
+		}
+	}
+	return info, err
+}
+
+func TestConformanceSetModTime(t *testing.T) {
+	for _, tc := range []struct {
+		name, diagnostic string
+		change           func(*gofs.Info)
+	}{
+		{"unknown-mode", "", func(i *gofs.Info) { i.ModeKnown, i.Mode = false, 0 }},
+		{"changed-mode", "mode changed", func(i *gofs.Info) { i.Mode ^= 0001 }},
+		{"changed-owner", "owner changed", func(i *gofs.Info) { i.Owner.Value.ID = "2" }},
+		{"unknown-time", "SetModTime", func(i *gofs.Info) { i.ModTimeKnown = false }},
+		{"wrong-time", "SetModTime", func(i *gofs.Info) { i.ModTime = i.ModTime.Add(time.Second) }},
+	} {
+		for name, path := range map[string]gofs.Path{"metadata": filePath, "links": gofs.MustPath("/link")} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				probe := &control{name: name}
+				gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+					return timedMetadata{gofs.ConformanceMemory(true), path, tc.change}
+				})
+				if tc.diagnostic == "" {
+					if len(probe.diagnostics) != 0 {
+						t.Fatal(probe.diagnostics)
+					}
+				} else if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
+					t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+				}
+			})
+		}
+	}
+}
+
+// Leave the first batch intact but reuse a later batch on close.
+type recyclingView struct {
+	gofs.FS
+	limit int
+}
+
+func (v recyclingView) OpenDir(ctx context.Context, p gofs.Path) (gofs.Dir, error) {
+	d, err := v.FS.OpenDir(ctx, p)
+	if err != nil || !p.IsRoot() {
+		return d, err
+	}
+	return &recyclingDir{Dir: d, limit: v.limit}, nil
+}
+
+type recyclingDir struct {
+	gofs.Dir
+	limit int
+	batch []gofs.Entry
+}
+
+func (d *recyclingDir) ReadDir(ctx context.Context, limit int) ([]gofs.Entry, error) {
+	batch, err := d.Dir.ReadDir(ctx, limit)
+	if limit == d.limit && len(batch) != 0 {
+		d.batch = batch
+	}
+	return batch, err
+}
+
+func (d *recyclingDir) Close() error {
+	clear(d.batch)
+	return d.Dir.Close()
+}
+
+func TestConformanceDirectoryOwnership(t *testing.T) {
+	for _, limit := range []int{0, -1, 2} {
+		probe := &control{name: "directory"}
+		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
+			return recyclingView{gofs.ConformanceMemory(true), limit}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "batch changed") {
+			t.Errorf("ReadDir(%d) diagnostics = %q, want changed batch", limit, probe.diagnostics)
+		}
+	}
 }

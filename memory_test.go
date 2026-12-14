@@ -1004,7 +1004,7 @@ func FuzzMemoryCreationMode(f *testing.F) {
 		ownerOnly
 		occupiedSlot
 	)
-	for _, mode := range []uint32{0, 0200, 0400, 0600, 0777, 01000} {
+	for _, mode := range []uint32{0, 0001, 0077, 0200, 0400, 0600, 0777, 01000} {
 		f.Add(mode, setMode)
 		f.Add(mode, setMode|ownerOnly)
 		f.Add(mode, setMode|occupiedSlot)

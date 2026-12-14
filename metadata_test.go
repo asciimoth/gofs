@@ -87,6 +87,9 @@ func TestCreateSecurity(t *testing.T) {
 		{gofs.CreateSecurity{Access: 2}, gofs.ErrInvalidOptions},
 		{gofs.CreateSecurity{Perm: gofs.OptionalMode{Set: true, Value: fs.ModeSetuid}}, gofs.ErrInvalidOptions},
 		{gofs.CreateSecurity{Access: gofs.OwnerOnly, Perm: gofs.OptionalMode{Set: true, Value: 0710}}, gofs.ErrInvalidOptions},
+		{gofs.CreateSecurity{Owner: gofs.WithPrincipal(gofs.PrincipalID{Scheme: "uid", ID: "1"})}, gofs.ErrInvalidOptions},
+		{gofs.CreateSecurity{Group: gofs.WithPrincipal(gofs.PrincipalID{Authority: "local", ID: "1"})}, gofs.ErrInvalidOptions},
+		{gofs.CreateSecurity{Owner: gofs.WithPrincipal(gofs.PrincipalID{Authority: "local", Scheme: "uid"})}, gofs.ErrInvalidOptions},
 		{gofs.CreateSecurity{Owner: gofs.OptionalPrincipal{Set: true}}, gofs.ErrInvalidOptions},
 		{gofs.CreateSecurity{Group: gofs.OptionalPrincipal{Set: true}}, gofs.ErrInvalidOptions},
 		{gofs.CreateSecurity{Group: gofs.WithPrincipal(gofs.PrincipalID{})}, gofs.ErrInvalidOptions},
@@ -141,6 +144,10 @@ func TestPrincipalJSONDecoding(t *testing.T) {
 		`{"Authority":"changed","ID":"\ud800"}`,
 		`{"ID":"\ud800\ud800"}`,
 		`{"ID":"\ud800x\udc00"}`,
+		`{"ID":"\ud800auDC00"}`,
+		`{"ID":"\ud800\nDC00"}`,
+		`{"ID":"\n\ud800"}`,
+		`{"ID":"\ud800\udc00\ud800"}`,
 		`{"ID":"\ud800","ID":"valid"}`,
 	} {
 		got := before

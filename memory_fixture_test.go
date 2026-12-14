@@ -234,7 +234,9 @@ func checkMemoryCancelWhileTruncateWaitsForFile(t *testing.T, create bool) {
 
 	select {
 	case r := <-out:
-		if r.file != nil || !errors.Is(r.err, context.Canceled) {
+		var op *OpError
+		if r.file != nil || !errors.Is(r.err, context.Canceled) || !errors.As(r.err, &op) ||
+			op.Op != "Open" || op.Path != path || op.Effect != EffectNone {
 			t.Fatalf("canceled truncate = %v, %v", r.file, r.err)
 		}
 	case <-time.After(5 * time.Second):
@@ -415,8 +417,9 @@ func TestMemoryCanceledSnapshotSkipsChildLocks(t *testing.T) {
 	dir.mu.RUnlock()
 	select {
 	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("OpenDir = %v, want context cancellation", err)
+		var op *OpError
+		if !errors.Is(err, context.Canceled) || !errors.As(err, &op) || op.Op != "OpenDir" || op.Path != MustPath("/dir") {
+			t.Fatalf("OpenDir = %v, want context cancellation for /dir", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled snapshot waited for a child file")
@@ -526,9 +529,9 @@ func TestMemoryDirectoryEntryKinds(t *testing.T) {
 
 func TestMemoryDirectoryBatchStorage(t *testing.T) {
 	ctx := context.Background()
-	for _, limits := range [][]int{{1, 1, 1}, {1, 0}, {0}, {3}, {4}} {
+	for _, limits := range [][]int{{1, 1, 1}, {1, 0}, {2, 0}, {0}, {3}, {4}} {
 		snapshot := []Entry{{Name: MustName("a")}, {Name: MustName("b")}, {Name: MustName("c")}}
-		d := &memoryDir{entries: snapshot}
+		d := &memoryDir{entries: snapshot, path: Root()}
 		offset := 0
 		for _, limit := range limits {
 			got, err := d.ReadDir(ctx, limit)
@@ -545,6 +548,9 @@ func TestMemoryDirectoryBatchStorage(t *testing.T) {
 		}
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if d.path.IsValid() || d.eof {
+			t.Fatalf("closed cursor retained path %q or EOF %t", d.path, d.eof)
 		}
 	}
 }
@@ -937,6 +943,16 @@ func TestMemoryCancellationDiagnosticsInSubview(t *testing.T) {
 	} else {
 		check(err, "ReadDir", Root())
 	}
+	check(child.Mkdir(canceled, path, CreateSecurity{}), "Mkdir", path)
+	check(child.Remove(canceled, path), "Remove", path)
+	check(child.Rename(canceled, path, MustPath("/other"), RenameOptions{}), "Rename", path)
+	check(child.CreateSymlink(canceled, path, NewLinkTarget("x"), SymlinkOptions{}), "CreateSymlink", path)
+	_, err = child.Readlink(canceled, path)
+	check(err, "Readlink", path)
+	check(child.Chmod(canceled, path, 0600), "Chmod", path)
+	owner := WithPrincipal(PrincipalID{"test", "user", "1"})
+	check(child.Chown(canceled, path, owner, OptionalPrincipal{}), "Chown", path)
+	check(child.SetModTime(canceled, path, time.Time{}), "SetModTime", path)
 }
 
 func FuzzMemoryWriteEnd(f *testing.F) {
@@ -1015,6 +1031,9 @@ func TestMemoryWriteGrowth(t *testing.T) {
 		if !ok || end != len(tc.want) || string(got) != tc.want {
 			t.Fatalf("capacity %d, start %d: got %q, %d, %t, want %q", tc.capacity, tc.start, got, end, ok, tc.want)
 		}
+		if end <= tc.capacity && &got[0] != &backing[0] {
+			t.Fatalf("write ending at %d did not reuse capacity %d", end, tc.capacity)
+		}
 		payload[0] = '!'
 		if string(got) != tc.want {
 			t.Fatal("write retained the caller's buffer")
@@ -1047,7 +1066,7 @@ func checkMemoryOverflowRefusal(t *testing.T, start int, data []byte) {
 	f.offset = start
 	n, err := h.Write(data)
 	var op *OpError
-	if !errors.As(err, &op) || op.Code != nil || op.Effect != EffectNone || n != 0 || f.offset != start || string(f.node.data) != "old" {
+	if !errors.As(err, &op) || op.Op != "Write" || op.Code != nil || op.Effect != EffectNone || n != 0 || f.offset != start || string(f.node.data) != "old" {
 		t.Fatal(n, err)
 	}
 	if err = h.Close(); err != nil {
@@ -1167,6 +1186,9 @@ func TestMemoryCancelBeforeResize(t *testing.T) {
 	if data, err := io.ReadAll(f); err != nil || string(data) != "old" {
 		t.Fatalf("after cancellation: %q, %v", data, err)
 	}
+	if err := f.Truncate(context.Background(), 0); err != nil || node.data != nil {
+		t.Fatalf("truncate to zero retained capacity %d, error %v", cap(node.data), err)
+	}
 }
 
 func TestMemoryCanceledEntryInsertion(t *testing.T) {
@@ -1182,5 +1204,72 @@ func TestMemoryCanceledEntryInsertion(t *testing.T) {
 	}
 	if _, err := v.Lstat(context.Background(), p); err != ErrNotExist {
 		t.Fatalf("after cancellation: %v", err)
+	}
+}
+
+func TestMemoryAppendCapacity(t *testing.T) {
+	// Exercise the bounded growth policy at and between powers of two.
+	for _, tc := range []struct{ prefix, extra, capacity int }{
+		{4096, 1, 8192},
+		{4096, 4096, 8192},
+		{8192, 1, 16384},
+		{1 << 19, 1 << 19, 1 << 20},
+	} {
+		data := bytes.Repeat([]byte{'a'}, tc.prefix)
+		data = data[:len(data):len(data)]
+		payload := bytes.Repeat([]byte{'b'}, tc.extra)
+		got, end, ok := writeMemory(data, payload, len(data))
+		if !ok || end != tc.prefix+tc.extra || len(got) != end || cap(got) != tc.capacity ||
+			!bytes.Equal(got[:tc.prefix], data) || !bytes.Equal(got[tc.prefix:], payload) {
+			t.Fatalf("append %+v: len=%d cap=%d end=%d ok=%t", tc, len(got), cap(got), end, ok)
+		}
+	}
+}
+
+func TestMemorySnapshotOrderRefresh(t *testing.T) {
+	v := NewMemory().(*memoryFS)
+	defer v.Close()
+	ctx := context.Background()
+	scan := func() []Entry {
+		t.Helper()
+		entries, err := v.directorySnapshot(ctx, Root())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	for i := range inlineSnapshotSize {
+		if err := v.Mkdir(ctx, MustPath("/d"+strconv.Itoa(i)), CreateSecurity{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries := scan(); len(entries) != inlineSnapshotSize || v.root.dir.order != nil {
+		t.Fatal("inline scan retained an order or missed entries")
+	}
+	a, b := MustPath("/a"), MustPath("/b")
+	if err := v.Mkdir(ctx, a, CreateSecurity{}); err != nil {
+		t.Fatal(err)
+	}
+	first := scan()
+	cache := v.root.dir.order
+	if cache == nil || len(cache.load()) != len(first) || first[0].Name.String() != "a" {
+		t.Fatal("large scan did not publish the sorted names")
+	}
+	if err := v.Chmod(ctx, a, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if entries := scan(); entries[0].Info.Mode.Perm() != 0500 || first[0].Info.Mode.Perm() != 0700 {
+		t.Fatal("cached order did not preserve independent metadata snapshots")
+	}
+	if err := v.Rename(ctx, a, b, RenameOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if v.root.dir.order != nil {
+		t.Fatal("rename retained the old order")
+	}
+	// Even an equal-length stale order must fall back to a fresh scan.
+	v.root.dir.order = cache
+	if entries := scan(); len(entries) != len(first) || entries[0].Name.String() != "b" || entries[0].Info.Mode.Perm() != 0500 {
+		t.Fatalf("scan after rename: %v", entries)
 	}
 }

@@ -18,6 +18,12 @@ func TestBootIDRetriesAfterReadFailure(t *testing.T) {
 	if id := cache.load(path); id != "" {
 		t.Fatalf("missing boot ID returned %q", id)
 	}
+	if err := os.WriteFile(path, []byte(" \t\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id := cache.load(path); id != "" {
+		t.Fatalf("blank boot ID returned %q", id)
+	}
 	if err := os.WriteFile(path, []byte("boot-id\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -253,9 +259,23 @@ func TestStatLocalAtOperandLimit(t *testing.T) {
 	}
 	defer fd.Close()
 	// An embedded NUL would give EINVAL if this operand reached x/sys.
-	name := strings.Repeat("\x00", syscall.PathMax)
-	info, err := statLocalAt(fd, name)
-	if err != syscall.ENAMETOOLONG || info != (Info{}) {
-		t.Fatalf("oversized stat operand returned %+v, %v", info, err)
+	for _, size := range []int{syscall.PathMax, syscall.PathMax + 1} {
+		info, err := statLocalAt(fd, strings.Repeat("\x00", size))
+		if err != syscall.ENAMETOOLONG || info != (Info{}) {
+			t.Fatalf("stat operand of length %d returned %+v, %v", size, info, err)
+		}
+	}
+}
+
+func TestLocalStatFallback(t *testing.T) {
+	for _, err := range []error{unix.EACCES, unix.EPERM, unix.ENOSYS} {
+		if !statUnavailable(err) {
+			t.Errorf("no legacy fallback for %v", err)
+		}
+	}
+	for _, err := range []error{nil, unix.ENOENT, unix.EBADF, unix.EIO} {
+		if statUnavailable(err) {
+			t.Errorf("unexpected legacy fallback for %v", err)
+		}
 	}
 }
