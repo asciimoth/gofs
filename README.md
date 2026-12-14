@@ -276,6 +276,37 @@ func lookupDiagnostic(path gofs.Path, err error) ([]byte, error) {
 }
 ```
 
+## Testing a backend
+
+Call [`gofs.RunConformance`](conformance.go) once per backend configuration.
+For example, a read-only image with known file sizes and coherent reads
+can register its fixture like this.
+
+```go
+func TestImage(t *testing.T) {
+    profile := gofs.ConformanceProfile{KnownSize: true, Coherent: true}
+    gofs.RunConformance(t, profile, openTestImage)
+}
+```
+
+Supply `openTestImage(t *testing.T) gofs.FS` in your tests. Each call returns
+a fresh view with exactly three root entries. The file `/file` contains
+`abcde`, the directory `/dir` contains only `inner` with contents `inside`,
+and `/empty` is an empty directory. Both files have no trailing newline.
+With `Symlinks`, also supply `/link` pointing to `dir` and `/dangling`
+pointing to `missing`. Prepare the tree outside the methods under test.
+The runner closes the view and its handles. Register any extra cleanup
+with the supplied subtest's `t.Cleanup`.
+
+The zero profile expects a read-only view that refuses coherent opens.
+Set `Writable` for creation and overwrite. Declare `Exclusive`, `Append`,
+`Truncate` and `Coherent` individually. The suite checks all 256 flag
+combinations on both vacant and occupied names, including the effects
+of refusals. Use disposable storage for writable tests.
+
+Run `just test -run Conformance` for the built-in fixtures. To isolate a
+case, try `just test -run 'TestMemoryConformance/independent-reads'`.
+
 ## Development
 
 | Command | Purpose |

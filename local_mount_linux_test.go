@@ -41,7 +41,7 @@ func TestOpenLocalMounts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(root, tc.name)
 			requireMountType(t, dir, tc.magic)
-			checkLocalStreamContracts(t, dir)
+			checkLocalConformance(t, dir)
 			checkLocalNestedCreate(t, dir)
 			checkLocalIndependentAppenders(t, dir)
 			// The append workload creates /file with the default mode 0666.

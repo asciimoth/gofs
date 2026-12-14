@@ -1025,64 +1025,22 @@ func TestMemoryExclusiveCreatePrecedesPermissions(t *testing.T) {
 	}
 }
 
-func TestMemoryExclusiveCreateAcrossViews(t *testing.T) {
-	ctx := context.Background()
-	parent := memoryFixture()
-	defer closeNamespaceHandle(t, parent)
-	child, err := parent.Sub(ctx, MustPath("/dir"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeNamespaceHandle(t, child)
-	views := [2]FS{parent, child}
-	paths := [2]Path{MustPath("/dir/new"), MustPath("/new")}
-	opts := OpenOptions{Create: true, Exclusive: true, Write: true}
-
-	const workers = 16
-	type result struct {
-		worker int
-		file   File
-		err    error
-	}
-	ready, start := make(chan struct{}), make(chan struct{})
-	results := make(chan result, workers)
-	for worker := range workers {
-		go func() {
-			view := worker % len(views)
-			ready <- struct{}{}
-			<-start
-			f, err := views[view].Open(ctx, paths[view], opts)
-			results <- result{worker, f, err}
-		}()
-	}
-	for range workers {
-		<-ready
-	}
-	close(start)
-
-	var successes int
-	for range workers {
-		r := <-results
-		if r.file != nil {
-			defer closeNamespaceHandle(t, r.file)
-		}
-		if r.err == nil && r.file != nil {
-			successes++
-			continue
-		}
-		code, effect := Classify(r.err)
-		if r.file != nil || !errors.Is(r.err, ErrExist) || code != ErrExist || effect != EffectNone {
-			t.Errorf("worker %d: Open = (%v, %v), want nil and ErrExist / EffectNone", r.worker, r.file, r.err)
+// ConformanceMemory is exported only in test builds. Populate the tree
+// directly, before handing a view to the public conformance runner.
+func ConformanceMemory(links bool) FS {
+	v := NewMemory().(*memoryFS)
+	children := make(map[Name]*memoryNode)
+	v.root.dir = &memoryDirectory{children: children}
+	children[MustName("file")] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("abcde")}
+	children[MustName("empty")] = fixtureDirectory()
+	dir := fixtureDirectory()
+	dir.dir.children[MustName("inner")] = &memoryNode{kind: KindFile, mode: 0600, data: []byte("inside")}
+	children[MustName("dir")] = dir
+	if links {
+		// The current core observes link kinds without reading their targets.
+		for _, name := range []string{"link", "dangling"} {
+			children[MustName(name)] = &memoryNode{kind: KindSymlink, mode: fs.ModeSymlink}
 		}
 	}
-	if successes != 1 {
-		t.Fatalf("exclusive reservations = %d, want 1", successes)
-	}
-	// No contender has written or closed the new file yet.
-	for i, view := range views {
-		info, err := view.Lstat(ctx, paths[i])
-		if err != nil || info.Kind != KindFile || !info.SizeKnown || info.Size != 0 {
-			t.Errorf("Lstat(%q) = (%+v, %v), want the reserved empty file", paths[i], info, err)
-		}
-	}
+	return v
 }

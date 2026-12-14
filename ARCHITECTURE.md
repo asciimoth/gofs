@@ -245,19 +245,49 @@ directory and fails for a replacement symlink.
 
 `just test-mounts` checks direct and nested creation under umask `0027` on
 ext4, XFS, Btrfs, tmpfs, ramfs and OverlayFS in a private mount namespace.
-The [shared tests](core_stream_test.go) exercise all 256 combinations of
+The [shared tests](conformance.go) exercise all 256 combinations of
 open flags on vacant and occupied names in memory and on a Linux host
 directory. They check the reported code and effect after a refusal and
 verify the original contents or vacancy.
 
-The stream cases also run on each mount fixture. They cover cursor
-independence, overwriting part of a file, truncation and regrowth, denied
-I/O, empty writes in append mode and concurrent append. A directory scan
-resumes after cancellation and parent close, checking raw names and file
-sizes across batches. A separate OverlayFS case forces the procfs fallback
-and writes a lower-layer file through the overlay.
+Each mount fixture runs the same suite. It covers cursor independence,
+overwriting part of a file, truncation and regrowth, denied I/O, empty
+writes in append mode and concurrent append. Directory cases check
+resumption after cancellation, parent close and raw names across batches.
+A separate OverlayFS case forces the procfs fallback and writes a
+lower-layer file through the overlay.
 Another case writes through a bind mount and observes the change through
 a hard link outside the view.
+
+### Backend conformance
+
+[`RunConformance`](conformance.go) accepts a Go test, a workload profile
+and a fresh-view factory. Its type parameter lets callers use `*testing.T`
+without adding a dependency on `testing` to applications. The suite uses
+only public filesystem interfaces. Each subtest owns one fixture and
+registers cleanup as it acquires handles. Early closes share the same
+cleanup action. A failed acquisition must return a genuine nil interface.
+
+The [memory fixture](memory_fixture_test.go) builds nodes directly and
+the [Linux fixture](native_linux_test.go) creates a private host tree.
+Both run the full profile. The [minimal implementation](conformance_minimal_test.go)
+uses memory storage, exposes only core methods and checks view policy
+before lookup. It also exercises unknown sizes, short batches and final
+bytes returned with EOF. The [registration example](README.md#testing-a-backend)
+describes the tree and the factory's cleanup responsibilities.
+
+[View cases](conformance_view.go) check literal traversal, validation,
+cancellation and handle lifetime. [Stream cases](conformance_stream.go)
+check open flags, I/O bounds, offsets, contents and refusal effects.
+[Write cases](conformance_write.go) exercise byte names, racing exclusive
+creates through two views and append ordering. Kernel-specific races and
+injected syscall faults stay in Linux tests. The runner itself is outside
+the Gobra proof set.
+
+`FuzzConformance` varies the profile and read chunk size.
+[`FuzzConformanceFaults`](conformance_test.go) exercises negative controls
+including shared offsets, impossible counts and late failures. Each
+control requires the diagnostic for the injected fault.
 
 ## Proposed macOS and Windows backends
 
@@ -529,8 +559,8 @@ The controls cover several kinds of mistakes.
 ## Planned v1 interfaces
 
 The [roadmap](docs/filesystem-abstraction-design.md#implementation-sequence)
-completes the [core interfaces](docs/filesystem-abstraction-design.md#core-interfaces)
-after the shared conformance suite. Memory and Linux will implement
+continues with the remaining [core methods](docs/filesystem-abstraction-design.md#core-interfaces).
+Memory and Linux will implement
 `FS.Mkdir`, `FS.Remove` and `FS.Rename` first. The same milestone adds
 `Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, plus
 `Size` and `Truncate` to `File`.

@@ -607,49 +607,36 @@ func checkLocalNestedCreate(t *testing.T, host string) {
 	}
 }
 
-func TestLocalExclusiveRace(t *testing.T) {
-	v := localView(t, t.TempDir())
-	defer localClose(t, v)
-	start := make(chan struct{})
-	results := make(chan error, 24)
-	for range cap(results) {
-		go func() {
-			<-start
-			f, err := v.Open(ctx, filePath, gofs.OpenOptions{Write: true, Create: true, Exclusive: true})
-			if err == nil {
-				err = f.Close()
-			}
-			results <- err
-		}()
-	}
-	close(start)
-	var won int
-	for range cap(results) {
-		if err := <-results; err == nil {
-			won++
-		} else {
-			requireLocalError(t, err, gofs.ErrExist)
-		}
-	}
-	if won != 1 {
-		t.Fatalf("exclusive create succeeded %d times", won)
-	}
+func TestLocalConformance(t *testing.T) {
+	checkLocalConformance(t, t.TempDir())
 }
 
-func TestLocalOpenFlags(t *testing.T) {
-	checkOpenFlags(t, func(t *testing.T) gofs.FS { return localView(t, t.TempDir()) })
-}
-
-func TestLocalStreamContracts(t *testing.T) {
-	checkLocalStreamContracts(t, t.TempDir())
-}
-
-func checkLocalStreamContracts(t *testing.T, host string) {
+func checkLocalConformance(t *testing.T, host string) {
 	t.Helper()
-	checkStreamContracts(t, func(t *testing.T, name string) gofs.FS {
-		dir := filepath.Join(host, name)
-		if err := os.Mkdir(dir, 0700); err != nil {
+	gofs.RunConformance(t, fullProfile, func(t *testing.T) gofs.FS {
+		dir, err := os.MkdirTemp(host, "fixture-")
+		if err != nil {
 			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Error(err)
+			}
+		})
+		for _, name := range []string{"dir", "empty"} {
+			if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, data := range map[string]string{"file": "abcde", "dir/inner": "inside"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, target := range map[string]string{"link": "dir", "dangling": "missing"} {
+			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return localView(t, dir)
 	})

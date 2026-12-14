@@ -16,10 +16,6 @@ import (
 	"github.com/asciimoth/gofs"
 )
 
-func TestMemoryStreamContracts(t *testing.T) {
-	checkStreamContracts(t, func(*testing.T, string) gofs.FS { return gofs.NewMemory() })
-}
-
 func TestMemoryIndependentTrees(t *testing.T) {
 	first, second := gofs.NewMemory(), gofs.NewMemory()
 	ownHandle(t, first)
@@ -707,10 +703,6 @@ func TestMemoryCombinedOpenPermissions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMemoryOpenFlags(t *testing.T) {
-	checkOpenFlags(t, func(*testing.T) gofs.FS { return gofs.NewMemory() })
 }
 
 func TestMemoryInvalidPolicyPreservesFile(t *testing.T) {
