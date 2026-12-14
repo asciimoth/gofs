@@ -7,9 +7,10 @@ requires acc(b) && len(s) <= b.remaining
 ensures acc(b) && b.remaining == old(b.remaining) - len(s) && b.text == (old(b.text) == "" ? s : old(b.text) + s)
 func (b *Builder) WriteString(s string) (int, error)
 
-// Join and Child use WriteByte only for the path separator.
-requires acc(b) && c == '/' && 1 <= b.remaining
-ensures acc(b) && b.remaining == old(b.remaining) - 1 && b.text == (old(b.text) == "" ? "/" : old(b.text) + "/")
+// Decoding needs the byte count. Join and Child also need the slash spelling.
+requires acc(b) && 1 <= b.remaining
+ensures acc(b) && b.remaining == old(b.remaining) - 1 && len(b.text) == len(old(b.text)) + 1
+ensures c == '/' ==> b.text == (old(b.text) == "" ? "/" : old(b.text) + "/")
 func (b *Builder) WriteByte(c byte) error
 
 requires acc(b) && b.remaining == 0

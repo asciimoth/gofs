@@ -69,6 +69,25 @@ func TestTextValidation(t *testing.T) {
 	}
 }
 
+func TestNilTextReceivers(t *testing.T) {
+	var n *gofs.Name
+	var p *gofs.Path
+	for _, tc := range []struct {
+		decode func([]byte) error
+		input  string
+		want   error
+	}{
+		{n.UnmarshalText, "a", gofs.ErrInvalidName},
+		{n.UnmarshalJSON, `"a"`, gofs.ErrInvalidName},
+		{p.UnmarshalText, "/a", gofs.ErrInvalidPath},
+		{p.UnmarshalJSON, `"/a"`, gofs.ErrInvalidPath},
+	} {
+		if err := tc.decode([]byte(tc.input)); !errors.Is(err, tc.want) {
+			t.Errorf("nil receiver decoding %q returned %v, want %v", tc.input, err, tc.want)
+		}
+	}
+}
+
 func TestJSONNameAndPath(t *testing.T) {
 	p, n := gofs.MustPath("/previous"), gofs.MustName("previous")
 	for _, raw := range []string{`null`, `""`, `{}`, `[]`, `false`, `123`, `"%FF%2F"`, `"%ff"`} {
@@ -235,7 +254,10 @@ func FuzzTextDecoding(f *testing.F) {
 // Compare the direct JSON method, including malformed input that json.Unmarshal
 // would reject before dispatch, with the standard JSON string decoder.
 func FuzzJSONTextDecoding(f *testing.F) {
-	for _, raw := range []string{`""`, `null`, `"/x%FF"`, `"a""b"`, `"a\b"`, ` "\u002f%FF" `, `"%2F"`, "\"a\x00b\""} {
+	for _, raw := range []string{
+		"", `"`, `""`, `null`, `"/x%FF"`, `"a""b"`, `"a\b"`, ` "\u002f%FF" `, `"%2F"`, "\"a\x00b\"",
+		`"%FF%"`, `"/%FF%0"`, `"\u0025FF"`, `"/%GG"`, "\"a\\t\xff\"",
+	} {
 		f.Add(raw)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -245,6 +267,9 @@ func FuzzJSONTextDecoding(f *testing.F) {
 		got := gofs.NewLinkTarget("keep")
 		data := []byte(raw)
 		err := got.UnmarshalJSON(data)
+		n, p := gofs.MustName("keep"), gofs.MustPath("/keep")
+		nameErr := n.UnmarshalJSON(data)
+		pathErr := p.UnmarshalJSON(data)
 		clear(data)
 		if valid {
 			if err != nil || got != want {
@@ -252,6 +277,20 @@ func FuzzJSONTextDecoding(f *testing.F) {
 			}
 		} else if !errors.Is(err, gofs.ErrInvalidLink) || got.String() != "keep" {
 			t.Fatalf("invalid JSON target %q decoded as %q, %v", raw, got, err)
+		}
+		if name, err := gofs.ParseName(want.String()); valid && err == nil {
+			if nameErr != nil || n != name {
+				t.Fatalf("JSON %q decoded as %q, %v, want %q", raw, n, nameErr, name)
+			}
+		} else if !errors.Is(nameErr, gofs.ErrInvalidName) || n.String() != "keep" {
+			t.Fatalf("invalid JSON name %q decoded as %q, %v", raw, n, nameErr)
+		}
+		if path, err := gofs.ParsePath(want.String()); valid && err == nil {
+			if pathErr != nil || p != path {
+				t.Fatalf("JSON %q decoded as %q, %v, want %q", raw, p, pathErr, path)
+			}
+		} else if !errors.Is(pathErr, gofs.ErrInvalidPath) || p.String() != "/keep" {
+			t.Fatalf("invalid JSON path %q decoded as %q, %v", raw, p, pathErr)
 		}
 	})
 }

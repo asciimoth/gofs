@@ -368,6 +368,16 @@ stubs. Go tests and race tests exercise these paths.
 
 ### Paths and allocation limits
 
+The source proofs cover the public constructors and methods of `Name` and
+`Path`. The parsers accept arbitrary byte strings as input. Only `MustName`
+and `MustPath` require a spelling accepted by the corresponding parser.
+Their explicit panics are unreachable under those preconditions. The
+[proof clients](verification/client.gobra) use successful parses to establish
+them. The length bounds on input strings and slices are Go's `int` limit.
+Value methods accept zero values. Decoding borrows the input for reading
+and needs exclusive access to a non-nil destination. A nil destination
+returns the corresponding invalid-value error.
+
 The runtime's maximum single allocation can be smaller than the largest
 positive `int`. Reusing a name many times in `Path.Join` can exceed that
 allocation limit while the input occupies little memory. After checking the
@@ -415,8 +425,22 @@ struct field prevents direct conversion to `Path` or `Name` and the struct
 representation enables text encoding of JSON map keys. JSON strings without
 backslashes can go straight to the ASCII decoder because the canonical
 alphabet excludes literal quotes and control bytes. JSON escapes still go
-through `encoding/json`. All three values reject JSON `null`. Go tests and
-fuzzing cover this codec boundary.
+through `encoding/json`. All three values reject JSON `null`.
+
+Gobra checks the output indices and slice permissions in `marshalASCII`.
+For decoding, the [text model](verification/text.gobra) counts one output
+byte per literal or complete escape. A truncated escape makes the modeled
+count exceed the input length. The sizing pass establishes the exact count
+on success, so the second pass can read both hex digits and fill the
+reservation exactly. Gobra also checks JSON slicing, the grammar of a
+successful `Name` or `Path` update and preservation of the receiver on error.
+
+The proof assumes the library byte search and the contracts of the
+[text adapters](path_text_adapter.go) for copying, allocation and JSON
+unquoting. The JSON decoder can expand invalid UTF-8 in its temporary buffer
+before the ASCII check runs. The adapters convert recoverable allocation
+failures into a failed decode or encode. Go tests and fuzzing check exact
+byte spellings, JSON semantics and independence from mutable input.
 
 ### Negative controls
 
@@ -431,7 +455,8 @@ The controls cover several kinds of mistakes.
 
 - **Paths** — swapping a name with its separator while preserving the total
   length, refusing an exact fit, or discarding a rendering or suffix
-  allocation error.
+  allocation error. Codec controls overrun an output slice, treat a lone
+  quote as a JSON string, dereference a nil name or clear a path on error.
 - **Memory** — corrupting a payload or the tail of a read buffer, storing
   an empty slice after a successful write, leaving a nonzero gap after
   truncation, or mishandling the cursor on a read or refused write.

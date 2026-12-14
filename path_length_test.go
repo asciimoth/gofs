@@ -51,6 +51,15 @@ func TestUnrepresentableComponentSlice(t *testing.T) {
 	}
 }
 
+func TestUnrepresentableTextSlice(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("MaxInt bytes can be allocatable on 32-bit targets")
+	}
+	if text, ok := allocateText(math.MaxInt); ok || text != nil {
+		t.Fatalf("allocateText(MaxInt) returned %d bytes, %v", len(text), ok)
+	}
+}
+
 func TestEncodingLimit(t *testing.T) {
 	for _, test := range []struct {
 		raw              string

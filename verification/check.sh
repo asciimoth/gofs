@@ -231,6 +231,20 @@ sed 's/if width > limit-size/if width >= limit-size/' path_encoding.go > "$scrat
 ascii_line=$(line_of "$scratch/size/path_encoding.go" 'if width >= limit-size')
 ascii_bound=$(line_of path_encoding.go 'ensures ok == (asciiSuffixLen')
 
+# Check the last output byte, a lone JSON quote, a nil name receiver,
+# and preservation of an existing path on a decoding failure.
+sed 's/text\[j\] = s\[i\]/text[j+1] = s[i]/
+     s/len(data) >= 2/len(data) >= 1/
+     s/if n == nil || !ok/if !ok/
+     /^func (p \*Path) setDecoded(/,/^}/ { /return ErrInvalidPath/i\
+        if p != nil { *p = Path{} }
+     }' path_text.go > "$scratch/path_text.go"
+text_write_line=$(line_of "$scratch/path_text.go" 'text[j+1] = s[i]')
+json_slice_line=$(line_of "$scratch/path_text.go" 'inner := data')
+nil_name_line=$(line_of "$scratch/path_text.go" '*n = Name{raw}')
+reset_line=$(line_of "$scratch/path_text.go" 'if p != nil { *p = Path{} }')
+reset_bound=$(line_of path_text.go 'ensures err != nil && p != nil ==> *p == old(*p)')
+
 # Metadata selection also needs one byte for the syscall's terminating NUL.
 sed 's/len(name) >= syscall.PathMax/len(name) > syscall.PathMax/' \
     local_metadata_linux.go > "$scratch/local_metadata_linux.go"
@@ -287,6 +301,7 @@ verify_sources() {
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
     gobra "$@" memory_data.go path_join.go path_encoding.go path.go op_error.go \
+        path_text.go verification/text.gobra \
         core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
         local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
         native_linux.go local_constructor_linux.go local_view_linux.go local_handles_linux.go \
@@ -332,8 +347,13 @@ EOF
 
     set -- "$@" memory_data.go path_encoding.go
     check_variants "$@" core.go verification/memory.gobra \
+        verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
         "$scratch/gap/memory_range.go@$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
         "$scratch/fields/op_error.go@$field_line" "$scratch/entry/memory_dir.go@$entry_line" <<EOF
+path_text.go:$text_write_line:Assignment might fail
+path_text.go:$json_slice_line:Precondition of call might not hold
+path_text.go:$nil_name_line:Assignment might fail
+path_text.go:$reset_bound:Postcondition might not hold
 memory_range.go:$gap_bound:Loop invariant might not be preserved
 path_join.go:$spelling_bound:Loop invariant might not be preserved
 op_error.go:$field_line:Assignment might fail

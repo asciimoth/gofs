@@ -1,0 +1,4 @@
+package bytes
+
+preserves acc(data, 1/2)
+func IndexByte(data []byte, c byte) int

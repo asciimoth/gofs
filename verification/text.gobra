@@ -1,0 +1,40 @@
+package gofs
+
+ghost
+requires 0 <= i && i < len(text)
+ensures width == 1 || width == 3
+decreases
+pure func tokenWidth(text seq[byte], i integer) (width integer) {
+    return text[i] == '%' ? 3 : 1
+}
+
+// Each complete token consumes one output byte. Stepping past the end
+// costs more than the entire input, ruling out truncated escapes.
+ghost
+requires 0 <= i && i <= len(text)+2
+ensures n >= 0
+ensures i >= len(text) ==> n == (i == len(text) ? 0 : i)
+decreases len(text)+2-i
+pure func decodedSuffixLen(text seq[byte], i integer) (n integer) {
+    return i >= len(text) ? (i == len(text) ? 0 : i) :
+        1 + decodedSuffixLen(text, i+tokenWidth(text, i))
+}
+
+requires size >= 0
+ensures ok ==> len(text) == size && acc(text)
+ensures !ok ==> text == nil
+func allocateText(size int) (text []byte, ok bool)
+
+preserves acc(text, 1/2)
+ensures ok ==> len(raw) == len(text)
+ensures !ok ==> raw == ""
+func copyText(text []byte) (raw string, ok bool)
+
+preserves acc(data, 1/2)
+ensures ok ==> len(text) <= maxPathLen && acc(text)
+ensures !ok ==> text == nil
+func unquoteJSONText(data []byte) (text []byte, ok bool)
+
+requires len(text) == len(s)
+preserves acc(text)
+func copyString(text []byte, s string)
