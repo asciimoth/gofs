@@ -177,6 +177,32 @@
             export Z3_EXE=${pkgs.z3}/bin/z3
             exec ${pkgs.jdk21_headless}/bin/java -Xss128m -cp ${gobraJar} viper.gobra.GobraRunner "$@"
           '';
+          # Includes build-tag filtering and score fixes since v0.3.0.
+          gomu = pkgs.buildGoModule rec {
+            pname = "gomu";
+            version = "0.3.0-unstable-2026-11-11";
+            src = pkgs.fetchFromGitHub {
+              owner = "sivchari";
+              repo = "gomu";
+              rev = "15c32f98ab6fe873e34471a5e2165d3343106eed";
+              hash = "sha256-R0abXuvQBpykPoZ4it+sSQ+fBEvZl3a5xieNxKav06c=";
+            };
+            vendorHash = "sha256-Xbkzx6Yvs6R3N/XRD/MGxDfwkHGYNylfDH9Kdk8Ib/g=";
+            subPackages = [ "cmd/gomu" ];
+            ldflags = [
+              "-X main.version=${version}"
+              "-X main.commit=${src.rev}"
+            ];
+            # For a single file, run go list in its containing package.
+            postPatch = ''
+              substituteInPlace internal/analysis/buildcontext.go \
+                --replace-fail 'cfg := &packages.Config{' \
+                'if info, err := os.Stat(absDir); err == nil && !info.IsDir() {
+                    absDir = filepath.Dir(absDir)
+                }
+                cfg := &packages.Config{'
+            '';
+          };
           shellFor =
             go:
             pkgs.mkShell (
@@ -190,6 +216,7 @@
                   pkgs.xfsprogs
                   pkgs.gopls
                   gobra
+                  gomu
                   pkgs.govulncheck
                   pkgs.just
                 ]

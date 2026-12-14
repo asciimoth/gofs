@@ -411,6 +411,7 @@ planned for [milestone 10](docs/filesystem-abstraction-design.md#extension-batch
 | `just test-min` | Run the tests with Go 1.22 |
 | `just test-mounts` | Test `OpenLocal` on fresh mounts using sudo |
 | `just fuzz` | Fuzz each Go target for 5 seconds. Try `just fuzz 30s` |
+| `just mutate memory_dir.go` | Run mutation tests for one file |
 | `just check` | Run hooks, race tests, fuzzing, Gobra, and `govulncheck` |
 | `just verify` | Check value, memory and Linux proofs and negative controls |
 | `just govulncheck` | Scan Go packages using the Go vulnerability database |
@@ -423,3 +424,18 @@ planned for [milestone 10](docs/filesystem-abstraction-design.md#extension-batch
 The mount tests require Linux loop devices, OverlayFS, ramfs, tmpfs and the
 ext4, XFS and Btrfs formatting tools. The Nix development shell supplies
 the formatters.
+
+### Mutation testing
+
+The Nix shell provides [gomu](https://github.com/sivchari/gomu) with a
+patch for single-file targets. Run `nix develop`, then try
+`just mutate memory_dir.go --dry-run` to preview the mutations. Use
+`just mutate . --dry-run` to estimate the size of a full run.
+
+`just mutate memory_dir.go` checks the original suite first, then runs the
+package tests for each mutation. Each run tests the selected source again,
+even if only the tests changed. Review the surviving changes in
+`mutation-report.txt` before the next run overwrites it. Some changes
+preserve behavior, such as replacing `len(entries) == 0` with
+`len(entries) <= 0`. Gomu counts timeouts as detections. Use
+`--output=json` for individual outcomes in `mutation-report.json`.

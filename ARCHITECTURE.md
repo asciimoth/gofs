@@ -380,6 +380,12 @@ injected fault. [Linux fuzz tests](core_mutation_linux_test.go) also run
 core cases on moved subviews and compare mutation sequences against
 memory after each step.
 
+[`just mutate`](README.md#mutation-testing) uses gomu to run the package
+tests against one source change at a time through Go build overlays.
+The directory checks exercise a canceled read immediately after draining
+the cursor. An intervening read with a live context could set the EOF flag
+and hide a backend that forgot to record exhaustion during collection.
+
 ## Proposed macOS and Windows backends
 
 On Windows, `OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})`

@@ -19,6 +19,12 @@ coverage.*
 *.coverprofile
 profile.cov
 
+# gomu history and reports
+/.gomu_history.json
+/mutation-report.txt
+/mutation-report.json
+/mutation-report.html
+
 # Gobra verifier log
 /logger.log
 

@@ -34,6 +34,12 @@ coverage:
     go test -coverprofile=coverage.out ./...
     go tool cover -func=coverage.out
 
+# Test mutations in a Go file or directory. Pass --dry-run to preview.
+[positional-arguments]
+mutate path *args:
+    go test -count=1 ./...
+    gomu run --incremental=false --output=text --timeout=15 "$@" -- -count=1 -failfast -timeout=20s
+
 # Scan all packages for known Go vulnerabilities.
 govulncheck:
     govulncheck ./...

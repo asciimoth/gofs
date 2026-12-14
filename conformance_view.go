@@ -33,6 +33,7 @@ func (c *conformance) invalid() {
 	}
 	for _, opts := range []OpenOptions{
 		{Append: true}, {Truncate: true}, {Exclusive: true},
+		{Security: CreateSecurity{Access: OwnerOnly}},
 		{Security: CreateSecurity{Perm: WithMode(0)}},
 		{Write: true, Create: true, Truncate: true, Security: CreateSecurity{Perm: WithMode(01000)}},
 		{Create: true, Security: CreateSecurity{Owner: WithPrincipal(PrincipalID{})}},
@@ -172,6 +173,8 @@ func (c *conformance) directory() {
 		if i != 0 { // First cursor closes early.
 			c.dirError(d, c.canceled(), 0, context.Canceled)
 			rest := c.drain(d, limit, 4)
+			// A successful drain must record EOF before another read can mask it.
+			c.dirError(d, c.canceled(), 1, io.EOF)
 			c.exhausted(d)
 			c.listing(append(rest, saved))
 		}
