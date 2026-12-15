@@ -94,12 +94,13 @@ func (w *winWalk) finishRemoval(s winSlot, prior, closeErr error) error {
 // These comparisons are internal to one bound drive and use overlapping
 // handles. They do not establish a portable volume identity.
 func winSameFile(a, b windows.Handle) (bool, error) {
-	var x, y [24]byte // FILE_ID_INFO: volume serial and the full 128-bit ID
-	if err := windows.GetFileInformationByHandleEx(a, windows.FileIdInfo, &x[0], uint32(len(x))); err != nil {
-		return false, winHandleError("FileIdInfo", err, false)
+	x, err := winFileID(a)
+	if err != nil {
+		return false, err
 	}
-	if err := windows.GetFileInformationByHandleEx(b, windows.FileIdInfo, &y[0], uint32(len(y))); err != nil {
-		return false, winHandleError("FileIdInfo", err, false)
+	y, err := winFileID(b)
+	if err != nil {
+		return false, err
 	}
 	return x == y, nil
 }
@@ -208,7 +209,7 @@ func (w *winWalk) directoryCollision(h windows.Handle) error {
 		return err
 	}
 	w.hold(list)
-	buf := make([]byte, winDirBufferSize)
+	buf := winAlignedBuffer(winDirBufferSize)
 	for {
 		if err = w.check(); err != nil {
 			return err

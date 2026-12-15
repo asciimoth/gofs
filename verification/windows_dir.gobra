@@ -19,6 +19,11 @@ func winMissingLeaf(err error) bool
 func winLookupFailure(op string, path, component Path, err error) error
 func winCloseError(op string, p Path, prior, closeErr error, applied bool) error
 
+// Native allocation hides any alignment padding from the cursor.
+requires size == winDirBufferSize
+ensures acc(buf) && len(buf) == size && cap(buf) == size
+func winAlignedBuffer(size int) (buf []byte)
+
 // The syscall may return any count, including on success. The Go wrapper
 // must establish the prefix relationship used by the cursor.
 requires h != 0 && len(buf) == winDirBufferSize

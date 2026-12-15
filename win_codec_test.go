@@ -9,7 +9,35 @@ import (
 	"testing"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
+
+func TestWindowsAlignedBuffer(t *testing.T) {
+	check := func(buf []byte, size int) {
+		t.Helper()
+		if len(buf) != size || cap(buf) != size || uintptr(unsafe.Pointer(&buf[0]))%8 != 0 {
+			t.Fatalf("requested %d bytes, got length %d, capacity %d, address %p", size, len(buf), cap(buf), buf)
+		}
+	}
+	// Exercise all eight starting addresses even when the allocator
+	// already aligns every allocation. Leave extra capacity after the slice.
+	var storage [24 + 16]byte
+	for offset := 0; offset < 8; offset++ {
+		check(winAlign(storage[offset:offset+24+7]), 24)
+	}
+	for _, size := range []int{18, 26, 32, 34, 534, winDirBufferSize} {
+		check(winAlignedBuffer(size), size)
+	}
+}
+
+func TestWindowsLargeInteger(t *testing.T) {
+	for _, value := range []int64{-1, 0, 1<<32 + 3, math.MaxInt64} {
+		buf := winLargeInteger(value)
+		if len(buf) != 8 || uintptr(unsafe.Pointer(&buf[0]))%8 != 0 || int64(binary.LittleEndian.Uint64(buf)) != value {
+			t.Fatalf("LARGE_INTEGER(%d) = %x at %p", value, buf, buf)
+		}
+	}
+}
 
 func TestWindowsHostRoot(t *testing.T) {
 	for _, tc := range []struct {

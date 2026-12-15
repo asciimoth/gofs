@@ -812,6 +812,31 @@ func FuzzWindowsModTime(f *testing.F) {
 	})
 }
 
+func TestWindowsFileID(t *testing.T) {
+	host := t.TempDir()
+	view, err := OpenLocal(host, LocalOptions{})
+	checkWin(t, err, nil)
+	defer view.Close()
+	root := view.(*winView).root.h
+	dup, err := winDup(root)
+	checkWin(t, err, nil)
+	defer windows.CloseHandle(dup)
+
+	file, err := os.CreateTemp(host, "child")
+	checkWin(t, err, nil)
+	defer file.Close()
+	same, err := winSameFile(root, dup)
+	checkWin(t, err, nil)
+	if !same {
+		t.Fatal("duplicate handle has a different file ID")
+	}
+	same, err = winSameFile(root, windows.Handle(file.Fd()))
+	checkWin(t, err, nil)
+	if same {
+		t.Fatal("directory and its child have the same file ID")
+	}
+}
+
 func TestWindowsInvalidHandle(t *testing.T) {
 	ctx := context.Background()
 	p := MustPath("/file")

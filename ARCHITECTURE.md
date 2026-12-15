@@ -624,12 +624,20 @@ and checks each write. The [conversion adapter](win_codec_adapter.go)
 assumes that UTF-16 encoding produces at most one unit per UTF-8 byte.
 Tests check the actual Unicode spellings and the native record layout.
 
+The [Windows adapter](native_windows.go) aligns [native buffers](win_buffer.go)
+on 8-byte boundaries for file identity queries, directory scans, renames,
+resizes and append offsets. Alignment padding stays outside the slice
+passed to Windows.
+
 The [directory query](local_query_windows.go) accepts an arbitrary native
 count and must return a nonempty prefix on success. The [cursor proof](local_cursor_windows.go)
 tracks the unread part of that buffer across calls, checks each entry
 write and verifies the public `Dir` batch and close contracts. It starts
 with a [cursor state](verification/windows_dir.gobra) supplied by acquisition.
-Native inspection, status translation and the actual syscall are assumptions.
+The proof assumes the allocator returns a slice with the requested length
+and capacity. [Buffer tests](win_codec_test.go) check those bounds and all
+eight possible starting offsets on both integer widths. Native inspection,
+status translation and the actual syscall are assumptions.
 
 Gobra checks all five [Windows file methods](local_stream_windows.go) for
 access direction, lifetime, buffer permissions and result bounds. The

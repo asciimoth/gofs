@@ -40,7 +40,7 @@ func (d *winDir) next() (Entry, error) {
 	// @ unfold winRecords(d.buf, d.pending)
 	if len(d.pending) == 0 {
 		if len(d.buf) == 0 {
-			d.buf = make([]byte, winDirBufferSize)
+			d.buf = winAlignedBuffer(winDirBufferSize)
 		}
 		buf, err := winQueryDir(d.h, d.buf)
 		if err != nil {

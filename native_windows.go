@@ -58,6 +58,17 @@ func winDup(h windows.Handle) (windows.Handle, error) {
 	return dup, winHandleError("DuplicateHandle", err, false)
 }
 
+// FILE_ID_INFO consists of the volume serial number and the full file ID.
+// Only equality matters, so compare the bytes without decoding either field.
+const winFileIDSize = 8 + 16
+
+func winFileID(h windows.Handle) ([winFileIDSize]byte, error) {
+	var storage [winFileIDSize + winAlignMask]byte
+	buf := winAlign(storage[:])
+	err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, &buf[0], uint32(len(buf)))
+	return [winFileIDSize]byte(buf), winHandleError("FileIdInfo", err, false)
+}
+
 func winType(h windows.Handle) (Kind, error) {
 	t, err := windows.GetFileType(h)
 	if err != nil {
@@ -244,7 +255,8 @@ func winSize(stat windows.ByHandleFileInformation) int64 {
 }
 
 func winResize(h windows.Handle, size int64) error {
-	err := windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&size)), 8, windows.FileEndOfFileInformation)
+	buf := winLargeInteger(size)
+	err := windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, &buf[0], uint32(len(buf)), windows.FileEndOfFileInformation)
 	return winHandleError("FileEndOfFileInformation", err, true)
 }
 
@@ -286,7 +298,7 @@ func winRename(h windows.Handle, dest winSlot, replace bool) error {
 		Name   [1]uint16
 	}
 	n := len(wide) - 1
-	buf := make([]byte, int(unsafe.Sizeof(renameInfo{}))+2*n)
+	buf := winAlignedBuffer(int(unsafe.Sizeof(renameInfo{})) + 2*n)
 	info := (*renameInfo)(unsafe.Pointer(&buf[0]))
 	info.Parent = dest.h
 	info.Length = uint32(2 * n)
@@ -371,10 +383,10 @@ func winWrite(h windows.Handle, p []byte, appendMode bool) (uint64, error) {
 	}
 	// FILE_WRITE_TO_END_OF_FILE places this write at EOF and advances
 	// the synchronous handle's own position, even on a resizable handle.
-	offset := int64(-1)
+	offset := winLargeInteger(-1)
 	var status windows.IO_STATUS_BLOCK
 	r, _, _ := ntWriteFile.Call(uintptr(h), 0, 0, 0, uintptr(unsafe.Pointer(&status)),
-		uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)), uintptr(unsafe.Pointer(&offset)), 0)
+		uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)), uintptr(unsafe.Pointer(&offset[0])), 0)
 	if r != 0 {
 		return 0, winHandleError("NtWriteFile", windows.NTStatus(r), true)
 	}
