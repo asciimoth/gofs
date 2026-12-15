@@ -1,3 +1,4 @@
 package io
 var EOF error
 var ErrShortWrite error
+var ErrUnexpectedEOF error

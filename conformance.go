@@ -12,8 +12,9 @@ import (
 // ConformanceProfile describes the workload supplied to [RunConformance].
 // The zero profile is read-only. All profiles support ordinary reads,
 // RegularOnly, directory scans and independent subviews. Writable requires
-// creation, overwrite and read/write access. On a writable view, an unclaimed
-// open guarantee must give ErrNotSupported without changing the file or slot.
+// creation, overwrite and read/write access. Root rules take precedence over
+// open guarantees. Elsewhere on a writable view an unclaimed guarantee must
+// give ErrNotSupported without changing the file or slot.
 // On a read-only view, Write and Create must give ErrPermission first.
 type ConformanceProfile struct {
 	Writable  bool
@@ -29,13 +30,24 @@ type ConformanceProfile struct {
 	// Resize covers File.Truncate, independently of open-time Truncate.
 	Size, Resize bool
 	// Unclaimed mutations on a writable view must give ErrNotSupported.
-	// Mkdir includes OwnerOnly and explicit permission bits. Rename
+	// By default Mkdir includes OwnerOnly and explicit permission bits. Rename
 	// includes both vacancy and replacement policies.
 	Mkdir, Remove, Rename, CreateSymlink bool
 	Chmod, SetModTime                    bool
 	LinkChmod                            bool // Chmod also changes a link's own permissions.
 	LinkSetModTime                       bool // SetModTime also changes a link's own timestamp.
 	Chown                                bool // Allow reapplying reported owner and group together or separately.
+
+	// These limitations require specific refusals with unchanged state.
+	NoOwnerOnly, NoExplicitMode bool // Creation cannot enforce the policy.
+	NoOpenRemove                bool // An open writer blocks removal until close.
+	NoDirectoryReplace          bool // Cannot replace an existing empty directory.
+	RelativeLinksOnly           bool // Absolute creation targets give ErrInvalidLink.
+	SymlinkPermissionDenied     bool // The fixture lacks native creation privilege.
+
+	// NoOpenReplace requires the Git scenario's open reader to block
+	// replacement without changing either name. Closing it permits retry.
+	NoOpenReplace bool
 
 	// Scenarios adds application workloads to the core cases.
 	Scenarios ConformanceScenarios

@@ -44,7 +44,7 @@ mutate path *args:
 govulncheck:
     govulncheck ./...
 
-# Verify value, memory and Linux contracts and reject the negative controls.
+# Verify value, memory, Linux and Windows contracts and reject the negative controls.
 verify:
     sh verification/check.sh
 

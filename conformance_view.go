@@ -72,6 +72,16 @@ func (c *conformance) lookup() {
 	c.rejected(c.ctx, MustPath("/missing/child"), ErrNotExist)
 	c.rejected(c.ctx, MustPath("/file/child"), ErrNotDir)
 	c.checkSlot("/", KindDirectory, ErrIsDir)
+	// The root is already known to be a directory, even on a backend
+	// that cannot grant coherent streams or reserve a vacant name.
+	f, err := c.root.Open(c.ctx, Root(), OpenOptions{Coherent: true})
+	c.acquire("coherent open at root", f, err, ErrIsDir)
+	f, err = c.root.Open(c.ctx, Root(), OpenOptions{Create: true, Exclusive: true, Coherent: true})
+	want := ErrExist
+	if !c.profile.Writable {
+		want = ErrPermission
+	}
+	c.acquire("exclusive coherent create at root", f, err, want)
 	c.checkSlot("/dir", KindDirectory, ErrIsDir)
 	c.createRefusal("/missing/child", ErrNotExist, ErrNotExist)
 	c.createRefusal("/file/child", ErrNotDir, ErrNotDir)

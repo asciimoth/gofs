@@ -4,3 +4,6 @@ extend-exclude = ["flake.lock", "coverage.out"]
 [default.extend-words]
 gofs = "gofs"
 gost = "gost"
+
+[default.extend-identifiers]
+ERROR_FILENAME_EXCED_RANGE = "ERROR_FILENAME_EXCED_RANGE"

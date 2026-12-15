@@ -20,6 +20,13 @@ line_of() {
     ' "$1"
 }
 
+# Select all functions and methods in a Go file for a platform-specific
+# run without repeating proofs of the shared dependencies.
+go_bodies() {
+    awk '/^func / { lines = lines sep NR; sep = "," }
+         END { if (!lines) exit 1; print FILENAME "@" lines }' "$1"
+}
+
 # Require a completed verification even if a wrapper returns success
 # without running Gobra or writes only a partial log.
 check_proofs() {
@@ -104,6 +111,35 @@ if cmp -s grammar.go "$scratch/grammar.go"; then
     exit 1
 fi
 bounds_line=$(line_of grammar.go 'if s[i-1] == 0')
+
+# A corrupted next offset must never point into the current name.
+# Unused capacity cannot count as bytes returned by the OS. Give the
+# mutant Go's int bound on capacity so it fails on the accepted count.
+sed 's/next < end || //
+     /requires 0 <= count/s/len(buf)/cap(buf)/
+     s/count > uint64(len(buf))/count > uint64(cap(buf))/' win_bounds.go > "$scratch/win_bounds.go"
+record_bound=$(line_of win_bounds.go 'ensures ok ==> 64 < end')
+query_bound=$(line_of win_bounds.go 'ensures ok == (0 < count')
+
+# Exercise the actual native consumers. Dropping the surrogate guard can
+# read a second word past the end. A short link header cannot hold flags.
+sed 's/len(data)-i < 2/len(data)-i < 0/
+     s/len(data) < 20 ||/len(data) < 19 ||/
+     s/len(data) < 64 ||/len(data) < 63 ||/
+     s/20+2\*i:/20+n+2*i+1:/' win_codec.go > "$scratch/win_codec.go"
+win_surrogate=$(line_of win_codec.go 'r = utf16.DecodeRune(')
+win_flags=$(line_of win_codec.go 'le.Uint32(data[16:])')
+win_header=$(line_of win_codec.go 'length := binary.LittleEndian.Uint32')
+win_unit=$(line_of win_codec.go 'le.PutUint16(data[20+2*i:]')
+sed 's/out\[len(out)-1\] = entry/out[len(out)] = entry/' local_cursor_windows.go > "$scratch/local_cursor_windows.go"
+win_entry=$(line_of local_cursor_windows.go 'out[len(out)-1] = entry')
+sed 's/chunk > maxPathLen-len(prefix)/len(prefix)+chunk > maxPathLen/' local_dir.go > "$scratch/local_dir.go"
+local_growth=$(line_of local_dir.go 'chunk > maxPathLen-len(prefix)')
+
+# A read count must fit the actual slice, even for a small request.
+sed 's/got > uint64(count)/got > uint64(winMaxTransfer)/' local_stream_windows.go > "$scratch/local_stream_windows.go"
+win_read=$(line_of local_stream_windows.go 'func (f *winFile) Read(')
+win_count=$(line_of local_stream_windows.go '// @ ensures 0 <= n && n <= len(p)' exact)
 
 # Check the closed-root guard, matching unlock mode, child map initialization
 # and propagation of a failed leaf reservation.
@@ -414,12 +450,25 @@ verify_sources() {
         native_linux.go local_constructor_linux.go local_view_linux.go local_length_linux.go \
         local_mutation_linux.go local_entry_linux.go local_handles_linux.go \
         local_policy_linux.go local_stream_linux.go verification/local.gobra
+    # The two constructors have the same exported name. Check the Windows
+    # bodies and the permission lemma against the same public contracts.
+    check_proofs "$@" local.go "$(go_bodies local_dir.go)" verification/local_dir.gobra \
+        "$(go_bodies win_bounds.go)" "$(go_bodies win_policy.go)" "$(go_bodies win_codec.go)" "$(go_bodies local_constructor_windows.go)" \
+        "verification/windows.gobra@$(line_of verification/windows.gobra 'func winSuffixes(')" \
+        "$(go_bodies local_stream_windows.go)" verification/windows_stream.gobra \
+        "$(go_bodies local_cursor_windows.go)" "$(go_bodies local_query_windows.go)" verification/windows_dir.gobra \
+        verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
+        path_join.go path_encoding.go path.go op_error.go core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra
     printf 'PASS [%s-bit] Source proofs verified\n' "$width"
     printf 'Checking deliberately broken variants (%s-bit)\n' "$width"
 
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
     check_variants "$@" core.go verification/memory.gobra "$scratch/memory_locks.gobra@$wait_step" \
+        verification/windows_stream.gobra "$scratch/local_stream_windows.go@$win_read" \
+        verification/windows_dir.gobra local_query_windows.go "$scratch/local_cursor_windows.go@$win_entry" \
+        verification/local_dir.gobra "$scratch/local_dir.go@$local_growth" \
+        verification/windows.gobra win_bounds.go win_policy.go "$scratch/win_codec.go@$win_surrogate,$win_flags,$win_header,$win_unit" \
         "$scratch/memory_mutation.go@$scan_line,$metadata_line" \
         "$scratch/memory_length.go@$resize_line,$zero_line" \
         "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
@@ -428,6 +477,13 @@ verify_sources() {
         "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
 memory_locks.gobra:$wait_bound:Postcondition might not hold
+local_stream_windows.go:$win_count:Postcondition might not hold
+local_cursor_windows.go:$win_entry:Assignment might fail
+local_dir.go:$local_growth:Expression may cause integer overflow.
+win_codec.go:$win_surrogate:Precondition of call binary.LittleEndian.Uint16
+win_codec.go:$win_flags:Precondition of call le.Uint32
+win_codec.go:$win_header:Precondition of call binary.LittleEndian.Uint32
+win_codec.go:$win_unit:Precondition of call le.PutUint16
 memory_length.go:$resize_bound:Assert might fail
 memory_length.go:$zero_bound:Postcondition might not hold
 memory_mutation.go:$scan_line:Precondition of call parent.mu.Lock
@@ -530,7 +586,9 @@ for width in 64 32; do
     negative_controls_passed=0
     verify_classifier "$@"
     verify_sources "$@"
-    check_variants "$@" -i "$scratch/grammar.go" "$scratch/path_length.go" <<EOF
+    check_variants "$@" -i "$scratch/grammar.go" "$scratch/path_length.go" "$scratch/win_bounds.go" <<EOF
+win_bounds.go:$record_bound:Postcondition might not hold.
+win_bounds.go:$query_bound:Postcondition might not hold.
 grammar.go:$bounds_line:Precondition of call might not hold.
 path_length.go:$overflow_line:Expression may cause integer overflow.
 EOF

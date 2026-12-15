@@ -1,0 +1,9 @@
+package windows
+
+// Handles are opaque. Both supported pointer widths fit in this model.
+type Handle uint64
+
+requires h != 0
+func CloseHandle(h Handle) error
+
+type NTStatus uint32

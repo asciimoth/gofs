@@ -1,0 +1,44 @@
+package gofs
+
+import "golang.org/x/sys/windows"
+
+pred (f *winFile) fileState(read, write bool) {
+    acc(f) && f != nil && read == f.read && write == f.write &&
+        (f.h != 0) == (read || write) &&
+        ErrClosed != nil && ErrPermission != nil && ErrInvalidOptions != nil && ErrNotSupported != nil
+}
+
+(*winFile) implements File {}
+
+requires h != 0
+func winLength(h windows.Handle) (int64, error)
+
+requires h != 0 && size >= 0
+func winResize(h windows.Handle, size int64) error
+
+// The native calls borrow the selected slice only. The Go methods
+// independently check the returned counts, including on failure.
+requires h != 0 && 0 < len(p) && len(p) <= winMaxTransfer
+requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+ensures 0 <= n
+func winRead(h windows.Handle, p []byte) (n uint64, err error)
+
+requires h != 0 && 0 < len(p) && len(p) <= winMaxTransfer && 0 < q && q < 1
+requires forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+ensures forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i], q)
+ensures 0 <= n
+func winWrite(h windows.Handle, p []byte, appendMode bool, ghost q perm) (n uint64, err error)
+
+ensures (err == nil) == (cause == nil)
+func winFailure(op string, p Path, cause error, submitted bool) (err error)
+
+requires cause != nil && transferred >= 0
+ensures err != nil
+func winWriteFailure(path Path, cause error, transferred int) (err error)
+
+// Go slice lengths always fit the current target's int.
+ghost
+ensures len(p) <= maxPathLen
+decreases
+func winSliceLength(p []byte)

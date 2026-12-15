@@ -63,6 +63,7 @@ func (c *conformance) openFlags(p Path, opts OpenOptions) {
 // Compare observations only when available at both calls. Unknown fields
 // do not establish a change, and timestamps can use different locations.
 func (c *conformance) unchanged(before, after Info) {
+	c.require(before.MountProtected == after.MountProtected, "mount protection changed from %t to %t", before.MountProtected, after.MountProtected)
 	if before.ModeKnown && after.ModeKnown {
 		c.require(before.Mode == after.Mode, "mode changed from %v to %v", before.Mode, after.Mode)
 	}

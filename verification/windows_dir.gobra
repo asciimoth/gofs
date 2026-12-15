@@ -1,0 +1,61 @@
+package gofs
+
+import "io"
+import "golang.org/x/sys/windows"
+
+// Only the handle and component limit participate in enumeration.
+type winBinding struct {
+    h windows.Handle
+    limit uint32
+}
+type winSlot struct {
+    winBinding
+    name string
+}
+
+requires s.h != 0
+func (s winSlot) inspect() (Info, error)
+func winMissingLeaf(err error) bool
+func winLookupFailure(op string, path, component Path, err error) error
+func winCloseError(op string, p Path, prior, closeErr error, applied bool) error
+
+// The syscall may return any count, including on success. The Go wrapper
+// must establish the prefix relationship used by the cursor.
+requires h != 0 && len(buf) == winDirBufferSize
+preserves acc(buf)
+ensures 0 <= count
+func winQueryNative(h windows.Handle, buf []byte) (count uintptr, status windows.NTStatus)
+
+requires status != 0
+ensures err != nil
+func winQueryFailure(status windows.NTStatus) (err error)
+
+ensures (err == nil) == (cause == nil)
+func winHandleError(stage string, cause error, submitted bool) (err error)
+
+ghost
+decreases
+pure func winDirSentinels() bool {
+    return ErrClosed != nil && ErrInvalidOptions != nil && io.EOF != nil && isComparable(io.EOF) &&
+        ErrInvalidName != nil && isComparable(ErrInvalidName)
+}
+
+// pending is a subslice of the last query. Its reduced capacity records
+// exactly how many bytes have already been consumed.
+pred winRecords(buf, pending []byte) {
+    acc(buf) && (len(buf) == 0 || len(buf) == winDirBufferSize) && cap(buf) == len(buf) &&
+    cap(pending) <= cap(buf) &&
+    (forall j int :: { &pending[j] } 0 <= j && j < len(pending) ==>
+        &pending[j] == &buf[cap(buf)-cap(pending)+j])
+}
+
+pred (d *winDir) dirState(closed bool) {
+    acc(d) && closed == (d.h == 0) && winRecords(d.buf, d.pending) && winDirSentinels()
+}
+
+(*winDir) implements Dir {}
+
+ghost
+ensures io.ErrUnexpectedEOF != nil
+decreases
+func winQuerySentinels()

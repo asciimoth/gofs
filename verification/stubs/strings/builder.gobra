@@ -35,4 +35,24 @@ func IndexByte(s string, c byte) (index int)
 
 ensures s == prefix ==> rest == ""
 func TrimPrefix(s, prefix string) (rest string)
-func Cut(s, sep string) (string, string, bool)
+
+ensures len(head) <= len(s) && (!found ==> tail == "")
+ensures found ==> len(head) + len(sep) + len(tail) == len(s)
+func Cut(s, sep string) (head, tail string, found bool)
+
+func ToUpper(s string) string
+func TrimRight(s, cutset string) string
+func ContainsAny(s, chars string) bool
+func Contains(s, substr string) bool
+func HasSuffix(s, suffix string) bool
+ensures ok ==> len(prefix) <= len(s)
+func HasPrefix(s, prefix string) (ok bool)
+
+requires len(from) == len(to) && len(from) == 1
+ensures len(result) == len(s)
+func ReplaceAll(s, from, to string) (result string)
+
+// A rune appends at most four UTF-8 bytes to an unreserved builder.
+requires acc(b) && b.remaining == 0 && len(b.text) <= 2147483647 - 4
+ensures acc(b) && b.remaining == 0 && len(b.text) <= old(len(b.text)) + 4
+func (b *Builder) WriteRune(r rune) (int, error)

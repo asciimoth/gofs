@@ -3,3 +3,9 @@ package fmt
 // The formatter passes one error to fmt.Sprint.
 decreases
 func Sprint(err error) string
+
+// The directory diagnostic includes the malformed bytes in hexadecimal.
+requires len(data) <= 65536
+preserves acc(data, 1/2)
+ensures err != nil
+func Errorf(format string, code error, data []byte) (err error)

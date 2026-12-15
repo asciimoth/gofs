@@ -79,3 +79,29 @@ func TestConformanceHeldLength(t *testing.T) {
 		}
 	}
 }
+
+// When removal would be blocked, length still needs to exercise an open
+// writer in place. With unlink available it should use the unlinked file.
+func TestConformanceHeldLengthWithoutRename(t *testing.T) {
+	for _, tc := range []struct {
+		remove, blocked bool
+		path            string
+	}{
+		{false, false, "/file"},
+		{true, true, "/file"},
+		{true, false, "/dir/inner"},
+	} {
+		profile := fullProfile
+		profile.Rename, profile.Remove, profile.NoOpenRemove = false, tc.remove, tc.blocked
+		probe := &control{name: "length"}
+		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
+			v := gofs.ConformanceMemory(true)
+			return faultyHeldOpen{v, gofs.MustPath(tc.path), true, func(f gofs.File) gofs.File {
+				return skippedResize{f, 2}
+			}}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "want 2") {
+			t.Fatalf("%+v: %v", tc, probe.diagnostics)
+		}
+	}
+}

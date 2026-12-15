@@ -2,15 +2,16 @@
 
 The last file system abstraction for Go.
 
-An [in-memory tree](#in-memory-files) and a
-[Linux directory](#local-files-on-linux) share the same [`gofs.FS`](core.go)
-interface. Each view has its own root. Paths preserve the original filename
-bytes, and lookups never follow symlinks. The package requires Go 1.22 or newer.
+An [in-memory tree](#in-memory-files) and host directories on
+[Linux](#local-files-on-linux) and [Windows](#local-files-on-windows)
+share the same [`gofs.FS`](core.go) interface. Each view has its own root.
+Paths preserve the original filename bytes, and lookups never follow
+symlinks. The package requires Go 1.22 or newer.
 
-Start with `gofs.NewMemory()` for an empty tree. On Linux,
-`gofs.OpenLocal("/srv/data", gofs.LocalOptions{})` makes the host file
-`/srv/data/message.txt` available as `/message.txt`. The same function
-can read from either view.
+Start with `gofs.NewMemory()` for an empty tree. To read a host file,
+pass its parent directory to `gofs.OpenLocal`. For example, opening
+`/srv/data` on Linux or `C:\work` on Windows lets the same function read
+`message.txt` from that directory.
 
 ```go
 import (
@@ -87,12 +88,12 @@ handle, you can read from the beginning and still append on every write.
 Reads and writes share one cursor. After you append, the next read starts
 just past the bytes you wrote. It returns EOF if nothing else was added.
 Open a second handle to keep a separate read position.
-Memory and Linux only open regular files as streams, even when
+All three backends only open regular files as streams, even when
 `RegularOnly` is false.
 
 Truncation shortens the file and leaves other open handles at their
-current offsets. In memory and on Linux, if one handle writes `"abc"`,
-another opens with `Truncate`, and the first resumes by writing `"d"`
+current offsets. If one handle writes `"abc"`, another opens with
+`Truncate`, and the first resumes by writing `"d"`
 without append mode, the file contains three zero bytes followed by `d`.
 Open a fresh handle to write from byte zero.
 
@@ -115,9 +116,10 @@ an open handle usable.
 
 `CreateSymlink` stores the bytes from `gofs.NewLinkTarget(text)`.
 `Readlink` returns those bytes unchanged, even when the target is missing.
-Both backends ignore the directory hint. Removing or renaming a link
-operates on the link itself. The same rule holds for `Chmod`, `Chown`
-and `SetModTime`. An unavailable operation returns `ErrNotSupported`.
+Memory and Linux ignore the directory hint. Windows uses it to select
+the native link kind. Removing or renaming a link operates on the link
+itself. The same rule holds for `Chmod`, `Chown` and `SetModTime`.
+An unavailable operation returns `ErrNotSupported`.
 
 ### Creation permissions and ownership
 
@@ -127,7 +129,7 @@ To request a mode, use `gofs.CreateSecurity{Perm: gofs.WithMode(0400)}`.
 `WithMode(0)` explicitly requests mode `0000`. Use `gofs.WithPrincipal(id)`
 for an explicit owner or group where supported. Both helpers set `Set: true`.
 If you write `OptionalMode{Value: 0400}` directly, the missing `Set` flag
-leaves the mode at the backend default. Both backends reject explicit
+leaves the mode at the backend default. All three backends reject explicit
 owner or group assignment with `ErrNotSupported` on a vacant name.
 On a nonexclusive open of an existing file, valid creation settings
 leave its permissions and ownership unchanged.
@@ -148,7 +150,8 @@ permissions and principals before use.
 ## Reading directories
 
 `Dir.ReadDir(ctx, n)` returns entries in cursor order. Memory sorts names
-by their original bytes. Linux uses the host directory's enumeration order.
+by their original bytes. Linux and Windows use the host directory's
+enumeration order. The Windows virtual root lists drives alphabetically.
 See [ExampleDir_ReadDir](example_test.go) for a complete batch loop.
 
 - For `n > 0`, keep reading until `err == io.EOF`. A short batch can have
@@ -160,7 +163,7 @@ See [ExampleDir_ReadDir](example_test.go) for a complete batch loop.
 Use a positive batch size in a loop. With a nonpositive limit, repeated
 calls after exhaustion succeed with empty slices.
 
-In memory and on Linux, resume a canceled read with a fresh context.
+On all three backends, resume a canceled read with a fresh context.
 The next call starts at the first undelivered entry. A terminal error
 repeats until close. Close the cursor when you finish or abandon the scan.
 
@@ -188,11 +191,8 @@ filesystem root as passing `"/"`.
 For a specific directory, pass a canonical absolute host path without
 symlinks. One trailing slash is allowed, so `/srv/data` and `/srv/data/`
 select the same directory.
-Linux 5.6 or newer with scoped `openat2` is required. Other platforms
-currently return `gofs.ErrNotSupported`. The [proposed Windows backend][win]
-would expose drives as directories such as `/diskC` under a read-only `/`.
-
-[win]: docs/filesystem-abstraction-design.md#windows-virtual-root
+Linux 5.6 or newer with scoped `openat2` is required. Platforms other than
+Linux and Windows currently return `gofs.ErrNotSupported`.
 
 On Linux, `OpenDir` can succeed on a readable directory even when you lack
 search permission. `ReadDir` needs that permission to inspect each child.
@@ -294,6 +294,92 @@ during the create syscall, the file may be created outside the view.
 Prevent such moves if the file must stay inside the tree. Use `Sub` when
 you intend to keep writing to a specific directory wherever it moves.
 
+## Local files on Windows
+
+Pass a drive-qualified directory to work in a single tree. For example,
+this function uses [`readMessage`](#gofs) to read `C:\work\message.txt`.
+
+```go
+func readLocalMessage(ctx context.Context) ([]byte, error) {
+    view, err := gofs.OpenLocal(`C:\work`, gofs.LocalOptions{})
+    if err != nil {
+        return nil, err
+    }
+    data, err := readMessage(ctx, view)
+    return data, errors.Join(err, view.Close())
+}
+```
+
+The constructor accepts one trailing backslash and rejects links,
+junctions, relative paths, dot components and device paths. Direct UNC
+roots are unsupported.
+
+Passing `""` or `"/"` captures the visible drive letters, including mapped
+drives. The path to the same host file depends on the view.
+
+| View root | Path to `C:\work\message.txt` |
+| --- | --- |
+| Virtual root | `/diskC/work/message.txt` |
+| `Sub` at `/diskC` or an explicit `C:\` | `/work/message.txt` |
+| `Sub` at `/diskC/work` or an explicit `C:\work` | `/message.txt` |
+
+Drive names such as `diskC` are case sensitive. Below each drive, the
+host directory determines case sensitivity. The virtual root is read-only.
+Creating, removing or renaming an immediate child of `/` gives
+`ErrPermission`, even at an unused name. The same rule applies to
+`Open` with `Create` and to either path of a rename. Inside a drive,
+host permissions apply.
+
+Drive entries have `Info.MountProtected` set, including at the root of a
+drive subview or an explicit drive such as `C:\`. Ordinary directories
+below the drive do not inherit this flag. An inaccessible drive stays listed.
+Opening its contents or acquiring a subview returns the original binding
+error. Open a new view to refresh the drive table. Cross-drive rename
+returns `ErrCrossDevice`.
+
+Use UTF-8 names and slash separators. Backslashes, stream names, reserved
+devices such as `NUL.txt`, and trailing spaces or periods give
+`ErrInvalidName`. The same rules apply when listing. Create links with
+relative targets and slash separators. An absolute target gives
+`ErrInvalidLink`. Relative symlinks preserve dot components and trailing
+separators. Set `SymlinkOptions.Directory` for a directory link.
+Creation requires reparse-point support and can require a native privilege.
+During creation, a directory scan can briefly see a temporary sibling
+whose name starts with `.gofs-`. The requested name appears only when
+the link is complete.
+On an unsupported volume, `CreateSymlink` returns `ErrNotSupported` before
+staging a link at a vacant name. `Lstat` reports junctions as
+`KindSymlink`. Calling `Readlink` on a junction or a native symlink with
+an absolute target gives `ErrNotSupported`.
+
+The writable profile targets local NTFS. Default creation uses host
+inheritance. `OwnerOnly` requires persistent ACLs and an effective token
+whose default owner is its user. `Lstat` reports readable owner and group
+SIDs, including at the root of a directory subview. `ModeKnown` is false.
+Explicit modes, principal assignment, `Chmod`, `Chown`, `Coherent` and
+replacing an existing empty directory return `ErrNotSupported`. Append
+requires native local NTFS.
+
+On local NTFS with POSIX deletion and rename support, compatible readers
+can keep using a file after removal or replacement. On older Windows 10
+installations where local NTFS lacks this capability, gofs uses the
+classic Windows operations. Close readers and writers before removing
+a file or replacing it with `Rename`. A sharing denial retains its native
+error. If deletion is pending or someone reclaims the name before gofs
+can confirm removal, `Remove` reports `EffectUnknown`.
+
+Other providers need POSIX deletion support for `Remove` and can refuse
+replacement or block moves of an open directory.
+
+Wine is useful for testing the adapter. Avoid relying on it for concurrent
+creation under case aliases, replacement of open files or append. These
+operations require native filesystem guarantees.
+
+A concurrent rename can move a selected source or parent outside the view
+during an operation. Prevent such moves if the location must remain fixed. See
+[Windows implementation and limits](ARCHITECTURE.md#windows-core) for
+handle lifetime, link staging and provider assumptions.
+
 ## Errors and diagnostics
 
 Before retrying a failed `Open`, use `gofs.Classify(err)` on that call's
@@ -366,6 +452,13 @@ independently of the `KnownSize` metadata flag. `Resize` covers handle
 truncation independently of open-time `Truncate`. Use disposable storage
 for writable tests.
 
+The [Windows fixture](native_windows_test.go) uses `NoExplicitMode`,
+`NoDirectoryReplace` and `RelativeLinksOnly` to test specific refusals.
+`NoOpenRemove` checks that an open writer blocks classic deletion,
+can still update the file and allows removal after close.
+`NoOwnerOnly` and `SymlinkPermissionDenied` cover token-dependent limits.
+Each case also checks that a refused change leaves the original state intact.
+
 Run `just test -run Conformance` for the built-in fixtures. To isolate a
 case, try `just test -run 'TestMemoryConformance/independent-reads'`.
 
@@ -388,20 +481,26 @@ no scenarios.
 
 - `Git` installs loose objects, retries a branch update after an abort,
   checks lock contention and replaces a ref while a reader holds the old
-  version. Requires `Exclusive`, `Mkdir`, `Rename` and `Remove`.
+  version. With `NoOpenReplace`, the scenario expects a refusal, verifies
+  both files and retries after closing the reader.
+  Requires `Exclusive`, `Mkdir`, `Rename` and `Remove`.
 - `Database` journals a 4 KiB page, interrupts an update, restores the
   original page and length, then commits another update. Requires
   `Exclusive`, `Size`, `Resize` and `Remove`.
-- `Rsync` scans two directories, stages changed files, preserves executable
-  permissions and timestamps, skips matching data and prunes stale entries.
-  Requires `Exclusive`, `Rename`, `Remove`, `Chmod` and `SetModTime`.
+- `Rsync` scans two directories, stages changed files, preserves timestamps,
+  skips matching data and prunes stale entries. It also preserves executable
+  permissions if the profile enables `Chmod`.
+  Requires `Exclusive`, `Rename`, `Remove` and `SetModTime`.
 - `LogRotation` keeps a tailer and writer on a rotated log while a new
   writer reuses the active name. Requires `Append`, `Coherent` and `Rename`.
 
 Run `just test -run 'Test(Memory|Local)Conformance/scenario'` to exercise
-all four. They use synthetic data and core gofs operations. They check
-visible state after each sequence. Storage durability scenarios are
-planned for [milestone 10](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
+the scenarios enabled by each fixture. Memory and Linux run all four.
+Windows runs Git, Database and Rsync. Log rotation requires `Coherent`,
+which Windows currently declines.
+The scenarios use synthetic data and check visible state after each
+sequence. Storage durability scenarios are planned for
+[milestone 10](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
 
 ## Development
 
@@ -413,7 +512,7 @@ planned for [milestone 10](docs/filesystem-abstraction-design.md#extension-batch
 | `just fuzz` | Fuzz each Go target for 5 seconds. Try `just fuzz 30s` |
 | `just mutate memory_dir.go` | Run mutation tests for one file |
 | `just check` | Run hooks, race tests, fuzzing, Gobra, and `govulncheck` |
-| `just verify` | Check value, memory and Linux proofs and negative controls |
+| `just verify` | Check Gobra proofs and negative controls |
 | `just govulncheck` | Scan Go packages using the Go vulnerability database |
 | `just check-nix` | Run both Go versions and hooks in the Nix sandbox |
 | `just lint` | Run the lint and configuration checks on tracked files |

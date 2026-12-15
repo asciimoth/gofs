@@ -181,15 +181,18 @@ func fillOrderedSnapshot(children map[Name]*memoryNode, snapshot []memoryDirEntr
 	// @ invariant forall k Name :: { children[k] } k elem domain(children) ==> children[k] != nil && children[k] elem nodes
 	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].node != nil && snapshot[j].node elem nodes
 	// @ invariant forall j, k int :: { &names[j], &names[k] } 0 <= j && j < k && k < len(names) ==> names[j] != names[k]
-	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name == names[j] && names[j] elem domain(children) && snapshot[j].node == children[names[j]]
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name == names[j]
+	// @ invariant forall j int :: { &snapshot[j] } 0 <= j && j < i ==> snapshot[j].name elem domain(children) && snapshot[j].node == children[snapshot[j].name]
 	for i := 0; i < len(snapshot); i++ {
 		name := names[i]
 		child, ok := children[name]
 		if !ok {
 			return false
 		}
+		// @ assert name elem domain(children) && child == children[name]
 		snapshot[i].name = name
 		snapshot[i].node = child
+		// @ assert snapshot[i].name == name && snapshot[i].node == child
 	}
 	// @ fold prepared(snapshot, nodes)
 	return true

@@ -1,0 +1,24 @@
+package binary
+
+// A little-endian load needs the full width, even if the slice has
+// spare capacity. Leave the wire values unconstrained within that width.
+type littleEndian struct{}
+var LittleEndian littleEndian
+
+requires len(p) >= 2
+preserves acc(&p[0], 1/2) && acc(&p[1], 1/2)
+ensures 0 <= n && n <= 65535
+func (le littleEndian) Uint16(p []byte) (n uint16)
+
+requires len(p) >= 4
+preserves acc(&p[0], 1/2) && acc(&p[1], 1/2) && acc(&p[2], 1/2) && acc(&p[3], 1/2)
+ensures 0 <= n && n <= 4294967295
+func (le littleEndian) Uint32(p []byte) (n uint32)
+
+requires len(p) >= 2
+preserves acc(&p[0]) && acc(&p[1])
+func (le littleEndian) PutUint16(p []byte, n uint16)
+
+requires len(p) >= 4
+preserves acc(&p[0]) && acc(&p[1]) && acc(&p[2]) && acc(&p[3])
+func (le littleEndian) PutUint32(p []byte, n uint32)

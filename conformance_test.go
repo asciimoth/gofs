@@ -35,7 +35,7 @@ func TestConformanceScenarioSelection(t *testing.T) {
 	}{
 		{"scenario/git", gofs.ConformanceScenarios{Git: true}, []*bool{&p.Exclusive, &p.Mkdir, &p.Rename, &p.Remove}},
 		{"scenario/database", gofs.ConformanceScenarios{Database: true}, []*bool{&p.Exclusive, &p.Size, &p.Resize, &p.Remove}},
-		{"scenario/rsync", gofs.ConformanceScenarios{Rsync: true}, []*bool{&p.Exclusive, &p.Rename, &p.Remove, &p.Chmod, &p.SetModTime}},
+		{"scenario/rsync", gofs.ConformanceScenarios{Rsync: true}, []*bool{&p.Exclusive, &p.Rename, &p.Remove, &p.SetModTime}},
 		{"scenario/log-rotation", gofs.ConformanceScenarios{LogRotation: true}, []*bool{&p.Append, &p.Coherent, &p.Rename}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

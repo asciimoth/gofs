@@ -36,6 +36,9 @@ func (v *minimalFS) Open(ctx context.Context, p Path, opts OpenOptions) (File, e
 	if !v.profile.Writable && (opts.Write || opts.Create) {
 		return nil, ErrPermission
 	}
+	if p.IsRoot() {
+		return v.FS.Open(ctx, p, opts)
+	}
 	if opts.Coherent && !v.profile.Coherent || opts.Exclusive && !v.profile.Exclusive ||
 		opts.Truncate && !v.profile.Truncate || opts.Append && !v.profile.Append {
 		return nil, ErrNotSupported
@@ -154,6 +157,7 @@ func FuzzConformance(f *testing.F) {
 	f.Add(byte(127), byte(255))
 	f.Add(byte(1), byte(10))
 	f.Add(byte(1), byte(2))
+	f.Add(byte(3), byte(152)) // Rsync with timestamps and without chmod.
 	f.Fuzz(func(t *testing.T, flags, chunk byte) {
 		profile := ConformanceProfile{
 			Writable: flags&1 != 0, Exclusive: flags&2 != 0,
@@ -169,7 +173,7 @@ func FuzzConformance(f *testing.F) {
 		profile.Scenarios = ConformanceScenarios{
 			Git:         profile.Writable && profile.Exclusive && profile.Mkdir && profile.Rename && profile.Remove,
 			Database:    profile.Writable && profile.Exclusive && profile.Size && profile.Resize && profile.Remove,
-			Rsync:       profile.Writable && profile.Exclusive && profile.Rename && profile.Remove && profile.Chmod && profile.SetModTime,
+			Rsync:       profile.Writable && profile.Exclusive && profile.Rename && profile.Remove && profile.SetModTime,
 			LogRotation: profile.Writable && profile.Append && profile.Coherent && profile.Rename,
 		}
 		RunConformance(t, profile, func(*testing.T) FS {

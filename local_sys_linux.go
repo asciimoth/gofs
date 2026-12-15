@@ -1,10 +1,8 @@
 package gofs
 
 import (
-	"errors"
 	"os"
 	"runtime"
-	"slices"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -82,19 +80,10 @@ func linuxSetBlocking(f *os.File) error {
 	return err
 }
 
-// A directory may exceed the maximum Go slice allocation. The native cursor
-// has already consumed the batch, so a failed reservation ends the scan.
-func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) (entries []Entry, err error) {
-	if len(prefix) == 0 {
-		return make([]Entry, chunk), nil
+func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) ([]Entry, error) {
+	entries, err := reserveLocalEntries(prefix, chunk)
+	if err != nil {
+		return entries, localBatchFailure(path, Name{}, "collect", err, terminal)
 	}
-	defer func() {
-		if recover() != nil {
-			entries = prefix
-			cause := errors.New("directory listing exceeds addressable memory")
-			err = localBatchFailure(path, Name{}, "collect", cause, terminal)
-		}
-	}()
-	entries = slices.Grow(prefix, chunk)
-	return entries[:len(prefix)+chunk], nil
+	return entries, nil
 }

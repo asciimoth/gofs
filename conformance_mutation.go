@@ -83,36 +83,83 @@ func (c *conformance) rejectChanges(v FS, ctx context.Context, p Path, want erro
 	c.result("SetModTime", v.SetModTime(ctx, p, time.Time{}), want)
 }
 
+// A valid but unsupported creation policy is ignored on an existing file.
+// The same nonexclusive request at a vacant slot must leave it vacant.
+func (c *conformance) refusedFilePolicy(policy CreateSecurity) {
+	v := c.root
+	file, missing := MustPath("/file"), MustPath("/missing")
+	opts := OpenOptions{Create: true, Security: policy}
+	before := c.stat(v, file, KindFile, 5)
+	f, closeFile := c.open(v, file, opts)
+	c.remaining(f, "abcde")
+	closeFile()
+	c.unchanged(before, c.stat(v, file, KindFile, 5))
+	c.contents(v, file, "abcde")
+	for _, exclusive := range []bool{false, true} {
+		if exclusive && !c.profile.Exclusive {
+			continue
+		}
+		opts.Exclusive = exclusive
+		if exclusive {
+			f, err := v.Open(c.ctx, file, opts)
+			c.acquire("occupied file with unsupported creation policy", f, err, ErrExist)
+			c.unchanged(before, c.stat(v, file, KindFile, 5))
+			c.contents(v, file, "abcde")
+		}
+		f, err := v.Open(c.ctx, missing, opts)
+		c.acquire("unsupported file creation policy", f, err, ErrNotSupported)
+		c.missing(v, missing)
+	}
+}
+
 func (c *conformance) namespace() {
 	v, ctx := c.root, c.ctx
 	dir, child, moved := MustPath("/dir/private"), MustPath("/dir/private/child"), MustPath("/dir/private/moved")
 	create, remove := c.mutationError(c.profile.Mkdir), c.mutationError(c.profile.Remove)
+	if c.profile.Writable && c.profile.NoOwnerOnly {
+		c.refusedFilePolicy(CreateSecurity{Access: OwnerOnly})
+	}
+	if c.profile.Writable && c.profile.NoExplicitMode {
+		c.refusedFilePolicy(CreateSecurity{Perm: WithMode(0)})
+	}
 	if c.profile.Writable && c.profile.Mkdir {
 		c.result("Mkdir foreign owner", v.Mkdir(ctx, dir, CreateSecurity{Owner: foreignOwner()}), ErrNotSupported)
 		c.missing(v, dir)
 		c.result("Mkdir foreign group", v.Mkdir(ctx, dir, CreateSecurity{Group: foreignOwner()}), ErrNotSupported)
 		c.missing(v, dir)
 	}
-	c.result("Mkdir private", v.Mkdir(ctx, dir, CreateSecurity{Access: OwnerOnly}), create)
+	policy := CreateSecurity{Access: OwnerOnly}
+	if create == nil && c.profile.NoOwnerOnly {
+		c.result("unsupported private creation", v.Mkdir(ctx, dir, policy), ErrNotSupported)
+		c.missing(v, dir)
+		policy = CreateSecurity{}
+	}
+	c.result("Mkdir /dir/private", v.Mkdir(ctx, dir, policy), create)
 	if create != nil {
 		c.missing(v, dir)
 	} else {
 		info := c.stat(v, dir, KindDirectory, 0)
-		c.require(!info.ModeKnown || info.Mode.Perm()&0077 == 0, "private directory permissions %v", info.Mode)
+		c.require(c.profile.NoOwnerOnly || !info.ModeKnown || info.Mode.Perm()&0077 == 0, "private directory permissions %v", info.Mode)
 		c.result("Mkdir collision", v.Mkdir(ctx, dir, CreateSecurity{}), ErrExist)
 		if c.profile.Rename {
 			c.result("replace ancestor directory", v.Rename(ctx, dir, dir.Parent(), RenameOptions{Replace: true}), ErrNotEmpty)
 			c.unchanged(info, c.stat(v, dir, KindDirectory, 0))
 		}
 		zero := MustPath("/empty/zero")
-		c.result("Mkdir mode zero", v.Mkdir(ctx, zero, CreateSecurity{Perm: WithMode(0)}), nil)
-		info = c.stat(v, zero, KindDirectory, 0)
-		c.require(!info.ModeKnown || info.Mode.Perm() == 0, "explicit mode zero gave %v", info.Mode)
-		f, closeFile := c.open(v, child, OpenOptions{Write: true, Create: true, Security: CreateSecurity{Access: OwnerOnly}})
+		modeErr := v.Mkdir(ctx, zero, CreateSecurity{Perm: WithMode(0)})
+		if c.profile.NoExplicitMode {
+			c.result("Mkdir mode zero", modeErr, ErrNotSupported)
+			c.missing(v, zero)
+		} else {
+			c.result("Mkdir mode zero", modeErr, nil)
+			info = c.stat(v, zero, KindDirectory, 0)
+			c.require(!info.ModeKnown || info.Mode.Perm() == 0, "explicit mode zero gave %v", info.Mode)
+		}
+		f, closeFile := c.open(v, child, OpenOptions{Write: true, Create: true, Security: policy})
 		c.write(f, []byte("private"))
 		closeFile()
 		before := c.stat(v, child, KindFile, 7)
-		c.require(!before.ModeKnown || before.Mode.Perm()&0077 == 0, "private file permissions %v", before.Mode)
+		c.require(c.profile.NoOwnerOnly || !before.ModeKnown || before.Mode.Perm()&0077 == 0, "private file permissions %v", before.Mode)
 		if c.profile.Remove {
 			c.result("Remove nonempty", v.Remove(ctx, dir), ErrNotEmpty)
 			c.contents(v, child, "private")
@@ -133,6 +180,19 @@ func (c *conformance) namespace() {
 	if remove == nil {
 		c.result("Remove populated directory", v.Remove(ctx, p.Parent()), ErrNotEmpty)
 		c.contents(v, p, "inside")
+		if c.profile.NoOpenRemove {
+			before := c.stat(v, p, KindFile, 6)
+			writer, closeWriter := c.open(v, p, OpenOptions{Write: true})
+			err := v.Remove(ctx, p)
+			code, effect := Classify(err)
+			c.require(err != nil && code == nil && effect == EffectNone,
+				"remove open file: got %v (%v, %v), want sharing failure", err, code, effect)
+			c.unchanged(before, c.stat(v, p, KindFile, 6))
+			c.contents(v, p, "inside")
+			c.write(writer, []byte("I"))
+			closeWriter()
+			c.contents(v, p, "Inside")
+		}
 	}
 	c.result("Remove", v.Remove(ctx, p), remove)
 	if remove != nil {
@@ -140,6 +200,38 @@ func (c *conformance) namespace() {
 	} else {
 		c.missing(v, p)
 		c.result("Remove missing", v.Remove(ctx, p), ErrNotExist)
+	}
+}
+
+type expectedChild struct {
+	name string
+	kind Kind
+	size int64
+}
+
+// Check both observations against the fixture. Agreement alone misses
+// a stale kind or size returned by both ReadDir and Lstat.
+func (c *conformance) checkChildren(p Path, children ...expectedChild) {
+	d, err := c.root.OpenDir(c.ctx, p)
+	closeDir := c.acquire("OpenDir "+p.String(), d, err, nil)
+	entries, err := d.ReadDir(c.ctx, 0)
+	c.result("ReadDir "+p.String(), err, nil)
+	closeDir()
+	c.require(entries != nil && len(entries) == len(children), "%q should contain %v, got %v", p, children, entries)
+	want := make(map[string]expectedChild, len(children))
+	for _, child := range children {
+		want[child.name] = child
+	}
+	for _, entry := range entries {
+		name := entry.Name.String()
+		expected, ok := want[name]
+		c.require(ok, "%q: unexpected or repeated child %q", p, name)
+		delete(want, name)
+		child, err := p.Child(entry.Name)
+		c.result("child of "+p.String(), err, nil)
+		c.metadata(child.String(), entry.Info, expected.kind, expected.size)
+		info := c.stat(c.root, child, expected.kind, expected.size)
+		c.unchanged(entry.Info, info)
 	}
 }
 
@@ -176,12 +268,24 @@ func (c *conformance) renameCases() {
 	move(file, inner, false, ErrExist)
 	c.contents(v, file, "abcde")
 	c.contents(v, inner, "inside")
-	c.stat(v, empty, KindDirectory, 0)
+	before := c.stat(v, empty, KindDirectory, 0)
 	move(file, inner, true, nil)
 	c.missing(v, file)
+	if c.profile.NoDirectoryReplace {
+		source := c.stat(v, dir, KindDirectory, 0)
+		child := c.stat(v, inner, KindFile, 5)
+		move(dir, empty, true, ErrNotSupported)
+		c.unchanged(source, c.stat(v, dir, KindDirectory, 0))
+		c.unchanged(child, c.stat(v, inner, KindFile, 5))
+		c.unchanged(before, c.stat(v, empty, KindDirectory, 0))
+		c.checkChildren(empty)
+		c.checkChildren(dir, expectedChild{"inner", KindFile, 5})
+		c.contents(v, inner, "abcde")
+		empty = missing // Still require a directory move to a vacant slot.
+	}
 	move(dir, empty, true, nil)
 	c.missing(v, dir)
-	c.contents(v, MustPath("/empty/inner"), "abcde")
+	c.contents(v, MustPath(empty.String()+"/inner"), "abcde")
 }
 
 func (c *conformance) renameRace() {
@@ -201,31 +305,62 @@ func (c *conformance) renameRace() {
 	c.contents(c.root, to, data[winner])
 }
 
+// Each link case owns the "new" slot in a separate fixture directory.
+func (c *conformance) createLink(p Path, raw string, directory bool, want error, siblings ...expectedChild) {
+	v, ctx := c.root, c.ctx
+	err := v.CreateSymlink(ctx, p, NewLinkTarget(raw), SymlinkOptions{Directory: directory})
+	c.result("CreateSymlink "+p.String(), err, want)
+	if want != nil {
+		c.missing(v, p)
+		c.checkChildren(p.Parent(), siblings...)
+		return
+	}
+	c.linkText(v, p, raw, nil)
+	c.result("occupied link", v.CreateSymlink(ctx, p, NewLinkTarget("other"), SymlinkOptions{}), ErrExist)
+	c.checkChildren(p.Parent(), append(siblings, expectedChild{"new", KindSymlink, 0})...)
+	// Creation can be available even when the factory supplies no links.
+	// Exercise both native link kinds and the occupied-slot rules here.
+	c.checkSlot(p.String(), KindSymlink, ErrSymlink)
+	c.rejectDirectory(ctx, p, ErrSymlink)
+	sub, err := v.Sub(ctx, p.Parent())
+	c.acquire("Sub for Readlink", sub, err, nil)
+	c.linkText(sub, MustPath("/new"), raw, nil)
+}
+
 func (c *conformance) links() {
 	v, ctx := c.root, c.ctx
 	dir, link, dangling := MustPath("/dir"), MustPath("/link"), MustPath("/dangling")
 	p := MustPath("/dir/new")
+	inner := expectedChild{"inner", KindFile, 6}
 	create := c.mutationError(c.profile.CreateSymlink)
 	if create == nil {
-		c.result("link foreign owner", v.CreateSymlink(ctx, p, NewLinkTarget("x"), SymlinkOptions{Security: CreateSecurity{Owner: foreignOwner()}}), ErrNotSupported)
-		c.missing(v, p)
-	}
-	for i, raw := range []string{"./../missing/", "/dir/inner"} {
-		if i != 0 {
-			p = MustPath("/empty/new")
-		}
-		target := NewLinkTarget(raw)
-		c.result("CreateSymlink", v.CreateSymlink(ctx, p, target, SymlinkOptions{Directory: i == 0}), create)
-		if create != nil {
+		refuse := func(label string, policy CreateSecurity) {
+			err := v.CreateSymlink(ctx, p, NewLinkTarget("x"), SymlinkOptions{Security: policy})
+			c.result(label, err, ErrNotSupported)
 			c.missing(v, p)
-			continue
+			c.checkChildren(dir, inner)
 		}
-		c.linkText(v, p, raw, nil)
-		c.result("occupied link", v.CreateSymlink(ctx, p, NewLinkTarget("other"), SymlinkOptions{}), ErrExist)
-		sub, err := v.Sub(ctx, p.Parent())
-		c.acquire("Sub for Readlink", sub, err, nil)
-		c.linkText(sub, MustPath("/new"), raw, nil)
+		refuse("link foreign owner", CreateSecurity{Owner: foreignOwner()})
+		refuse("link foreign group", CreateSecurity{Group: foreignOwner()})
+		if c.profile.NoOwnerOnly {
+			refuse("link owner only", CreateSecurity{Access: OwnerOnly})
+		}
+		if c.profile.NoExplicitMode {
+			refuse("link mode zero", CreateSecurity{Perm: WithMode(0)})
+		}
 	}
+	if c.profile.Writable && c.profile.SymlinkPermissionDenied {
+		create = ErrPermission
+	}
+	c.createLink(p, "./../missing/", true, create, inner)
+	p = MustPath("/empty/new")
+	if c.profile.Writable && c.profile.RelativeLinksOnly {
+		c.createLink(p, "/dir/inner", false, ErrInvalidLink)
+		c.createLink(p, "../dir/inner", false, create)
+	} else {
+		c.createLink(p, "/dir/inner", false, create)
+	}
+	c.contents(v, MustPath("/dir/inner"), "inside")
 	if !c.profile.Symlinks {
 		return
 	}

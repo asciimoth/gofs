@@ -48,7 +48,10 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test with race detection
-        run: go test -race -count=1 ./...
+        # Show the Windows volume, conformance profile and capability skips.
+        env:
+          GOFS_REQUIRE_NTFS: ${{ runner.os == 'Windows' }}
+        run: go test -race -count=1 -v=${{ runner.os == 'Windows' }} ./...
 
       - name: Test OpenLocal on Linux mounts
         if: runner.os == 'Linux'

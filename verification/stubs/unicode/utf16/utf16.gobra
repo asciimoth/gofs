@@ -1,0 +1,4 @@
+package utf16
+
+func IsSurrogate(r rune) bool
+func DecodeRune(first, second rune) rune

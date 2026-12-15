@@ -1,6 +1,8 @@
 package gofs_test
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/asciimoth/gofs"
@@ -57,4 +59,107 @@ func FuzzConformanceDatabase(f *testing.F) {
 		}}
 		fault.check(t)
 	})
+}
+
+// Refuse the first ref replacement. A successful retry would conceal
+// changes made to the old ref during the refusal.
+type blockedRef struct {
+	gofs.FS
+	refused          bool
+	changeProtection bool
+	code             error
+	effect           gofs.Effect
+}
+
+func (v *blockedRef) Rename(ctx context.Context, from, to gofs.Path, opts gofs.RenameOptions) error {
+	if opts.Replace && !v.refused {
+		v.refused = true
+		return &gofs.OpError{Op: "Rename", Path: from, NewPath: to, Code: v.code, Effect: v.effect}
+	}
+	return v.FS.Rename(ctx, from, to, opts)
+}
+
+func (v *blockedRef) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
+	info, err := v.FS.Lstat(ctx, p)
+	if v.refused && v.changeProtection && p == gofs.MustPath("/.git/refs/heads/main") && err == nil {
+		info.MountProtected = true
+	}
+	return info, err
+}
+
+func TestConformanceBlockedRef(t *testing.T) {
+	profile := fullProfile
+	profile.NoOpenReplace = true
+	for _, tc := range []struct {
+		block, change bool
+		code          error
+		effect        gofs.Effect
+		want          string
+	}{
+		{false, false, nil, gofs.EffectNone, "replace open ref"},
+		{true, false, nil, gofs.EffectNone, ""},
+		{true, false, gofs.ErrPermission, gofs.EffectNone, ""},
+		{true, true, nil, gofs.EffectNone, "mount protection changed"},
+		{true, false, gofs.ErrExist, gofs.EffectNone, "replace open ref"},
+		{true, false, nil, gofs.EffectUnknown, "replace open ref"},
+		{true, false, gofs.ErrPermission, gofs.EffectPartial, "replace open ref"},
+	} {
+		probe := &control{name: "scenario/git"}
+		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
+			v := gofs.ConformanceMemory(true)
+			if tc.block {
+				return &blockedRef{FS: v, changeProtection: tc.change, code: tc.code, effect: tc.effect}
+			}
+			return v
+		})
+		if tc.want == "" && len(probe.diagnostics) == 0 {
+			continue
+		}
+		if tc.want == "" || len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
+			t.Fatalf("case %+v: %v", tc, probe.diagnostics)
+		}
+	}
+}
+
+// A mirror can preserve all bytes while losing metadata during publication.
+type mirrorMetadata struct {
+	gofs.FS
+	change func(*gofs.Info)
+}
+
+func (v mirrorMetadata) Sub(ctx context.Context, p gofs.Path) (gofs.FS, error) {
+	sub, err := v.FS.Sub(ctx, p)
+	if err != nil || p != gofs.MustPath("/empty") {
+		return sub, err
+	}
+	return faultyStat{sub, func(info gofs.Info, err error) (gofs.Info, error) {
+		if err == nil {
+			v.change(&info)
+		}
+		return info, err
+	}}, nil
+}
+
+func TestConformanceMirrorMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		chmod  bool
+		change func(*gofs.Info)
+		want   string
+	}{
+		{false, func(i *gofs.Info) { i.ModTimeKnown = false }, "tool timestamp"},
+		{true, func(i *gofs.Info) { i.ModTime = i.ModTime.Add(1) }, "tool timestamp"},
+		{true, func(i *gofs.Info) { i.ModeKnown = false }, "executable mode"},
+		{true, func(i *gofs.Info) { i.Mode = 0700 }, "executable mode"},
+		{true, func(i *gofs.Info) { i.Mode = 0755 }, "executable mode"},
+	} {
+		profile := fullProfile
+		profile.Chmod = tc.chmod
+		probe := &control{name: "scenario/rsync"}
+		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
+			return mirrorMetadata{gofs.ConformanceMemory(true), tc.change}
+		})
+		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
+			t.Errorf("wanted %q, got %v", tc.want, probe.diagnostics)
+		}
+	}
 }

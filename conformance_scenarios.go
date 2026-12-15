@@ -12,7 +12,7 @@ import (
 type ConformanceScenarios struct {
 	Git         bool // Exclusive, Mkdir, Rename, Remove
 	Database    bool // Exclusive, Size, Resize, Remove
-	Rsync       bool // Exclusive, Rename, Remove, Chmod, SetModTime
+	Rsync       bool // Exclusive, Rename, Remove, SetModTime. Also checks modes with Chmod.
 	LogRotation bool // Append, Coherent, Rename
 }
 
@@ -67,10 +67,28 @@ func (c *conformance) git() {
 	c.acquire("competing ref lock", other, err, ErrExist)
 	c.contents(v, lock, newID+"\n")
 	c.contents(v, branch, oldID+"\n")
+	if p.NoOpenReplace {
+		// Some providers report access denied instead of a sharing
+		// violation. Either refusal must leave both files intact.
+		refInfo := c.stat(v, branch, KindFile, int64(len(oldID)+1))
+		lockInfo := c.stat(v, lock, KindFile, int64(len(newID)+1))
+		err := v.Rename(ctx, lock, branch, RenameOptions{Replace: true})
+		code, effect := Classify(err)
+		c.require(err != nil && (code == nil || code == ErrPermission) && effect == EffectNone,
+			"replace open ref: got %v (%v, %v), want refusal without changes", err, code, effect)
+		c.unchanged(refInfo, c.stat(v, branch, KindFile, int64(len(oldID)+1)))
+		c.unchanged(lockInfo, c.stat(v, lock, KindFile, int64(len(newID)+1)))
+		c.contents(v, branch, oldID+"\n")
+		c.contents(v, lock, newID+"\n")
+		c.remaining(old, oldID+"\n")
+		closeOld()
+	}
 	c.result("publish ref", v.Rename(ctx, lock, branch, RenameOptions{Replace: true}), nil)
 	c.missing(v, lock)
-	c.remaining(old, oldID+"\n")
-	closeOld()
+	if !p.NoOpenReplace {
+		c.remaining(old, oldID+"\n")
+		closeOld()
+	}
 	c.contents(git, MustPath("/HEAD"), head)
 	c.contents(git, MustPath("/refs/heads/main"), newID+"\n")
 	for _, id := range []string{oldID, newID} {
@@ -191,7 +209,7 @@ func (c *conformance) stageFile(src, dst FS, name, data string) {
 	path, temp := MustPath("/"+name), MustPath("/."+name+".tmp")
 	info := c.stat(src, path, KindFile, int64(len(data)))
 	c.createFile(dst, temp, data)
-	if info.ModeKnown {
+	if c.profile.Chmod && info.ModeKnown {
 		c.result("copy mode", dst.Chmod(c.ctx, temp, info.Mode.Perm()), nil)
 	}
 	if info.ModTimeKnown {
@@ -203,11 +221,11 @@ func (c *conformance) stageFile(src, dst FS, name, data string) {
 
 // Mirror a flat directory with one update, one addition, one unchanged
 // file and one deletion. Stage beside the destination and carry the
-// source permissions and timestamp through rename.
+// source timestamp and any supported permissions through rename.
 func (c *conformance) rsync() {
 	p := c.profile
-	c.require(p.Writable && p.Exclusive && p.Rename && p.Remove && p.Chmod && p.SetModTime,
-		"rsync requires Writable, Exclusive, Rename, Remove, Chmod and SetModTime")
+	c.require(p.Writable && p.Exclusive && p.Rename && p.Remove && p.SetModTime,
+		"rsync requires Writable, Exclusive, Rename, Remove and SetModTime")
 	ctx := c.ctx
 	src, err := c.root.Sub(ctx, MustPath("/dir"))
 	c.acquire("Sub source", src, err, nil)
@@ -222,8 +240,11 @@ func (c *conformance) rsync() {
 		c.createFile(dst, MustPath("/"+name), data)
 	}
 	stamp := time.Unix(1600000000, 0)
-	c.result("mark executable", src.Chmod(ctx, MustPath("/tool"), 0750), nil)
-	c.result("date executable", src.SetModTime(ctx, MustPath("/tool"), stamp), nil)
+	toolPath := MustPath("/tool")
+	if p.Chmod {
+		c.result("mark executable", src.Chmod(ctx, toolPath, 0750), nil)
+	}
+	c.result("date tool", src.SetModTime(ctx, toolPath, stamp), nil)
 	old := c.scanFiles(dst, destination)
 	current := c.scanFiles(src, source)
 	for name, data := range current {
@@ -238,7 +259,9 @@ func (c *conformance) rsync() {
 	}
 	c.scanFiles(dst, source)
 	c.scanFiles(src, source)
-	tool := c.stat(dst, MustPath("/tool"), KindFile, int64(len(source["tool"])))
-	c.require(tool.ModeKnown && tool.Mode.Perm() == 0750 && tool.ModTimeKnown && tool.ModTime.Equal(stamp),
-		"executable metadata lost during transfer: %+v", tool)
+	tool := c.stat(dst, toolPath, KindFile, int64(len(source["tool"])))
+	c.require(tool.ModTimeKnown && tool.ModTime.Equal(stamp), "tool timestamp lost during transfer: %+v", tool)
+	if p.Chmod {
+		c.require(tool.ModeKnown && tool.Mode.Perm() == 0750, "executable mode lost during transfer: %+v", tool)
+	}
 }

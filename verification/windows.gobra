@@ -1,0 +1,30 @@
+package gofs
+
+// The native bind functions are trusted to transfer one independently
+// closable view on success. The public dispatch is checked separately from
+// the Linux constructor, which has the same exported name.
+ensures err != nil ==> view == nil
+ensures err == nil ==> view != nil && view.viewState()
+func winVirtualRoot() (view FS, err error)
+
+requires 'A' <= letter && letter <= 'Z'
+ensures err != nil ==> view == nil
+ensures err == nil ==> view != nil && view.viewState()
+func winExplicitRoot(letter byte, suffix string) (view FS, err error)
+
+ghost
+ensures ErrInvalidPath != nil && ErrNotSupported != nil
+decreases
+func establishWindowsSentinels()
+
+// Go's string-to-rune conversion and utf16.Encode. The input is bounded
+// before either allocation, even when the target cannot fit twice.
+requires len(s) <= winReparseMax
+ensures acc(units) && len(units) <= len(s)
+func winLinkUnits(s string) (units []uint16)
+
+// Expose suffix indexing to the binary read/write permission checks.
+ghost
+ensures forall k, j int :: { &data[k:][j] } 0 <= k && k <= len(data) && 0 <= j && j < len(data)-k ==> &data[k:][j] == &data[k+j]
+decreases
+func winSuffixes(data []byte) {}

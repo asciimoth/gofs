@@ -1,0 +1,16 @@
+package gofs
+
+// Only the collecting cursor may reuse capacity beyond the completed prefix.
+pred spareEntries(entries []Entry) {
+    cap(entries) <= maxPathLen &&
+    (forall j int :: { &entries[:cap(entries)][j] } len(entries) <= j && j < cap(entries) ==> acc(&entries[:cap(entries)][j]))
+}
+
+// slices.Grow reserves capacity without changing the length. The allocation
+// adapter also permits a refusal when the byte size is too large.
+requires entryBuffer(prefix) && spareEntries(prefix)
+requires 0 < chunk && len(prefix) + chunk <= maxPathLen
+ensures err != nil && prefix != nil ==> entries != nil
+ensures entryBuffer(entries) && spareEntries(entries) && len(entries) == len(prefix)
+ensures err == nil ==> len(entries) + chunk <= cap(entries)
+func growEntryBuffer(prefix []Entry, chunk int) (entries []Entry, err error)

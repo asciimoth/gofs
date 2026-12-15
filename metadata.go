@@ -39,6 +39,9 @@ type Info struct {
 	Mode         Mode
 	ModeKnown    bool
 	Owner, Group OptionalPrincipal
+
+	// MountProtected marks a namespace boundary, including a Windows drive root.
+	MountProtected bool
 }
 
 // @ decreases

@@ -70,10 +70,10 @@ func (c *conformance) length() {
 	}
 	if c.profile.Rename {
 		c.heldLength(p, MustPath("/dir/moved"), data)
-	} else if !c.profile.Remove {
+	} else if !c.profile.Remove || c.profile.NoOpenRemove {
 		c.heldLength(p, p, data)
 	}
-	if c.profile.Remove {
+	if c.profile.Remove && !c.profile.NoOpenRemove {
 		c.heldLength(MustPath("/dir/inner"), Path{}, "inside")
 	}
 }
