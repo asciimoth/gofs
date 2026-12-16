@@ -546,10 +546,15 @@ protected DACL and exact grant even under a group-owner token.
 Native races and injected syscall faults stay in backend tests.
 The runner itself is outside the Gobra proof set.
 
-[Windows CI](.github/workflows/ci.yml) runs the race suite with Go 1.22
-and stable. It sets `GOFS_REQUIRE_NTFS=true` so a missing native NTFS
-fixture or a failed junction setup fails the job. Verbose logs include the
-Windows build, volume flags, conformance profile and skipped cases.
+The Windows race suite passed on GitHub-hosted `windows-latest` runners
+for commit `4ff5572` with both
+[Go 1.22](https://github.com/asciimoth/gofs/actions/runs/49627038378/job/152837565889)
+and
+[stable Go](https://github.com/asciimoth/gofs/actions/runs/49627038378/job/152837565830).
+The [CI workflow](.github/workflows/ci.yml) sets `GOFS_REQUIRE_NTFS=true`
+so a missing native NTFS fixture or a failed junction setup fails the job.
+Verbose logs include the Windows build, volume flags, conformance profile
+and skipped cases.
 The [NTFS tests](local_ntfs_windows_test.go) create an alternate data
 stream, a filename with an unpaired UTF-16 surrogate and a sparse file
 for an append above 4 GiB. They also distinguish a denied write from a

@@ -371,6 +371,10 @@ can confirm removal, `Remove` reports `EffectUnknown`.
 Other providers need POSIX deletion support for `Remove` and can refuse
 replacement or block moves of an open directory.
 
+The Windows race tests passed on GitHub-hosted `windows-latest` runners
+with Go 1.22 and stable Go, with native NTFS required. See the
+[conformance notes](ARCHITECTURE.md#backend-conformance) for the job results.
+
 Wine is useful for testing the adapter. Avoid relying on it for concurrent
 creation under case aliases, replacement of open files or append. These
 operations require native filesystem guarantees.
