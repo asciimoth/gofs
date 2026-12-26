@@ -1,0 +1,100 @@
+package gofs
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+)
+
+func validHostInput(s string) bool {
+	return s != "" && strings.IndexByte(s, 0) < 0
+}
+
+// Adding a prefix can exceed the maximum string length. Confine recovery
+// to Join's length check and allocation.
+func joinHostParts(parts ...string) (s string, err error) {
+	defer func() {
+		if recover() != nil {
+			s, err = "", pathTooLong()
+		}
+	}()
+	return strings.Join(parts, ""), nil
+}
+
+// FromHostPath converts a literal native path to a virtual [Path].
+// On Linux and Windows, use the result with the full local view from
+// [OpenLocal] with an empty root. On macOS conversion works even though
+// [OpenLocal] returns [ErrNotSupported].
+// A [Path] carries no information about the view that will interpret it.
+//
+// Relative paths start at the process working directory. On Linux, the
+// kernel supplies its spelling even when PWD names a symlink. An absolute
+// path needs no working directory.
+//
+// Cleaning collapses separators and resolves . and .. lexically, without
+// looking up entries or following symlinks. A trailing separator does not
+// require a directory. Empty input and embedded NUL give [ErrInvalidPath].
+// Use [ExpandHostPath] for environment variables and a leading tilde.
+//
+// On Linux and macOS only / separates names. Cleaning preserves the exact
+// bytes of each remaining name, including its Unicode spelling.
+//
+// On Windows either separator works. C:\work maps to /diskC/work. A single
+// leading separator uses the current drive. Drive-relative paths like C:work give
+// [ErrNotSupported] if the drive is not current. UNC paths give
+// [ErrNotSupported]. Device paths and the NT prefix \??\ give
+// [ErrInvalidPath]. The drive letter is normalized to uppercase. Only the
+// names left after cleaning are checked against the Windows name rules.
+//
+// On Plan 9, device paths starting with # give [ErrNotSupported].
+func FromHostPath(s string) (Path, error) {
+	if runtime.GOOS == "windows" {
+		return winFromHostPath(s, hostWorkingDir)
+	}
+	if !validHostInput(s) {
+		return Path{}, ErrInvalidPath
+	}
+	if !filepath.IsAbs(s) {
+		dir, err := hostWorkingDir()
+		if err != nil {
+			return Path{}, err
+		}
+		s, err = joinHostParts(dir, "/", s)
+		if err != nil {
+			return Path{}, err
+		}
+	}
+	// On Plan 9 either the input or the working directory can name a
+	// device. Reject its prefix before .. can erase it.
+	if runtime.GOOS == "plan9" && s[0] == '#' {
+		return Path{}, ErrNotSupported
+	}
+	return ParsePath(filepath.Clean(s))
+}
+
+// On Unix os.Getwd can stat PWD and walk parent directories.
+// Use the kernel spelling but retain os.Getwd's error context.
+func hostWorkingDir() (string, error) {
+	dir, err := syscall.Getwd()
+	return dir, os.NewSyscallError("getwd", err)
+}
+
+// ToHostPath returns the absolute native spelling of a path in the full
+// local view (see [FromHostPath]). It does no lookup or expansion.
+// A zero [Path] gives [ErrInvalidPath].
+//
+// On Windows the synthetic root has no host spelling ([ErrNotSupported]).
+// Other Windows paths must start with an exact drive name such as /diskC
+// or conversion gives [ErrInvalidPath]. The remaining components must pass
+// the Windows name checks. Conversion does not check drive availability.
+func ToHostPath(p Path) (string, error) {
+	if !p.IsValid() {
+		return "", ErrInvalidPath
+	}
+	if runtime.GOOS == "windows" {
+		return winToHostPath(p)
+	}
+	return p.String(), nil
+}

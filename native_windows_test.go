@@ -286,11 +286,22 @@ func TestWindowsOccupiedCreationPolicy(t *testing.T) {
 }
 
 func TestWindowsVirtualRoot(t *testing.T) {
-	host := t.TempDir()
+	host := absoluteTempDir(t)
 	ctx := context.Background()
 	windowsResult(t, os.WriteFile(filepath.Join(host, "marker"), []byte("root"), 0600), nil)
 	drive := "/disk" + strings.ToUpper(host[:1])
 	inside := filepath.ToSlash(host[2:]) + "/marker"
+	marker, err := gofs.FromHostPath(host + `\missing\..\marker`)
+	windowsResult(t, err, nil)
+	if marker.String() != drive+inside {
+		t.Fatalf("marker = %q, want %q", marker, drive+inside)
+	}
+	// Check the reverse conversion against the actual file on this drive.
+	native, err := gofs.ToHostPath(marker)
+	windowsResult(t, err, nil)
+	if got, err := os.ReadFile(native); err != nil || string(got) != "root" {
+		t.Fatalf("reading %q after round trip = %q, %v", native, got, err)
+	}
 	explicit := windowsView(t, host[:3])
 	info, err := explicit.Lstat(ctx, gofs.Root())
 	windowsResult(t, err, nil)
@@ -305,10 +316,10 @@ func TestWindowsVirtualRoot(t *testing.T) {
 		if info != (gofs.Info{Kind: gofs.KindDirectory}) {
 			t.Fatal(info)
 		}
-		windowsRead(t, v, drive+inside, "root")
+		windowsRead(t, v, marker.String(), "root")
 		sub, err := v.Sub(ctx, gofs.MustPath(drive))
 		windowsResult(t, err, nil)
-		nested, err := v.Sub(ctx, gofs.MustPath(drive+filepath.ToSlash(host[2:])))
+		nested, err := v.Sub(ctx, marker.Parent())
 		windowsResult(t, err, nil)
 		windowsResult(t, v.Close(), nil)
 		windowsRead(t, sub, inside, "root")

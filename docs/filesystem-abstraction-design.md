@@ -1497,8 +1497,10 @@ that delegates transfer must still meet its byte-count and error contract.
 
 High-level helpers in `gofs` accept path expressions such as `../config`. A
 relative expression starts at an explicit virtual working directory (`cwd`). An
-absolute expression starts at the current view's root. No operation reads the
-process working directory. `ResolveLexically(cwd, input)` is available for
+absolute expression starts at the current view's root. Virtual path resolution
+never reads the process working directory. The separate
+[host path converters](../README.md#converting-host-paths) use it for
+relative native filenames. `ResolveLexically(cwd, input)` is available for
 callers that want string processing only. It validates the base grammar,
 processes dot components purely as text and returns `ErrEscape` on an above-root
 step. It performs no lookup, even for the CWD.

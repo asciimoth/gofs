@@ -5,7 +5,7 @@ The last file system abstraction for Go.
 An [in-memory tree](#in-memory-files) and host directories on
 [Linux](#local-files-on-linux) and [Windows](#local-files-on-windows)
 share the same [`gofs.FS`](core.go) interface. Each view has its own root.
-Paths preserve the original filename bytes, and lookups never follow
+Paths preserve the original filename bytes, and `FS` lookups never follow
 symlinks. The package requires Go 1.22 or newer.
 
 Start with `gofs.NewMemory()` for an empty tree. To read a host file,
@@ -46,11 +46,12 @@ the [v1 design](docs/filesystem-abstraction-design.md) for planned APIs.
 
 ## Paths and metadata
 
-Use `gofs.ParsePath` for input and `gofs.MustPath` for known valid paths.
+Use `gofs.ParsePath` for virtual paths and `gofs.MustPath` for known valid paths.
 Virtual paths start at `/`. The parser rejects relative paths, repeated
 or trailing separators, dot components, and NUL bytes. Use
 `gofs.Root()` for the root and `path.Child(name)` to append a parsed name.
-See [Paths and names](docs/filesystem-abstraction-design.md#paths-and-names)
+See [Converting host paths](#converting-host-paths) for native filenames
+and [Paths and names](docs/filesystem-abstraction-design.md#paths-and-names)
 for text and JSON encoding.
 
 Check the error before using `Lstat` metadata. A failed lookup returns
@@ -183,6 +184,147 @@ directory size even if you read only one entry. Retaining a partial batch
 after closing the cursor keeps only that batch's entries alive.
 If you create a file with mode `0000`, the creating handle keeps its
 requested access. Subsequent opens in memory fail with `ErrPermission`.
+
+## Converting host paths
+
+Use `gofs.FromHostPath` to convert a literal native filename to a
+`gofs.Path`. On Linux and Windows, use the result with the full local
+view opened by `gofs.OpenLocal("", gofs.LocalOptions{})`.
+A path carries no record of its view. The same path can refer to a
+different file in a subview, an explicitly rooted directory or memory.
+Conversion never checks whether a file exists. The view still refuses
+to traverse a symlink in the converted path, even if the host would
+follow it.
+
+```go
+func lstatHostFile(ctx context.Context, filename string) (gofs.Info, error) {
+    p, err := gofs.FromHostPath(filename)
+    if err != nil {
+        return gofs.Info{}, err
+    }
+    view, err := gofs.OpenLocal("", gofs.LocalOptions{})
+    if err != nil {
+        return gofs.Info{}, err
+    }
+    info, err := view.Lstat(ctx, p)
+    return info, errors.Join(err, view.Close())
+}
+```
+
+`FromHostPath("./reports/../message.txt")` selects `message.txt` in the
+process working directory, even if `reports` is missing or a symlink.
+Conversion cleans `.`, `..` and repeated separators before lookup. A `..`
+at the filesystem root stays there.
+A trailing slash imposes no directory check. Empty input and embedded
+NUL bytes give `gofs.ErrInvalidPath`.
+`gofs.ToHostPath(p)` returns the absolute native spelling. See the
+[runnable conversion example](example_test.go).
+
+On macOS, path conversion, expansion and user directory lookup work
+independently of `OpenLocal`, which still returns `gofs.ErrNotSupported`.
+Use `gofs.ToHostPath` to pass a converted path to the Go `os` package.
+On Linux and macOS, conversion preserves each remaining name's exact
+bytes, including its Unicode spelling. Only `/` separates components.
+
+On Linux, relative paths use the kernel's working directory even when
+`PWD` names it through a symlink. If the working directory has been
+removed, conversion of a relative path fails with an `*os.SyscallError`
+for `getwd`. Absolute paths still work.
+
+On Windows, `C:\work` converts to `/diskC/work` and back. Both separators
+work on input. A single leading separator uses the current drive.
+`C:work` is relative to the working directory when C is current and
+gives `gofs.ErrNotSupported` otherwise. Cleaning `..` stops at the drive
+root. With C current, `FromHostPath("/")` returns `/diskC`.
+`OpenLocal("/", gofs.LocalOptions{})` opens the virtual root
+above all drives. Calling `ToHostPath(gofs.Root())` gives
+`gofs.ErrNotSupported` because the synthetic root has no native spelling.
+UNC paths give `gofs.ErrNotSupported`. Device paths and the NT prefix
+`\??\` give `gofs.ErrInvalidPath` even if followed by `..`. Conversion
+applies the [Windows name rules](#local-files-on-windows) to the cleaned
+path. For example, `C:\NUL.txt` gives `gofs.ErrInvalidName`, but
+`C:\NUL.txt\..\ok` converts to `/diskC/ok`. Conversion checks neither drive
+availability nor volume-specific length limits.
+
+### Expanding host paths
+
+Use `gofs.ExpandHostPath` for input like `~/notes`. It also expands
+`$HOME/notes` and `${HOME}/notes` on Linux and macOS or `%APPDATA%\notes`
+on Windows.
+Expansion runs once, before cleaning. A tilde expands only as the first
+complete component, so `~user` stays literal. With `HOME=/tmp/$PROJECT`
+and `PROJECT=notes` on Linux, `~/$PROJECT` expands to `/tmp/$PROJECT/notes`.
+
+An unset variable gives `gofs.ErrInvalidPath`. An empty value contributes
+no bytes. An empty result or one too large for a Go string also gives
+`gofs.ErrInvalidPath`.
+
+On Linux and macOS, `$NAME` starts with an ASCII letter or underscore after the
+dollar sign. Subsequent characters can also be digits. For example,
+`$5` stays literal. Braces allow other characters in a name, as in
+`${PROJECT-DIR}`. Empty or unclosed braces give `gofs.ErrInvalidPath`.
+
+On Windows, both percent signs in `%NAME%` must appear in the same
+component. Unmatched percent signs and `%%` stay literal. A variable name
+that contains invalid UTF-8 or exceeds 32,767 UTF-16 code units gives
+`gofs.ErrInvalidPath`.
+
+Only expand input you trust to read the process environment. Use
+`FromHostPath` for literal filenames, including the output of `ToHostPath`,
+so variable names in a filename survive a round trip.
+
+### User directories
+
+These functions return `(gofs.Path, error)`. Here `~` denotes the home
+directory. Linux ignores empty or relative XDG variables. The last three
+Windows entries are fallbacks when the Known Folder query fails.
+
+| Function | Linux variable | Linux default | Windows |
+| --- | --- | --- | --- |
+| `UserHomeDir` | `HOME` | Required | `%USERPROFILE%` |
+| `UserConfigDir` | `XDG_CONFIG_HOME` | `~/.config` | `%APPDATA%` |
+| `UserDataDir` | `XDG_DATA_HOME` | `~/.local/share` | `%LOCALAPPDATA%` |
+| `UserStateDir` | `XDG_STATE_HOME` | `~/.local/state` | `%LOCALAPPDATA%` |
+| `UserCacheDir` | `XDG_CACHE_HOME` | `~/.cache` | `%LOCALAPPDATA%` |
+| `UserDesktopDir` | `XDG_DESKTOP_DIR` | `~/Desktop` | `~\Desktop` |
+| `UserDocumentsDir` | `XDG_DOCUMENTS_DIR` | `~/Documents` | `~\Documents` |
+| `UserDownloadsDir` | `XDG_DOWNLOAD_DIR` | `~/Downloads` | `~\Downloads` |
+
+On macOS, all eight helpers use `HOME` and ignore XDG settings.
+Configuration, data and state share `~/Library/Application Support`.
+The cache uses `~/Library/Caches`. Desktop, Documents and Downloads
+use `~/Desktop`, `~/Documents` and `~/Downloads` directly.
+
+When a lookup needs the home directory, a missing or relative home
+gives `gofs.ErrInvalidPath`. On Windows, `USERPROFILE`, `APPDATA` and
+`LOCALAPPDATA` must supply a drive and an absolute path when used.
+A path such as `\work` is valid input to `FromHostPath` but cannot serve
+as a user directory because it depends on the current drive.
+
+On Linux, Desktop, Documents and Downloads honor custom locations.
+Without an absolute environment override, each call reads
+[`user-dirs.dirs`](https://man.archlinux.org/man/user-dirs.dirs.5.en)
+in `UserConfigDir()` (normally `~/.config`). This host lookup follows
+symlinks to regular configuration files. The last valid assignment wins.
+Values must be double-quoted absolute paths or home-relative paths like
+`"$HOME/Bureau"`. A backslash quotes the next byte. Only a leading
+`$HOME` component expands. For example, `"/archive/$HOME"` keeps its
+last component literal. Setting a folder to `"$HOME/"` selects home itself.
+
+Missing files or entries use the defaults above. Special files and files
+larger than 1 MiB return errors. A read or close failure discards all
+settings from that file and returns an error. If the reader gets fewer
+bytes than the file reported, the error wraps `io.ErrUnexpectedEOF`.
+These helpers open the configuration file directly, outside the
+restrictions of any `gofs.FS` view.
+
+On Windows, the current Known Folder takes precedence. If the query
+fails, gofs uses the home-relative fallback. A successful query that
+returns an unsupported path, such as a UNC share, gives a conversion error.
+
+The selected folder need not exist. None of the helpers create it.
+`FromHostPath`, `ExpandHostPath` and `ToHostPath` remain lexical and
+never read configuration files.
 
 ## Local files on Linux
 

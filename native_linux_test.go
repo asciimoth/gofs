@@ -1283,3 +1283,123 @@ func TestLocalDeniedTruncate(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalHostPath(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(absoluteTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "marker")
+	if err := os.WriteFile(marker, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := syscall.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A logical PWD can name the same directory through a symlink.
+	// The full local view cannot traverse that spelling.
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(cwd, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWD", alias)
+	if p, err := gofs.FromHostPath("."); err != nil || p.String() != cwd {
+		t.Fatalf("working directory = %q, %v, want %q", p, err, cwd)
+	}
+	relative, err := filepath.Rel(cwd, marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Conversion removes marker/.. before lookup, so the backend never
+	// tries to enter the regular file as a directory. The final slash
+	// is also discarded before Lstat.
+	p, err := gofs.FromHostPath(relative + "/../marker/")
+	if err != nil || p.String() != marker {
+		t.Fatalf("FromHostPath = %q, %v, want %q", p, err, marker)
+	}
+	view := localView(t, "")
+	defer localClose(t, view)
+	info, err := view.Lstat(ctx, p)
+	if err != nil || !info.IsRegular() {
+		t.Fatalf("Lstat(%q) = %v, %v", p, info, err)
+	}
+
+	// An explicit symlink survives conversion. The view refuses to
+	// traverse it even though its target is the working directory.
+	throughLink, err := gofs.FromHostPath(alias + "/child")
+	if err != nil || throughLink.String() != alias+"/child" {
+		t.Fatalf("path through alias = %q, %v", throughLink, err)
+	}
+	_, err = view.Lstat(ctx, throughLink)
+	requireLocalError(t, err, gofs.ErrSymlink)
+}
+
+func TestHostPathRemovedWorkingDirectory(t *testing.T) {
+	dir := absoluteTempDir(t)
+	cwd, err := syscall.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chdir(cwd); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Distinguish a failed getwd from a lookup of the requested file.
+	p, err := gofs.FromHostPath("file")
+	var call *os.SyscallError
+	if p.IsValid() || !errors.Is(err, os.ErrNotExist) || !errors.As(err, &call) || call.Syscall != "getwd" {
+		t.Fatalf("relative path from removed directory = %q, %v", p, err)
+	}
+	if p, err := gofs.FromHostPath(dir); err != nil || p.String() != dir {
+		t.Fatalf("absolute path to removed directory = %q, %v", p, err)
+	}
+}
+
+func TestXDGConfigFileType(t *testing.T) {
+	dir := absoluteTempDir(t)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("XDG_DESKTOP_DIR", "")
+	config := filepath.Join(dir, "user-dirs.dirs")
+	target := filepath.Join(dir, "settings")
+	if err := os.Symlink(target, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(target, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Release a blocked open if the lookup ever starts waiting for a writer.
+	timer := time.AfterFunc(5*time.Second, func() {
+		if peer, err := os.OpenFile(target, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+			peer.Close()
+		}
+	})
+	p, err := gofs.UserDesktopDir()
+	if !timer.Stop() {
+		t.Fatal("UserDesktopDir blocked on a FIFO")
+	}
+	var pathErr *os.PathError
+	if p.IsValid() || !errors.As(err, &pathErr) || pathErr.Path != config {
+		t.Fatalf("FIFO config = %q, %v", p, err)
+	}
+
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`XDG_DESKTOP_DIR="/custom"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := gofs.UserDesktopDir(); err != nil || p.String() != "/custom" {
+		t.Fatalf("symlink to regular config = %q, %v", p, err)
+	}
+}

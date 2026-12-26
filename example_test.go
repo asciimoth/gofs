@@ -5,9 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"github.com/asciimoth/gofs"
 )
+
+func ExampleFromHostPath() {
+	// The filename is literal. Neither "reports" nor the file has to exist.
+	p, err := gofs.FromHostPath("./reports/../$HOME.txt")
+	if err != nil {
+		panic(err)
+	}
+	filename, err := gofs.ToHostPath(p)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(filepath.IsAbs(filename), filepath.Base(filename))
+	// Output: true $HOME.txt
+}
 
 func ExampleNewMemory() {
 	ctx := context.Background()

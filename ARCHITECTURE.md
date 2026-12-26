@@ -98,6 +98,62 @@ lock. Shrinking keeps the prefix. Growth uses the same checked reservation
 and gap clearing as a write beyond EOF. Neither changes any handle's offset
 or append flag. The caller serializes operations on each handle.
 
+### Host paths
+
+[Host path conversion](host_path.go) sits outside the filesystem interfaces.
+The caller supplies the full local view when using the result. Conversion
+uses the process working directory for relative host input and cleans dot
+components lexically. On Linux, reading the working directory directly
+avoids a symlink alias in `PWD`. If that read fails, an
+`os.SyscallError` identifies `getwd` and preserves the underlying error.
+Virtual paths and core lookups remain independent of the working directory.
+Conversion checks no entries and captures no bindings.
+
+[Windows conversion](win_host_path.go) rejects empty input, NUL, device
+paths and the NT prefix `\??\` before cleaning. It validates the drive so `..`
+stops at the drive root. Only names left after cleaning need to pass
+the backend's name checks. Neither direction consults the captured drive
+table. Drive-relative input on a different drive gives `ErrNotSupported`.
+Working directories, user directory settings and Known Folders must
+provide an absolute path with a valid drive before cleaning. Only caller
+input can inherit the current drive.
+
+[Expansion](host_expand.go) rejects empty input and NUL before reading
+the environment. On Windows it rejects malformed UTF-8 and variable names
+longer than 32,767 UTF-16 code units before lookup. This prevents a lossy
+or truncated key from selecting another variable.
+The first scan caches each distinct variable spelling
+and checks the combined length. The second copies literals and cached
+values into a single buffer. Repeated references require no additional
+storage beyond the result. An expansion too large for a Go string
+gives `ErrInvalidPath`. The literal converter cleans the result without
+further expansion. [User directory helpers](host_dirs.go) also pass
+home-relative paths to the converter before cleaning, so a later `..`
+cannot hide an invalid prefix.
+
+On macOS these helpers work independently of the proposed local backend.
+They derive paths from `HOME`, with configuration, data and state in
+`Library/Application Support`, caches in `Library/Caches` and Desktop,
+Documents and Downloads directly under home. No XDG settings are read.
+
+On XDG systems, Desktop, Documents and Downloads use an absolute
+environment override in preference to the last valid
+assignment in [user-dirs.dirs](host_dirs_xdg.go). The host lookup follows
+symlinks. [Unix open flags](host_dirs_unix.go) prevent waiting for a FIFO
+writer. The reader rejects non-regular files and files reporting more than
+1 MiB before reading. A separate read limit of 1 MiB plus one byte detects
+growth past the limit. EOF before the reported size gives
+`io.ErrUnexpectedEOF` wrapped in an `*os.PathError`. This check detects
+short reads but cannot guarantee a snapshot during concurrent edits.
+After a successful read the parser scans lines backwards and decodes
+quoted bytes in place until it finds a valid assignment. A close error
+discards the result and preserves any earlier error.
+
+On [Windows](host_dirs_windows.go), `KF_FLAG_DONT_VERIFY` requests the
+current Known Folder path without checking its existence. A failed query
+selects the home-relative default. A conversion error after a successful
+query propagates to the caller.
+
 ### Linux core
 
 On Linux, `OpenLocal` maps an empty root to the process root `/` before
@@ -839,8 +895,10 @@ stubs. Go tests and race tests exercise these paths.
 
 ### Paths and allocation limits
 
-The source proofs cover the public constructors and methods of `Name` and
-`Path`. The parsers accept arbitrary byte strings as input. Only `MustName`
+The source proofs cover the virtual path constructors and methods of
+`Name` and `Path`. Host path conversion, expansion and user directory
+lookup are outside the proof set. The virtual path parsers accept
+arbitrary byte strings as input. Only `MustName`
 and `MustPath` require a spelling accepted by the corresponding parser.
 Their explicit panics are unreachable under those preconditions. The
 [proof clients](verification/client.gobra) use successful parses to establish

@@ -9,7 +9,7 @@ import (
 
 // fmt builds its own byte buffer after quoting succeeds. Its growth can
 // exceed the runtime allocation limit even when the message fits in int.
-// Both callers pass fixed, short sentinels.
+// Callers pass a code with a short, fixed message.
 func wrapInvalidOperand(code error, quoted string) (err error) {
 	defer func() {
 		if recover() != nil {

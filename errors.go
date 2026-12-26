@@ -8,7 +8,7 @@ import (
 
 // Portable codes identify conditions established at an operation boundary.
 var (
-	// ErrInvalidPath reports an invalid virtual path.
+	// ErrInvalidPath reports an invalid virtual or host path.
 	ErrInvalidPath = errors.New(invalidPathText)
 	// ErrInvalidName reports an invalid or unrepresentable component.
 	ErrInvalidName = errors.New(invalidNameText)
