@@ -11,6 +11,14 @@ including `KindOther` for special files. `Info.IsRegular`, `IsDir` and
 `IsSymlink` compare the kind directly, even when mode bits are unavailable.
 Only copy a known mode into a creation policy with `WithMode(info.Mode.Perm())`.
 
+[View path translation](path_view.go) is lexical. Callers record each
+view's root as a `Path` in a common enclosing view. `InParentView` prefixes
+the root and `InSubview` strips it at a component boundary. `Translate`
+strips the destination prefix when descending and prepends only the source
+suffix when ascending. This avoids allocating a path in the enclosing view
+that could exceed the string limit even when the result fits. Disjoint
+roots have no shared paths. The recorded roots can go stale after a rename.
+
 `Classify` describes the public operation. A cancellation cause can match
 a filesystem sentinel through `errors.Is` while the operation has a nil code.
 [OpError JSON](op_error_json.go) records available virtual paths with their
@@ -910,11 +918,17 @@ returns the corresponding invalid-value error.
 The runtime's maximum single allocation can be smaller than the largest
 positive `int`. Reusing a name many times in `Path.Join` can exceed that
 allocation limit while the input occupies little memory. After checking the
-arithmetic, both `Join` and `Child` translate a refused builder reservation
-into `ErrInvalidPath`. Gobra checks that the writes consume exactly the
-reserved byte count, including every separator. A successful `Join` preserves
+arithmetic, `Join`, `Child` and `InParentView` return `ErrInvalidPath` if
+the runtime refuses the reservation. Gobra checks that the writes consume
+exactly the reserved bytes, including separators. A successful `Join` preserves
 each name's bytes in caller order, with a single initial slash at root.
 Joining no names to a valid path returns that path.
+
+For view translation, Gobra checks the result bytes in both directions,
+including equality at a view root. It distinguishes a disjoint pair of
+roots from a zero operand. [Go tests](path_view_test.go) compare the
+translation with a component-by-component round trip through the enclosing
+view and exercise a rename with nested subviews open.
 
 The allocation limit also applies to `[]Name`. Only the root has a successful empty
 `Components` result. The zero-value path gives `ErrInvalidPath` in
@@ -1029,11 +1043,11 @@ and requires a single matching summary for both positive and negative runs.
 
 The controls cover several kinds of mistakes.
 
-- **Paths** — swapping a name with its separator while preserving the total
-  length, refusing an exact fit, or discarding a rendering or suffix
-  allocation error. Codec controls overrun an output slice, treat a lone
-  quote as a JSON string, dereference a nil name, clear a path on error or
-  accept a failed link decode as empty text.
+- **Paths** — swapping a name with its separator, reversing the order of
+  a view prefix and a file path, refusing an exact fit, or discarding a
+  rendering or suffix allocation error. Codec controls overrun an output
+  slice, treat a lone quote as a JSON string, dereference a nil name, clear
+  a path on error or accept a failed link decode as empty text.
 - **Memory** — corrupting a payload or the tail of a read buffer, storing
   an empty slice after a successful write or resize, exposing nonzero
   bytes on growth, or mishandling the cursor on a read or refused write.

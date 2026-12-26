@@ -68,6 +68,31 @@ bits that creation policies reject.
 Linux `/proc/version` can report zero and still supply data. Read through
 EOF to get all the bytes.
 
+### Translating paths between views
+
+Suppose you opened a subview with `parent.Sub(ctx, docs)`, where
+`docs` is `gofs.MustPath("/docs")`. Use that same path to translate
+filenames in either direction.
+
+| Call | Result |
+| --- | --- |
+| `gofs.MustPath("/docs/todo").InSubview(docs)` | `/todo`, `true`, `nil` |
+| `gofs.MustPath("/todo").InParentView(docs)` | `/docs/todo`, `nil` |
+| `docs.InSubview(docs)` | `/`, `true`, `nil` |
+| `gofs.MustPath("/docs-old").InSubview(docs)` | zero path, `false`, `nil` |
+
+For a tree of views, keep one `Path` alongside each `FS`. Start with
+`gofs.Root()` for the top view. When opening a child with
+`parent.Sub(ctx, dir)`, compute `childRoot, err := dir.InParentView(parentRoot)`.
+Then use `q, ok, err := p.Translate(fromRoot, toRoot)` to convert between
+any two recorded views. Check `err` first, then `ok`. A zero-value operand
+gives an error matching `gofs.ErrInvalidPath`. Disjoint views give
+`ok == false` with no error. See [ExamplePath_Translate](example_test.go).
+
+These helpers compare exact path bytes without accessing the filesystem.
+If a directory moves, its open view stays bound to it. Update the recorded
+roots of that view and its descendants before translating paths again.
+
 ## Opening files
 
 | `gofs.OpenOptions` | Result |
@@ -192,6 +217,8 @@ Use `gofs.FromHostPath` to convert a literal native filename to a
 view opened by `gofs.OpenLocal("", gofs.LocalOptions{})`.
 A path carries no record of its view. The same path can refer to a
 different file in a subview, an explicitly rooted directory or memory.
+If you know the subview's root in the full local view, use
+[`InSubview`](#translating-paths-between-views) to translate the path.
 Conversion never checks whether a file exists. The view still refuses
 to traverse a symlink in the converted path, even if the host would
 follow it.

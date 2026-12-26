@@ -193,6 +193,12 @@ sed 's/^	return names, true, err$/	return names, true, nil/' path.go > "$scratch
 suffix_line=$(line_of "$scratch/path.go" 'return names, true, nil')
 suffix_bound=$(line_of path.go '// @ ensures (names == nil) == (!ok')
 
+# Reversing the source suffix and the file path preserves the length
+# but selects the wrong path in an enclosing view.
+sed 's/p.InParentView(source)/source.InParentView(p)/' path_view.go > "$scratch/path_view.go"
+translate_line=$(line_of "$scratch/path_view.go" 'source.InParentView(p)')
+translate_bound=$(line_of path_view.go 'ensures !componentPrefix(toRoot.value, fromRoot.value)')
+
 # Adding the lengths in the guard can overflow before the comparison.
 sed 's/prefix >= maxPathLen-name/prefix + 1 + name > maxPathLen/' path_length.go > "$scratch/path_length.go"
 if cmp -s path_length.go "$scratch/path_length.go"; then
@@ -443,7 +449,7 @@ verify_sources() {
         verification/components.gobra verification/client.gobra
     printf 'Checking source proofs (%s-bit)\n' "$width"
     check_proofs "$@" verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
-        path_join.go path_encoding.go path.go op_error.go \
+        path_join.go path_view.go path_encoding.go path.go op_error.go \
         path_text.go link_target_text.go verification/text.gobra \
         core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
         local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
@@ -473,6 +479,7 @@ verify_sources() {
         "$scratch/memory_length.go@$resize_line,$zero_line" \
         "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
         "$scratch/memory_data.go@$write_refusal_line" "$scratch/path_join.go@$extra_byte_line" \
+        "$scratch/path_view.go@$translate_line" \
         "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
         "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
@@ -495,6 +502,7 @@ memory_namespace.go:$unlock_line:Precondition of call v.mu.Unlock
 memory_snapshot.go:$snapshot_line:Assignment might fail
 memory_data.go:$write_refusal_bound:Postcondition might not hold
 path_join.go:$extra_byte_line:Precondition of call path.WriteString
+path_view.go:$translate_bound:Postcondition might not hold
 path_encoding.go:$display_bound:Postcondition might not hold
 path.go:$suffix_bound:Postcondition might not hold
 op_error.go:$comparison_line:Comparison might panic

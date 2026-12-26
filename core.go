@@ -158,6 +158,7 @@ type FS interface {
 
 	// Sub binds an independent view to the selected directory object. A final
 	// symlink gives ErrSymlink. Another non-directory gives ErrNotDir.
+	// See [Path.InSubview] and [Path.InParentView] for lexical path translation.
 	Sub(ctx context.Context, path Path /*@ , ghost q perm @*/) (child FS, err error)
 
 	// @ requires 0 < q && q <= 1 && acc(viewState(), q)

@@ -129,3 +129,31 @@ func ExampleDir_ReadDir() {
 	// b
 	// c
 }
+
+func ExamplePath_Translate() {
+	// Keep each view's root in the top-level view. The docs view was
+	// opened with projects.Sub(ctx, gofs.MustPath("/app/docs")).
+	projectsRoot := gofs.MustPath("/projects")
+	docsRoot, err := gofs.MustPath("/app/docs").InParentView(projectsRoot)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(docsRoot)
+
+	for _, name := range []string{"/app/docs/guide.txt", "/app/main.go"} {
+		p := gofs.MustPath(name)
+		inDocs, ok, err := p.Translate(projectsRoot, docsRoot)
+		if err != nil {
+			panic(err)
+		}
+		if ok {
+			fmt.Println(p, "maps to", inDocs)
+		} else {
+			fmt.Println(p, "is outside docs")
+		}
+	}
+	// Output:
+	// /projects/app/docs
+	// /app/docs/guide.txt maps to /guide.txt
+	// /app/main.go is outside docs
+}

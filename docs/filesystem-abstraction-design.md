@@ -165,6 +165,9 @@ func (p Path) Join(names ...Name) (Path, error)
 func (p Path) Components() ([]Name, error)
 func (p Path) HasPrefix(prefix Path) bool
 func (p Path) RelativeTo(base Path) ([]Name, bool, error)
+func (p Path) InParentView(subRoot Path) (Path, error)
+func (p Path) InSubview(subRoot Path) (Path, bool, error)
+func (p Path) Translate(fromRoot, toRoot Path) (Path, bool, error)
 
 func ParseName(s string) (Name, error)
 func MustName(s string) Name // Caller must establish a valid component.
@@ -307,6 +310,17 @@ a nil slice and an error matching `ErrInvalidPath`. The match result from
 `RelativeTo` is still true in that case. These operations compare byte
 spellings without filesystem I/O.
 
+`InSubview` expresses the matched suffix as an absolute path in the
+subview. Equality maps to `Root()`. Its inverse, `InParentView`, maps
+`Root()` to the path passed to `Sub`. Given two roots in a common view,
+`p.Translate(fromRoot, toRoot)` maps the source path into the destination
+view. It has the same spelling as applying `InParentView(fromRoot)` and
+then `InSubview(toRoot)`, without requiring the intermediate string.
+An out-of-view path returns a zero path, false and nil. Zero operands
+and unallocatable results give a zero path, false where applicable and an
+error matching `ErrInvalidPath`. These lexical conversions cannot track
+[moves of bound directories](#subview-lifetime-and-confinement).
+
 ### Public proof contracts
 
 A caller should be able to prove that an open followed by a read can neither
@@ -339,6 +353,7 @@ or error implementation behaves correctly.
 | Operation | What the caller provides | What the implementation owes |
 | --- | --- | --- |
 | `ParsePath`, `ParseName`, `MustPath`, `MustName`, `Base`, `Parent` | The parsers accept every Go byte string. `MustPath` and `MustName` require input accepted by the corresponding parser. Navigation accepts the zero value. | Success preserves the exact bytes, including invalid UTF-8. Invalid input returns the parser’s documented error. Root and zero navigation have the distinct results specified above. |
+| `InParentView`, `InSubview`, `Translate` | Supply roots in a common enclosing view for a meaningful translation. Zero operands are permitted inputs. | Preserve component bytes. Reject zero operands and unallocatable results with `ErrInvalidPath`. Distinguish a path outside the destination from a match at its root. |
 | `MarshalText`, `UnmarshalText`, `UnmarshalJSON` | Unmarshaling borrows the text and requires exclusive access to the destination. | Return independent bytes on successful encoding. Decode exactly the canonical spelling and retain no input slice. Failure preserves the destination. |
 | `Open`, `Sub`, `OpenDir`, constructors | Borrow the input view or source under its method contract. Invalid path values and flag combinations are inputs the implementation must handle. | Success transfers one usable, independently closable object of the promised kind and rights. Failure transfers none and returns a genuine nil interface. Account for earlier effects and cleanup. `NewMemory` always supplies a live, fresh root. |
 | `File.Read(p)`, `ReadAt(file,p,off)` | Exclusive access to the elements of `p` during the call. Nil and empty slices qualify. Honor the handle’s concurrency rules. | Give back access to every element, even on error. Always return `0 <= n && n <= len(p)`. Only `p[:n]` is payload. A stream reader may use the rest of the buffer as scratch. Never retain the slice. |
@@ -4167,6 +4182,7 @@ Run these additional cases at the boundary where a caller would make its decisio
 | Filesystem root | On a stable tree, look up the same file by absolute path through views opened with `""` and `"/"`. On Windows include the [drive component](#windows-virtual-root) in that path. |
 | Host directory | Bind the same directory with and without a final native separator. Check the volume root, duplicate separators, dot components, a symlink and a regular file with a trailing separator. |
 | Path operands | Check invalid receiver, invalid base and two zero paths for `RelativeTo`. Expect `nil, false` with `ErrInvalidPath`. A valid mismatch has no error. A backend length refusal matches `ErrNameTooLong` and retains its native cause. |
+| View path translation | Round-trip paths through equal and nested roots, including the root itself and non-UTF-8 names. Check disjoint roots and partial component matches. Distinguish a mismatch from each zero operand. After a rename, compare the recorded path with the still-bound subview. |
 | Directory expressions | Accept `/reports/` in directory helpers and metadata lookups. Verify canonical `Resolve`, `ErrNotDir` for a file, `ErrNotSymlink` from `ReadlinkAt` on a directory and normal absence rules. Reject `/reports//` everywhere. Reject `/reports/` in `ParsePath`, `ResolveLexically`, file writes, removal and rename before mutation. Verify both directories survive `MkdirAll("/a/../b")` and a file at `/a` prevents creating `/b`. |
 | Sorted collection | Fail a scan after two entries in reverse order. Return both sorted with the error. Repeat with cancellation, a close-only failure and simultaneous read and close failures. Close once and never delete children from a failed listing. |
 | Truncate and append | Read the first byte of a nonempty file on a fresh read/write append handle. Write a byte and verify it was appended. A subsequent read on the same handle returns EOF on an unchanged file. Append via a coherent peer and verify a coherent reader on the first handle receives just the new byte. Open a nonempty regular file with both flags and `Write`. Verify immediate empty contents, then interleave writes with another appender. Verify the whole append sequence. If unsupported, verify no change to a file or vacant slot. Omit `Write` and expect `ErrInvalidOptions`. |
@@ -5006,6 +5022,9 @@ func (p Path) Join(names ...Name) (Path, error)
 func (p Path) Components() ([]Name, error)
 func (p Path) HasPrefix(prefix Path) bool
 func (p Path) RelativeTo(base Path) ([]Name, bool, error)
+func (p Path) InParentView(subRoot Path) (Path, error)
+func (p Path) InSubview(subRoot Path) (Path, bool, error)
+func (p Path) Translate(fromRoot, toRoot Path) (Path, bool, error)
 func (p Path) IsValid() bool
 func (n Name) IsValid() bool
 func (n Name) SplitExt() (stem, ext string)

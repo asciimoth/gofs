@@ -6,9 +6,10 @@
 // convert literal native filenames for the full local root. [ExpandHostPath]
 // also expands a leading tilde and environment variables. These conversions
 // work on macOS even though [OpenLocal] returns [ErrNotSupported] there.
-// Paths are absolute within the view. [FS] lookups never follow symbolic
-// links. [FS.Lstat] reports a final link itself. The zero [OpenOptions]
-// opens an existing file for reading.
+// Paths are absolute within the view. Use [Path.Translate] to convert
+// between views whose roots are known in a common tree. [FS] lookups
+// never follow symbolic links. [FS.Lstat] reports a final link itself.
+// The zero [OpenOptions] opens an existing file for reading.
 //
 // Close each file, directory cursor and subview independently. Closing the
 // parent view leaves those handles usable. Check close errors, and use

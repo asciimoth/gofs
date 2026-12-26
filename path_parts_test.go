@@ -258,7 +258,17 @@ func checkRelative(t *testing.T, p, base gofs.Path, wantMatch bool, want []gofs.
 		len(want) == 0 && names != nil {
 		t.Fatalf("RelativeTo(%q, %q) = (%q, %v), want (%q, %v)", p, base, names, match, want, wantMatch)
 	}
+	sub, ok, err := p.InSubview(base)
+	if err != nil || ok != wantMatch || sub.IsValid() != ok {
+		t.Fatalf("%q.InSubview(%q) = %q, %t, %v, want match %t", p, base, sub, ok, err, wantMatch)
+	}
 	if match {
+		if local, err := gofs.Root().Join(want...); err != nil || local != sub {
+			t.Fatalf("%q.InSubview(%q) = %q, want %q (%v)", p, base, sub, local, err)
+		}
+		if parent, err := sub.InParentView(base); err != nil || parent != p {
+			t.Fatalf("%q.InParentView(%q) = %q, %v, want %q", sub, base, parent, err, p)
+		}
 		if joined, err := base.Join(names...); joined != p || err != nil {
 			t.Fatalf("joining %q to %q gave %q, %v, want %q", names, base, joined, err, p)
 		}
