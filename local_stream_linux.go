@@ -1,7 +1,5 @@
 package gofs
 
-/*@ import pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite" @*/
-
 import (
 	"context"
 	"errors"
@@ -120,7 +118,7 @@ const localOpenAttempts = 8
 
 // @ requires ctx != nil && root != nil && localSentinels() && len(p.value) > 0
 // @ requires validFlags(o) && validSecurity(o.Security)
-// @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements pathrs.Reopen
+// @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements linuxReopen
 // @ ensures err == nil ==> result != nil
 func openLocalStream(ctx context.Context, root *os.File, p Path, o OpenOptions, open localOpenFunc, reopen localReopenFunc) (result *os.File, err error) {
 	// @ share result, err
@@ -144,7 +142,7 @@ func finishLocalStream(root *os.File, result **os.File, err *error, p Path, effe
 //
 // @ requires ctx != nil && root != nil && localSentinels() && len(p.value) > 0
 // @ requires validFlags(o) && validSecurity(o.Security)
-// @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements pathrs.Reopen
+// @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements linuxReopen
 // @ ensures err == nil ==> result != nil
 func selectLocalStream(ctx context.Context, root *os.File, p Path, o OpenOptions, open localOpenFunc, reopen localReopenFunc) (result *os.File, effect Effect, err error) {
 	if p.IsRoot() {

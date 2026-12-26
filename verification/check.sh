@@ -325,8 +325,8 @@ sed 's/make(\[\]string, 7)/make([]string, 6)/' op_error.go > "$scratch/fields/op
 field_line=$(line_of op_error.go 'parts[n] = fmt.Sprint(e.Err)')
 
 # A custom As method can report success and leave its target nil.
-sed 's/errors.As(err, \&pe) \&\& pe != nil/errors.As(err, \&pe)/' local_errors_linux.go > "$scratch/local_errors_linux.go"
-as_line=$(line_of local_errors_linux.go 'if errors.As')
+sed 's/if pe != nil \&\& pe.Op/if pe.Op/' local_errors_linux.go > "$scratch/local_errors_linux.go"
+as_line=$(line_of local_errors_linux.go 'if pe != nil')
 
 # Ignoring separator bytes can overflow the final Join even when all fields fit.
 mkdir "$scratch/diagnostic"

@@ -413,12 +413,20 @@ Ordinary reads and writes do not require append or coherence support.
 See [Linux storage assumptions](ARCHITECTURE.md#linux-storage-assumptions)
 for details on layered and network mounts.
 
-Linux prefers a kernel type check or reopening a pinned regular file through
-procfs. When both are unavailable, gofs checks the type before opening and
-again on the opened descriptor. A concurrent replacement can select a different
-regular file. A substituted FIFO or device can briefly open and cause side
-effects. gofs closes it without reading, writing or truncating it. Prevent
-such substitutions if the open itself would be unacceptable.
+When opening an existing file on Linux, gofs asks the kernel to accept
+only regular files. If that check is unavailable, gofs holds a descriptor
+to the file, checks its type and reopens it through procfs. This keeps the
+same file selected across a rename or unlink. If gofs cannot isolate the
+descriptor directory in a private mount, the host must keep mounts under
+`/proc/thread-self/fd` stable during the reopen. An invalid procfs root or
+a file access denial stops the open.
+
+If reopening is also unavailable, for example because `/proc` is missing,
+gofs can look up the name again and check the resulting descriptor. This can
+select a replacement regular file. A substituted FIFO or device can briefly
+open and cause side effects before gofs closes it without reading, writing
+or truncating it. Prevent such substitutions if the open itself would be
+unacceptable.
 
 For `Mkdir`, `CreateSymlink`, `Remove` and `Rename`, Linux holds the
 selected parent directories through the change. A concurrent move can take

@@ -41,6 +41,12 @@ mkdir ext4/shared tmpfs/shared
 chown "$uid:$gid" ext4/shared
 mount --bind ext4/shared tmpfs/shared
 
+# Model a procfs layout on a different filesystem with root inode 1.
+# The numbered entry crosses a mount even though its name is local.
+mkdir -p tmpfs/thread-self/fd/7
+chown "$uid:$gid" tmpfs/thread-self tmpfs/thread-self/fd
+mount --bind ext4/shared tmpfs/thread-self/fd/7
+
 # Put the layers on different filesystems so a writable reopen can
 # change the file's reported device and inode during copy-up.
 mkdir tmpfs/lower ext4/upper ext4/work overlay

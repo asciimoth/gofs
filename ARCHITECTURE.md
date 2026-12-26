@@ -228,23 +228,40 @@ The stream backend accepts regular files. It checks whether
 before using it on a caller-selected name. The probe and open run on the
 same OS thread because syscall filters can be thread-specific. Early kernels
 can silently ignore the flag. On Linux 5.6 and newer with baseline scoped
-lookup, the fallback selects the entry with `O_PATH | O_NOFOLLOW`, checks
-its kind and uses a hardened procfs reopen on that live descriptor. The
-reopen obtains a fresh file description with the requested access to the
-selected object, even after rename or unlink. Neither path needs persistent
-device or inode numbers.
-[Descriptor reopen implementation](https://pkg.go.dev/github.com/cyphar/filepath-securejoin/pathrs-lite#Reopen)
+lookup, the fallback pins the entry with `O_PATH | O_NOFOLLOW` and checks
+its type. Reopening that descriptor through procfs gives the caller a fresh
+file description with the requested access, even after a rename or unlink.
+Neither path needs persistent device or inode numbers for the selected file.
 
-A stream or directory open can report a path error after resolution. The
-backend checks those errors with a scoped lookup before assigning a portable
-code. When the two failures conflict, the error retains both causes.
-If the lookup succeeds, the entry may have changed. For example, a directory
-found after an `ENOENT` cannot explain the stream failure. In that case
-`Classify` returns a nil code and `EffectNone`, and the caller can still
-inspect the original errno.
+The [Linux reopen helper](local_reopen_linux.go) opens `/proc` without
+following symlinks. It requires a procfs directory with root inode 1.
+The goroutine stays on the OS thread that selected the file so
+`thread-self/fd` refers to the same descriptor table. The `openat2`
+lookup allows the relative `thread-self` symlink but rejects magic
+links and mount crossings.
 
-A confirmed unavailable reopen mechanism, such as a missing `/proc`, permits
-one more scoped open of the full name from the bound root. The pin has
+Where permitted, the helper clones just the descriptor directory into
+a detached mount without submounts. Locked mounts elsewhere in `/proc`
+do not prevent this clone. If cloning is denied or unsupported, the
+helper uses the verified directory on the original mount. In either
+case it checks the numbered entry without following it or crossing
+mounts. Only the final `openat` follows the magic link. On `EINTR` the
+helper retries that call in the same directory with the pin still live.
+Without mount isolation, the host must keep mounts at that entry stable
+from the check until the open finishes.
+
+The helper releases the procfs root before cloning and the entry before
+opening the stream, so it needs at most two free descriptors beyond the
+pin. A failed handoff closes the new descriptor and preserves any release
+errors. An invalid procfs root, a missing internal entry, a file access
+denial, an I/O error or multiple independent failures stop the open.
+The final `openat` can return `ENOSYS` or `EOPNOTSUPP` from the selected
+filesystem. The helper records the numbered path in an `os.PathError` so
+these errors cannot trigger a retry by name. For a path error to permit
+a retry, it must come directly from opening `/proc`.
+
+If the reopen mechanism is unavailable, for example because `/proc` is
+missing, gofs can try one more scoped open from the bound root. The pin has
 already passed the type check. This open adds `O_NONBLOCK`, `O_NOFOLLOW` and
 `O_NOCTTY`, omits creation and truncation, and can select a replacement.
 Both descriptor checks require an explicit native regular-file type
@@ -255,13 +272,22 @@ Only the verified writable descriptor can be truncated. A FIFO or device
 substituted during lookup can briefly open and cause side effects before
 rejection. The backend never performs stream I/O on it.
 
-A denial, I/O failure, missing internal fd entry or combination of independent
-failures stops the open with its native diagnostics. Only an observed absence of
-the requested virtual entry can permit nonexclusive creation. A confirmed
-insertion collision returns to scoped selection within a bounded retry budget.
-If a fallback lookup fails and releasing the pin also fails, the call stops
-before creation or truncation. Both errors remain available with `EffectNone`,
-including when a file or symlink has replaced a parent directory.
+Opening a stream or directory by name can report a path error after
+resolution. The backend checks those errors with a scoped lookup before
+assigning a portable code. When the two failures conflict, the error retains
+both causes.
+If the lookup succeeds, the entry may have changed. For example, a directory
+found after an `ENOENT` cannot explain the stream failure. In that case
+`Classify` returns a nil code and `EffectNone`, and the caller can still
+inspect the original errno.
+
+Nonexclusive creation requires an observed absence of the requested virtual
+entry. A confirmed insertion collision returns to scoped selection within
+a bounded retry budget. If a fallback lookup fails and releasing the pin
+also fails, the call stops before creation or truncation. Both errors
+remain available with `EffectNone`, including when a file or symlink has
+replaced a parent directory.
+
 The insertion syscall can publish the name before a stream-open failure.
 If the syscall result leaves publication uncertain, the adapter returns
 `EffectUnknown` and leaves the slot alone.
@@ -330,8 +356,9 @@ Each requirement applies only to the operations that use it.
   file under names inside and outside the tree. There is no isolation from
   a host or filesystem that violates these assumptions.
 - **Ordinary streams.** Independent opens need independent offsets and
-  normal regular-file reads and writes. Only pinned reopening uses procfs.
-  Truncation requires `ftruncate` on the selected file.
+  normal regular-file reads and writes. Only pinned reopening requires
+  procfs for stream access. Truncation requires `ftruncate` on the selected
+  file.
 - **Creation.** Every new regular file is claimed with `O_CREAT | O_EXCL`, including
   the insertion step of nonexclusive creation. The mount must reserve a
   vacant name atomically, report a collision without changing the occupant
@@ -368,9 +395,18 @@ also ran as an unprivileged user on tmpfs with procfs in x86-64 VMs running Linu
 test binary. A syscall trace on Linux 7.3.7 confirmed that
 `OPENAT2_REGULAR` opened a regular file and refused a FIFO. Controlled tests
 check that procfs reopen keeps independent offsets and truncates only the
-pinned file after name reuse. For `Open`, moving a parent after the parent
-lookup leaves the moved directory untouched. Creation succeeds in a replacement
-directory and fails for a replacement symlink.
+pinned file after name reuse. Moving a parent after the parent lookup leaves
+the moved directory untouched. Creation succeeds in a replacement directory
+and fails for a replacement symlink.
+
+The [procfs tests](local_procfs_linux_test.go) check that an invalid
+root or a failed clone with `EIO` releases the pin and leaves the file
+intact. A subprocess with at most two free descriptor slots checks cleanup
+after failed and repeated successful reopens. Where `statx` reports mount
+IDs, the tests distinguish a detached mount from reuse of the original
+directory. On Linux 7.3.7 the unprivileged run reused the procfs mount.
+Running the same test binary under `unshare -Urnm` produced a distinct
+mount ID and passed the pinned reopen and descriptor limit tests.
 
 `just test-mounts` checks direct and nested creation under umask `0027` on
 ext4, XFS, Btrfs, tmpfs, ramfs and OverlayFS in a private mount namespace.
@@ -383,8 +419,11 @@ Each mount fixture runs the same suite. It covers cursor independence,
 overwriting part of a file, truncation and regrowth, denied I/O, empty
 writes in append mode and concurrent append. Directory cases check
 resumption after cancellation, parent close and raw names across batches.
-A separate OverlayFS case forces the procfs fallback and writes a
-lower-layer file through the overlay.
+A separate OverlayFS case requires a pinned reopen. It checks that an
+append updates the upper layer and the overlay while preserving the
+lower-layer file. A tmpfs fixture with the same root inode number and
+directory layout as procfs checks filesystem validation.
+The entry check rejects a bind mount at a numbered slot in that fixture.
 The ext4 fixture uses 1 KiB blocks to check that a target rejected by the
 filesystem's symlink limit gives `ErrInvalidLink` and leaves the slot vacant.
 Another case writes through a bind mount and observes the change through
@@ -801,7 +840,7 @@ classifier's comparability and effect bounds for native error chains.
 ### Proof assumptions and the memory backend
 
 The proof relies on the runtime, standard library and OS contracts. The raw
-syscall adapters, flag construction, procfs reopen dependency, metadata
+syscall adapters, flag construction, procfs reopen helper, metadata
 sampling, reflection (including typed-nil context detection), and external
 error formatting remain outside the source proof. Gobra checks Linux diagnostic
 construction, including the pointer check after a successful `errors.As`,

@@ -68,6 +68,9 @@ func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) (ent
 requires dir != nil
 func linuxDup(dir *os.File) (fd *os.File, err error)
 
+requires pin != nil
+func linuxReopen(pin *os.File, flags int) (*os.File, error)
+
 func streamFlags(o OpenOptions) localStreamFlags
 
 requires f != nil

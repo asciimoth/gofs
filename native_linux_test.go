@@ -243,7 +243,7 @@ func TestLocalOpenPathLimit(t *testing.T) {
 	// The relative operand must fit together with its terminating NUL.
 	// A missing parent would mask an oversized operand if selected first.
 	const prefix = "missing/"
-	for _, size := range []int{unix.PathMax - 1, unix.PathMax} {
+	for _, size := range []int{unix.PathMax - 1, unix.PathMax, unix.PathMax + 1} {
 		p := gofs.MustPath("/" + prefix + strings.Repeat("a", size-len(prefix)))
 		for _, opts := range []gofs.OpenOptions{
 			{Read: true},

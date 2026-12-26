@@ -55,7 +55,7 @@
           proxyVendor = true;
           # Include the full graph for module commands in the offline shell.
           modPostBuild = "go mod download all";
-          vendorHash = "sha256-eTXhre4CgYdCnq8x2EsBIaXrG2jhn551fhSY3ct9HcA=";
+          vendorHash = "sha256-WssK/dKJa82w32mRbi95BrnF1F0Ug/BF8sQ536gHa4U=";
         }).goModules;
       goEnv = system: {
         GOTOOLCHAIN = "local";

@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 	"golang.org/x/sys/unix"
 )
 
@@ -214,7 +213,7 @@ func checkRetiredSelection(t *testing.T, stage string, cause error) {
 			t.Fatal(openErr)
 		}
 		opts := OpenOptions{Write: true, Create: true, Exclusive: stage == "parent"}
-		result, err = openLocalStream(context.Background(), root, p, opts, open, pathrs.Reopen)
+		result, err = openLocalStream(context.Background(), root, p, opts, open, linuxReopen)
 	}
 	if result != nil {
 		result.Close()
@@ -395,7 +394,7 @@ func TestLinuxComponentLengthRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, err := openLocalStream(context.Background(), root, MustPath("/long"), opts, open, pathrs.Reopen)
+		f, err := openLocalStream(context.Background(), root, MustPath("/long"), opts, open, linuxReopen)
 		if f != nil {
 			f.Close()
 			t.Fatal("length refusal returned a file")
@@ -428,7 +427,7 @@ func TestLinuxOpenKeepsConfirmationFailure(t *testing.T) {
 				}
 			}
 			f, err := openLocalStream(context.Background(), root, MustPath("/file"),
-				OpenOptions{Read: true, Create: true}, open, pathrs.Reopen)
+				OpenOptions{Read: true, Create: true}, open, linuxReopen)
 			if f != nil {
 				t.Fatal(f)
 			}
@@ -491,7 +490,7 @@ func TestLinuxOpenConfirmsEntryKind(t *testing.T) {
 				}
 			}
 			opts := OpenOptions{Write: true, Create: true, Truncate: true}
-			f, err := openLocalStream(context.Background(), root, MustPath("/"+tc.name), opts, open, pathrs.Reopen)
+			f, err := openLocalStream(context.Background(), root, MustPath("/"+tc.name), opts, open, linuxReopen)
 			if f != nil {
 				f.Close()
 				t.Fatal("failed open returned a handle")
@@ -764,7 +763,7 @@ func TestLinuxOpenReleaseAfterSelection(t *testing.T) {
 			return selected, nil
 		}
 		p := MustPath("/file")
-		f, err := openLocalStream(context.Background(), root, p, OpenOptions{Write: true, Truncate: truncate}, open, pathrs.Reopen)
+		f, err := openLocalStream(context.Background(), root, p, OpenOptions{Write: true, Truncate: truncate}, open, linuxReopen)
 		if f != nil || selected == nil || selected.Fd() != ^uintptr(0) {
 			t.Fatalf("release failure returned %v, selected %v", f, selected)
 		}
@@ -806,7 +805,7 @@ func TestLinuxFailureAfterInsertion(t *testing.T) {
 				}
 				return nil, errno
 			}
-			h, err := openLocalStream(context.Background(), root, MustPath("/new"), OpenOptions{Write: true, Create: true}, open, pathrs.Reopen)
+			h, err := openLocalStream(context.Background(), root, MustPath("/new"), OpenOptions{Write: true, Create: true}, open, linuxReopen)
 			if h != nil {
 				h.Close()
 				t.Fatal("failed insertion returned a handle")
@@ -891,7 +890,7 @@ func checkScopedRetries(t *testing.T, stage, retries byte, failLookup bool) {
 		// Exercise the occupied-slot check for an unsupported policy.
 		o.Security.Owner = OptionalPrincipal{Set: true, Value: PrincipalID{Authority: "test", Scheme: "id", ID: "7"}}
 	}
-	f, err := openLocalStream(context.Background(), root, p, o, open, pathrs.Reopen)
+	f, err := openLocalStream(context.Background(), root, p, o, open, linuxReopen)
 	if f != nil {
 		t.Fatal("lookup returned a file")
 	}
@@ -900,6 +899,10 @@ func checkScopedRetries(t *testing.T, stage, retries byte, failLookup bool) {
 	}
 	if failures == localOpenAttempts {
 		expectLinuxFailure(t, err, nil, syscall.EAGAIN, EffectNone)
+		var op *OpError
+		if !errors.As(err, &op) || op.Op != "Open" || op.Path != p || op.Stage != "retry" {
+			t.Fatalf("retry exhaustion for %v returned %v", p, err)
+		}
 	} else if failLookup {
 		expectLinuxFailure(t, err, nil, syscall.EIO, EffectNone)
 	} else {
@@ -943,7 +946,7 @@ func TestLinuxNestedCreateAfterParentMove(t *testing.T) {
 					return fd, err
 				}
 				opts := OpenOptions{Write: true, Create: true, Exclusive: exclusive}
-				f, err := openLocalStream(context.Background(), root, MustPath("/parent/new"), opts, open, pathrs.Reopen)
+				f, err := openLocalStream(context.Background(), root, MustPath("/parent/new"), opts, open, linuxReopen)
 				if !moved {
 					t.Fatal("did not move the parent")
 				}
@@ -1376,7 +1379,7 @@ func TestLinuxRetainedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer replacement.Close()
-	f, err := openLocalStream(context.Background(), root, p, OpenOptions{Read: true, RegularOnly: true}, linuxOpenat2, pathrs.Reopen)
+	f, err := openLocalStream(context.Background(), root, p, OpenOptions{Read: true, RegularOnly: true}, linuxOpenat2, linuxReopen)
 	if err != nil {
 		t.Fatal(err)
 	}

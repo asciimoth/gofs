@@ -73,13 +73,21 @@ func linuxLookupFailure(op string, p Path, stage string, cause error) (result *O
 func localReopenError(p Path, err error) (result error) {
 	var code error
 	var pe *os.PathError // @ addressable: pe
-	switch singleCause(err) {
+	leaf := singleCause(err)
+	switch leaf {
 	case os.ErrPermission, syscall.EPERM, syscall.EACCES, syscall.EROFS:
 		code = ErrPermission
-	case ErrNotSupported, syscall.ENOSYS, syscall.EOPNOTSUPP:
+	case ErrNotSupported:
 		code = ErrNotSupported
-	case os.ErrNotExist, syscall.ENOENT, syscall.ENOTDIR:
-		if errors.As(err, &pe) && pe != nil && pe.Op == "open" && pe.Path == "/proc" {
+	case os.ErrNotExist, syscall.ENOENT, syscall.ENOTDIR, syscall.ENOSYS, syscall.EOPNOTSUPP:
+		// Only a direct error from opening /proc establishes that the
+		// root is unavailable. A nested failure may concern the selected
+		// file or a missing internal entry.
+		if errors.As(err, &pe) {
+			if pe != nil && pe.Op == "open" && pe.Path == "/proc" && sameError(pe.Err, leaf) {
+				code = ErrNotSupported
+			}
+		} else if leaf == syscall.ENOSYS || leaf == syscall.EOPNOTSUPP {
 			code = ErrNotSupported
 		}
 	}

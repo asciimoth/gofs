@@ -6,8 +6,6 @@ import (
 	"os"
 	"sync"
 	"syscall"
-
-	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 )
 
 type localFS struct {
@@ -54,7 +52,7 @@ func (v *localFS) Open(ctx context.Context, p Path, o OpenOptions /*@ , ghost q 
 	if err != nil {
 		return nil, err
 	}
-	fd, err := openLocalStream(ctx, root, p, o, linuxOpenat2, pathrs.Reopen)
+	fd, err := openLocalStream(ctx, root, p, o, linuxOpenat2, linuxReopen)
 	if err != nil {
 		return nil, err
 	}

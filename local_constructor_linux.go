@@ -18,9 +18,11 @@ package gofs
 // The filesystem must honor the Linux operations used by each call.
 // Streams require regular files and independent open descriptions. Linux
 // prefers OPENAT2_REGULAR, then reopening a pinned file through procfs.
-// When both are unavailable, it checks the type before and after a scoped
-// nonblocking open. A replacement regular file can be selected. A substituted
-// FIFO or device can briefly open and cause side effects before rejection.
+// If gofs cannot clone the descriptor directory into a private mount, the
+// host must keep mounts under /proc/thread-self/fd stable during the reopen.
+// If reopening is also unavailable, gofs checks the type before and after
+// a scoped nonblocking open. It can select a replacement regular file. A
+// substituted FIFO or device can briefly open and cause side effects.
 // Prevent such substitutions if even opening a special file is unacceptable.
 //
 // Creating a file requires atomic O_CREAT|O_EXCL and any requested access

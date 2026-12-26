@@ -1,7 +1,5 @@
 package gofs
 
-/*@ import pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite" @*/
-
 import (
 	"context"
 	"errors"
@@ -21,7 +19,7 @@ type localReopenFunc = func(*os.File, int) (*os.File, error)
 // reopen mechanism permits a new lookup by name after checking the pin.
 //
 // @ requires ctx != nil && root != nil && localSentinels() && open != nil && open implements linuxOpenat2
-// @ requires reopen != nil && reopen implements pathrs.Reopen
+// @ requires reopen != nil && reopen implements linuxReopen
 // @ ensures err == nil ==> result != nil
 func openExistingLocal(ctx context.Context, root *os.File, p Path, flags localStreamFlags, open localOpenFunc, reopen localReopenFunc) (result *os.File, err error) {
 	// @ share result, err
@@ -45,9 +43,9 @@ func openExistingLocal(ctx context.Context, root *os.File, p Path, flags localSt
 		return nil, err
 	}
 
-	/*@ requires pin != nil && reopen != nil && reopen implements pathrs.Reopen
+	/*@ requires pin != nil && reopen != nil && reopen implements linuxReopen
 	  outline ( @*/
-	f, reopenErr := reopen(pin, flags.reopen) /*@ as pathrs.Reopen @*/
+	f, reopenErr := reopen(pin, flags.reopen) /*@ as linuxReopen @*/
 	/*@ ) @*/
 	fd, err := checkedLocalFD(f, reopenErr)
 	if err == nil {

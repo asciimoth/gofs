@@ -1,14 +1,16 @@
 package gofs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
+	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 
-	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 	"golang.org/x/sys/unix"
 )
 
@@ -40,6 +42,24 @@ func TestLocalStreamRequiresRegularType(t *testing.T) {
 	}
 }
 
+func TestLocalCanceledOpenDiagnostic(t *testing.T) {
+	root, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := newLocalView(root)
+	defer view.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p := MustPath("/file")
+	file, err := view.Open(ctx, p, OpenOptions{Read: true})
+	var op *OpError
+	if file != nil || !errors.As(err, &op) || op.Op != "Open" || op.Stage != "context" || op.Path != p {
+		t.Fatalf("expected canceled Open for %v, got %v, %v", p, file, err)
+	}
+	expectLinuxFailure(t, err, nil, context.Canceled, EffectNone)
+}
+
 func TestLocalPinnedReopen(t *testing.T) {
 	host := t.TempDir()
 	target := host + "/file"
@@ -66,7 +86,7 @@ func TestLocalPinnedReopen(t *testing.T) {
 		if err := os.WriteFile(target, []byte("replacement"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		reader, err = pathrs.Reopen(pin, syscall.O_RDONLY)
+		reader, err = linuxReopen(pin, syscall.O_RDONLY)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,13 +95,21 @@ func TestLocalPinnedReopen(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		return pathrs.Reopen(pin, flags)
+		return linuxReopen(pin, flags)
 	}
 	h, err := openLocalStream(context.Background(), root, MustPath("/file"), OpenOptions{Read: true, Write: true, Truncate: true, Create: true}, withoutRegularFlag, reopen)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer h.Close()
+	for _, file := range []*os.File{reader, h} {
+		if flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+			t.Fatalf("reopened descriptor flags = %#x, %v", flags, err)
+		}
+		if file.Name() != "<local>" {
+			t.Fatalf("reopened descriptor name = %q, want a virtual label", file.Name())
+		}
+	}
 	if st, err := original.Stat(); err != nil || st.Size() != 0 {
 		t.Fatal(st, err)
 	}
@@ -100,11 +128,117 @@ func TestLocalPinnedReopen(t *testing.T) {
 	}
 }
 
-// Some wrappers expose a typed nil through errors.As. Its fields are unavailable.
-type missingPathError struct{}
+// An unavailable facility permits a retry only if it returned no stream.
+// A partial handoff must close the stream and stop before truncation.
+func TestLocalReopenPartialHandoff(t *testing.T) {
+	host := t.TempDir()
+	path := host + "/file"
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream *os.File
+	reopen := func(pin *os.File, flags int) (*os.File, error) {
+		file, err := linuxReopen(pin, flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream = file
+		return file, unix.EOPNOTSUPP
+	}
+	opts := OpenOptions{Write: true, Create: true, Truncate: true}
+	file, err := openLocalStream(context.Background(), root, MustPath("/file"), opts, withoutRegularFlag, reopen)
+	if file != nil {
+		file.Close()
+		t.Fatal("returned a stream after a failed handoff")
+	}
+	expectLinuxFailure(t, err, ErrNotSupported, unix.EOPNOTSUPP, EffectNone)
+	if stream == nil || stream.Fd() != ^uintptr(0) {
+		t.Fatal("expected the partially acquired stream to be closed")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
+		t.Fatalf("file after failed handoff = %q, %v", got, err)
+	}
+}
 
-func (missingPathError) Error() string { return "missing" }
-func (missingPathError) Unwrap() error { return syscall.ENOENT }
+func FuzzLocalPinnedReopen(f *testing.F) {
+	modes := []struct {
+		opts OpenOptions
+		want int
+	}{
+		{OpenOptions{Read: true}, unix.O_RDONLY},
+		{OpenOptions{Write: true, Append: true}, unix.O_WRONLY | unix.O_APPEND},
+		{OpenOptions{Read: true, Write: true}, unix.O_RDWR},
+		{OpenOptions{Write: true}, unix.O_WRONLY},
+		{OpenOptions{Read: true, Write: true, Append: true}, unix.O_RDWR | unix.O_APPEND},
+	}
+	for i := range modes {
+		f.Add([]byte("original"), []byte("updated"), uint8(i))
+	}
+	f.Fuzz(func(t *testing.T, data, payload []byte, access uint8) {
+		if len(data) > 65536 || len(payload) > 65536 {
+			return
+		}
+		path := t.TempDir() + "/file"
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		pin, err := os.OpenFile(path, linuxLstatFlags, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pin.Close()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		mode := modes[int(access)%len(modes)]
+		reopenFlags := streamFlags(mode.opts).reopen
+		if want := mode.want | unix.O_NOCTTY | unix.O_LARGEFILE; reopenFlags != want {
+			t.Fatalf("reopen request = %#x, want %#x", reopenFlags, want)
+		}
+		file, err := linuxReopen(pin, reopenFlags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+		const accessFlags = unix.O_ACCMODE | unix.O_APPEND | unix.O_NONBLOCK
+		if err != nil || flags&accessFlags != mode.want {
+			t.Fatalf("reopen flags = %#x, %v, want access flags %#x", flags, err, mode.want)
+		}
+		if mode.opts.Write {
+			if n, err := file.Write(payload); n != len(payload) || err != nil {
+				t.Fatalf("write = %d, %v, want %d bytes", n, err, len(payload))
+			}
+		}
+		// Each reopen starts with a fresh offset, even after I/O on another handle.
+		reader, err := linuxReopen(pin, unix.O_RDONLY)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		want := data
+		if mode.opts.Append {
+			want = append(bytes.Clone(data), payload...)
+		} else if mode.opts.Write {
+			want = append(bytes.Clone(payload), data[min(len(data), len(payload)):]...)
+		}
+		if got, err := io.ReadAll(reader); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reopened content has %d bytes, want %d bytes with matching content, read error %v", len(got), len(want), err)
+		}
+	})
+}
+
+// Some wrappers expose a typed nil through errors.As. Its fields are unavailable.
+type missingPathError struct{ cause error }
+
+func (missingPathError) Error() string   { return "missing" }
+func (e missingPathError) Unwrap() error { return e.cause }
 func (missingPathError) As(target any) bool {
 	if p, ok := target.(**os.PathError); ok {
 		*p = nil
@@ -116,22 +250,50 @@ func (missingPathError) As(target any) bool {
 func FuzzLocalReopenFailure(f *testing.F) {
 	cases := []struct{ cause, code error }{
 		{syscall.ENOENT, nil},
-		{missingPathError{}, nil},
+		{syscall.ENOTDIR, nil},
+		{os.ErrNotExist, nil},
+		{missingPathError{syscall.ENOENT}, nil},
+		{missingPathError{syscall.EOPNOTSUPP}, nil},
+		{errInvalidProcRoot, nil},
+		{os.NewSyscallError("open procfs fd directory", syscall.EXDEV), nil},
+		{os.NewSyscallError("check procfs fd entry", syscall.ENOENT), nil},
+		{os.NewSyscallError("check procfs fd entry", syscall.EAGAIN), nil},
+		{os.NewSyscallError("check procfs fd entry", syscall.EXDEV), nil},
+		{os.NewSyscallError("open procfs fd directory", syscall.ENOSYS), ErrNotSupported},
+		{os.NewSyscallError("check procfs fd entry", syscall.EOPNOTSUPP), ErrNotSupported},
+		{os.NewSyscallError("open procfs fd directory", syscall.EMFILE), nil},
 		{syscall.EIO, nil},
 		{syscall.EACCES, ErrPermission},
+		{syscall.EPERM, ErrPermission},
+		{syscall.EROFS, ErrPermission},
+		{os.ErrPermission, ErrPermission},
 		{&os.PathError{Op: "open", Path: "/proc", Err: syscall.ENOENT}, ErrNotSupported},
+		{&os.PathError{Op: "open", Path: "/proc", Err: os.ErrNotExist}, ErrNotSupported},
+		{&os.PathError{Op: "open", Path: "/proc", Err: syscall.ENOSYS}, ErrNotSupported},
+		{&os.PathError{Op: "open", Path: "/proc", Err: syscall.EOPNOTSUPP}, ErrNotSupported},
+		{&os.PathError{Op: "open", Path: "/proc", Err: syscall.EMFILE}, nil},
 		{ErrNotSupported, ErrNotSupported},
 		{syscall.ENOSYS, ErrNotSupported},
 		{syscall.EOPNOTSUPP, ErrNotSupported},
 		{&os.PathError{Op: "open", Path: "/proc", Err: syscall.ENOTDIR}, ErrNotSupported},
 		{errors.Join(syscall.EACCES, syscall.EIO), nil},
 		{errors.Join(ErrNotSupported, syscall.EIO), nil},
+		{errors.Join(syscall.ENOSYS, syscall.EIO), nil},
 		{errors.Join(&os.PathError{Op: "open", Path: "/proc", Err: syscall.EIO}, syscall.ENOENT), nil},
 		{errors.Join(&os.PathError{Op: "open", Path: "/proc", Err: syscall.ENOENT}), ErrNotSupported},
 		{&os.PathError{Op: "stat", Path: "/proc", Err: syscall.ENOENT}, nil},
 		{&os.PathError{Op: "lstat", Path: "/proc", Err: syscall.ENOENT}, nil},
 		{&os.PathError{Op: "open", Path: "/dev/fd", Err: syscall.ENOENT}, nil},
+		{&os.PathError{Op: "close", Path: "/proc", Err: syscall.ENOENT}, nil},
+		{&os.PathError{Op: "close", Path: "/proc", Err: syscall.EOPNOTSUPP}, nil},
 		{&os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.ENOENT}, nil},
+		{&os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.EAGAIN}, nil},
+		{&os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.ENOSYS}, nil},
+		{&os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.EOPNOTSUPP}, nil},
+		// An outer path label must not turn an internal failure into
+		// evidence that the procfs root itself is unavailable.
+		{&os.PathError{Op: "open", Path: "/proc", Err: os.NewSyscallError("check procfs fd entry", syscall.ENOENT)}, nil},
+		{&os.PathError{Op: "open", Path: "/proc", Err: &os.PathError{Op: "open", Path: "/proc/thread-self/fd/7", Err: syscall.EOPNOTSUPP}}, nil},
 	}
 	for i := range cases {
 		f.Add(uint8(i), []byte("retained"))
@@ -148,44 +310,61 @@ func FuzzLocalReopenFailure(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		tc := cases[int(which)%len(cases)]
+		calls := 0
 		open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
 			if flags&syscall.O_CREAT != 0 {
 				t.Fatal("reopen failure led to insertion")
 			}
+			if calls != 0 && tc.code != ErrNotSupported {
+				t.Fatalf("retried lookup of %q after reopen failure: %v", name, tc.cause)
+			}
 			return withoutRegularFlag(dir, name, flags, mode)
 		}
-		tc := cases[int(which)%len(cases)]
-		calls := 0
+		// Make a retry observable even when the original file was empty.
+		const replacement = "replacement"
 		reopen := func(*os.File, int) (*os.File, error) {
 			calls++
+			if err := os.Rename(host+"/file", host+"/original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(host+"/file", []byte(replacement), 0600); err != nil {
+				t.Fatal(err)
+			}
 			return nil, tc.cause
 		}
-		h, err := openLocalStream(context.Background(), root, MustPath("/file"), OpenOptions{Write: true, Create: true, Truncate: true}, open, reopen)
+		p := MustPath("/file")
+		opts := OpenOptions{Write: true, Create: true, Truncate: true}
+		h, err := openLocalStream(context.Background(), root, p, opts, open, reopen)
+		if calls != 1 {
+			t.Fatalf("reopen called %d times, want once", calls)
+		}
+		want := replacement
 		if tc.code == ErrNotSupported {
-			// The unavailable reopen is internal. A checked open by name
-			// can still truncate the existing regular file.
-			if h == nil || err != nil || calls != 1 {
-				t.Fatal(h, err, calls)
+			// Only a checked open by name can truncate the replacement.
+			want = ""
+			if h == nil || err != nil {
+				t.Fatalf("fallback after %v returned %v, %v", tc.cause, h, err)
 			}
 			if err := h.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := os.ReadFile(host + "/file"); err != nil || len(got) != 0 {
-				t.Fatal(got, err)
+		} else {
+			if h != nil {
+				h.Close()
+				t.Fatalf("returned a stream after %v", tc.cause)
 			}
-			return
+			expectLinuxFailure(t, err, tc.code, tc.cause, EffectNone)
+			var op *OpError
+			if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "reopen selected file" || op.Path != p {
+				t.Fatal(err)
+			}
 		}
-		if h != nil || calls != 1 {
-			t.Fatal(h, calls)
+		if got, err := os.ReadFile(host + "/file"); err != nil || string(got) != want {
+			t.Fatalf("replacement after %v = %q, %v, want %q", tc.cause, got, err, want)
 		}
-		expectLinuxFailure(t, err, tc.code, tc.cause, EffectNone)
-		var op *OpError
-		if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "reopen selected file" || op.Path != MustPath("/file") {
-			t.Fatal(err)
-		}
-		got, err := os.ReadFile(host + "/file")
-		if err != nil || string(got) != string(data) {
-			t.Fatal(err)
+		if got, err := os.ReadFile(host + "/original"); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("original changed after %v (got %d bytes, want %d, read error %v)", tc.cause, len(got), len(data), err)
 		}
 	})
 }
@@ -194,7 +373,7 @@ func FuzzLocalReopenFailure(f *testing.F) {
 // mutation: canceling before commit preserves the file or vacant slot, while
 // canceling after a successful insertion still hands the opened file back.
 func TestLocalCancellationAtCommit(t *testing.T) {
-	for _, phase := range []string{"before truncate", "before create", "after create"} {
+	for _, phase := range []string{"before by-name fallback", "before truncate", "before create", "after create"} {
 		t.Run(phase, func(t *testing.T) {
 			host := t.TempDir()
 			root, err := os.Open(host)
@@ -206,13 +385,16 @@ func TestLocalCancellationAtCommit(t *testing.T) {
 			cause := errors.New("selection finished")
 			defer cancel(nil)
 			opts := OpenOptions{Write: true, Create: true}
-			if phase == "before truncate" {
+			if phase == "before truncate" || phase == "before by-name fallback" {
 				opts.Truncate = true
 				if err = os.WriteFile(host+"/file", []byte("original"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			open := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+				if phase == "before by-name fallback" && name == "file" && flags&linuxPath == 0 {
+					t.Fatal("attempted by-name fallback after cancellation")
+				}
 				f, err := withoutRegularFlag(dir, name, flags, mode)
 				if name == "file" && err == syscall.ENOENT && phase == "before create" {
 					cancel(cause)
@@ -223,7 +405,11 @@ func TestLocalCancellationAtCommit(t *testing.T) {
 				return f, err
 			}
 			reopen := func(pin *os.File, flags int) (*os.File, error) {
-				f, err := pathrs.Reopen(pin, flags)
+				if phase == "before by-name fallback" {
+					cancel(cause)
+					return nil, ErrNotSupported
+				}
+				f, err := linuxReopen(pin, flags)
 				if err == nil {
 					cancel(cause)
 				}
@@ -249,7 +435,7 @@ func TestLocalCancellationAtCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 				var op, nested *OpError
-				if !errors.As(err, &op) || op.Stage != "context" || errors.As(op.Err, &nested) {
+				if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "context" || op.Path != path || errors.As(op.Err, &nested) {
 					t.Fatalf("expected a single cancellation diagnostic, got %v", err)
 				}
 			}
@@ -259,7 +445,7 @@ func TestLocalCancellationAtCommit(t *testing.T) {
 				if !errors.Is(err, os.ErrNotExist) {
 					t.Fatal(data, err)
 				}
-			case "before truncate":
+			case "before truncate", "before by-name fallback":
 				if err != nil || string(data) != "original" {
 					t.Fatal(data, err)
 				}
@@ -350,11 +536,20 @@ func TestLocalPinnedReopenDenial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := openLocalStream(context.Background(), root, MustPath("/denied"), OpenOptions{Write: true, Truncate: true, Create: true}, withoutRegularFlag, pathrs.Reopen)
+	var entry string
+	reopen := func(pin *os.File, flags int) (*os.File, error) {
+		entry = "/proc/thread-self/fd/" + strconv.FormatUint(uint64(pin.Fd()), 10)
+		return linuxReopen(pin, flags)
+	}
+	h, err := openLocalStream(context.Background(), root, MustPath("/denied"), OpenOptions{Write: true, Truncate: true, Create: true}, withoutRegularFlag, reopen)
 	if h != nil {
 		t.Fatal(h)
 	}
 	expectLinuxFailure(t, err, ErrPermission, os.ErrPermission, EffectNone)
+	var pe *os.PathError
+	if !errors.As(err, &pe) || pe.Op != "open" || pe.Path != entry {
+		t.Fatalf("expected open diagnostic for %q, got %v", entry, err)
+	}
 	if err = os.Chmod(target, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -507,12 +702,17 @@ func TestLocalFallbackAndPinCloseFailure(t *testing.T) {
 				return nil, ErrNotSupported
 			}
 			opts := OpenOptions{Write: true, Truncate: true, Create: true}
-			f, err := openLocalStream(context.Background(), root, MustPath("/dir/file"), opts, withoutRegularFlag, reopen)
+			p := MustPath("/dir/file")
+			f, err := openLocalStream(context.Background(), root, p, opts, withoutRegularFlag, reopen)
 			if f != nil {
 				f.Close()
 				t.Fatal("returned a file after a failed release")
 			}
 			expectLinuxFailure(t, err, nil, tc.cause, EffectNone)
+			var op *OpError
+			if !errors.As(err, &op) || op.Op != "Open" || op.Stage != "release" || op.Path != p {
+				t.Fatalf("expected Open release diagnostic for %v, got %v", p, err)
+			}
 			if !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("lost pin close error in %v", err)
 			}
