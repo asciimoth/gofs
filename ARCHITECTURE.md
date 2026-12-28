@@ -1114,8 +1114,11 @@ The controls cover several kinds of mistakes.
 
 ## Planned v1 interfaces
 
+The [temporary plan before macOS](docs/pre-macos-plan.md) covers Linux
+fallback and procfs tests, shared filesystem race cases, combined coverage
+and `OpenLocalFromFile` for binding a view to a supplied directory.
 The [roadmap](docs/filesystem-abstraction-design.md#implementation-sequence)
-continues with the native macOS backend. Extensions cover
+then continues with the native macOS backend. Extensions cover
 atomic publication, stable identity, durability, locking and Go's optional
 seeking and positioned I/O interfaces. Append handles omit `io.WriterAt`.
 

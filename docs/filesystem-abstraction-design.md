@@ -16,7 +16,7 @@ acceptance criteria. The [verification plan](#verification-plan) identifies the
 first proofs and their assumptions. Each platform support claim requires
 evidence for the operation and configuration named. The
 [package overview](../ARCHITECTURE.md) describes the current API, the
-memory and Linux backends, and the checks that cover them.
+memory, Linux and Windows backends, and the checks that cover them.
 
 ## 1. Design in brief
 
@@ -84,6 +84,7 @@ entry point in the v1 proposal.
 ```go
 func NewMemory() FS
 func OpenLocal(root string, opts LocalOptions) (FS, error)
+func OpenLocalFromFile(dir *os.File, opts LocalOptions) (FS, error)
 func ReadOnly(ctx context.Context, base FS) (FS, error)
 
 type Mount struct {
@@ -98,6 +99,7 @@ func NewMountFS(ctx context.Context, base FS, mounts []Mount) (FS, error)
 | --- | --- |
 | `NewMemory()` | An empty, writable, volatile tree. Each call has its own root and storage. |
 | `OpenLocal(hostDir, LocalOptions{})` | A view of the selected host directory. Pass `""` or `"/"` for the filesystem root, including the [virtual drive tree on Windows](#windows-virtual-root). See [native construction](#native-construction-and-traversal). |
+| `OpenLocalFromFile(dir, LocalOptions{})` | An independent view of the supplied native directory on supporting platforms. The caller retains `dir`. See [binding an open directory](#binding-an-open-directory). |
 | `ReadOnly(ctx, base)` | A read-only view of the same directory. Acquire an independent root reference with `base.Sub(ctx, Root())` and apply the [wrapper policy](#wrapping-optional-operations) to every view and handle issued. |
 | `NewMountFS(ctx, base, mounts)` | A composite that owns its base and child references. It copies the table at construction. The caller can reuse the input slice and close its original views. See [mount construction](#6-mounts-and-composite-namespaces). |
 
@@ -1366,6 +1368,32 @@ receiver argument removed. For example, an atomic writer implements
 `io.Seeker`, `io.ReaderAt`, and `io.WriterAt`. Handles expose each standard
 interface only when the operation is available in their open mode.
 
+#### Proposed namespace extensions
+
+In milestone 10 add `Exchange` as an optional operation separate from
+`RenameOptions`. It atomically swaps two existing literal entries in one
+view. A successful swap preserves both objects and their open handles.
+Two separate lookups can straddle the swap. There is no durability guarantee.
+Never emulate it with a sequence of renames. Use a native exchange primitive
+or one indivisible memory namespace update.
+
+Validate both paths before lookup. Apply the root and parent rules of
+`RenameAtomic` and require both final entries to exist. For identical paths
+check the same existence and authority as an identical-path rename. A
+confirmed no-op changes nothing. If the method is absent, apply the
+missing `RenameAtomic` probes with both operands treated as sources before
+returning `ErrNotSupported`. Read-only views deny the change. Mounts protect
+both operands and require a single route.
+Record both names in failures and never replay an uncertain exchange.
+
+For milestone 13, evaluate optional `HardLink` for an existing regular file
+and a vacant destination in the same view. Require a literal source and
+atomic vacancy enforcement. Both names must share subsequent writes.
+Removing one leaves the other usable. A copy cannot supply this guarantee.
+Before adoption qualify source selection under replacement, alias identity,
+permissions, link counts where observable and refusal across routes.
+Keep both proposals outside the required `FS` method set.
+
 ### Dispatch and error precedence
 
 Validate the syntax of all operands and option combinations first, including on
@@ -1644,6 +1672,23 @@ to `/a`, so the result is `/a/x` if that entry exists. If `/a/b` is a regular
 file, `..` fails with `ErrNotDir`. Lexically cleaning the original expression
 would incorrectly produce `/x` in both cases.
 
+#### Internal partial resolution
+
+Share the component walk between ordinary resolution and recursive creation
+in milestone 12. Internally retain the resolved virtual prefix, pending
+components, directory requirements from expanded targets, remaining hop
+budget and the exact failing step. Distinguish an absent component from
+a non-directory, a failed link read and a missing CWD. Only the applicable
+creation rule may consume an absence. Never clean the remaining expression
+or restart the hop budget when returning from a nested expansion.
+
+For example, let `/a` store `b/c`, `/b/c` store `../d`, and `/d` store
+`e/../missing/leaf`. With `/e` a directory and `/missing` absent, following
+`/a/..` encounters the missing component before it can pop `leaf`.
+With explicit following, `MkdirAll("/a")` can create both missing levels.
+If `/e` is a file the walk stops there with `ErrNotDir`. Keep this state
+private. Each core call still starts at the receiving view.
+
 ### Creating links for use in subviews
 
 At creation, only the **new link’s location** is resolved in the caller’s view.
@@ -1788,6 +1833,23 @@ accounts for those effects even if its last primitive returned a bare refusal. A
 close error after a successful read belongs to cleanup. Preserve it with its
 origin so a caller cannot mistake it for absence at open.
 [Go error handling](https://pkg.go.dev/errors#Join)
+
+#### Creating and binding a subview
+
+The proposed `MkdirAllSub` runs the `MkdirAll` walk and acquires `Sub` on
+the resulting canonical path through the original view. Preserve the same
+link budget, creation policy and wrapper restrictions. A successful result
+owns a separately closable view of the directory selected by `Sub`.
+Another actor can replace a directory between creation and acquisition.
+The result can therefore bind a replacement directory. A replacement link
+cannot redirect the final core call.
+
+Return a nil view on failure. Preserve the whole walk's effect. If only the
+final acquisition fails, report `EffectApplied` when this call completed
+the requested creation and `EffectNone` when everything already existed.
+Leave created directories in place. Test independent lifetime after parent
+close, name reuse before and after acquisition, partial creation and a
+failed final handoff.
 
 ### Recursive removal
 
@@ -2345,6 +2407,32 @@ that platform. Verify the chosen method on each supported platform. Return
 `ErrNotSupported` for an operation or construction mode whose required
 guarantees cannot be met. [Go package documentation](https://pkg.go.dev/os#Root)
 · [Go's design discussion](https://go.dev/blog/osroot)
+
+#### Binding an open directory
+
+`OpenLocalFromFile` borrows an open native directory during construction.
+The caller supplies the authority to that directory, including when its
+original pathname has changed. Never resolve `dir.Name()`, reopen a host
+pathname or change the process working directory. Do not read, seek or
+close the input. Acquire an independently closable reference with the
+platform's inheritance protections. Check the selected object's kind and
+the same scoped lookup facilities required by `OpenLocal`. Each `OpenDir`
+must acquire a fresh enumeration position.
+
+Reject nil with `ErrInvalidOptions`. On a supporting platform reject a
+closed file with `ErrClosed` and a non-directory with `ErrNotDir`.
+An unsupported construction mode gives `ErrNotSupported`. On every error
+release acquired references, retain any cleanup failure and return a nil
+view with `EffectNone`. Coordinate acquisition with close so a reused
+descriptor number can never select an unrelated object.
+
+Start on Linux with a close-on-exec duplicate taken while the input
+descriptor is live. Probe scoped directory lookup of `.` relative to it.
+Test ordinary and `O_PATH` directory inputs, a regular file, a literal
+symlink descriptor, and closure during acquisition. Rename the directory
+and reuse its old name before construction, then repeat after construction.
+Verify the original marker, independent cursor positions and both close
+orders. Apply these cases on each platform claiming the constructor.
 
 ### Native regular-file opens
 
@@ -3527,6 +3615,7 @@ only.
 | Operation | Mount wrapper responsibility |
 | --- | --- |
 | `Rename`, `RenameAtomic` | Bind the composite source, route the composite destination, enforce boundary rules, then translate both to the same child. Refuse cross-mount moves. |
+| Proposed `Exchange` and `HardLink` | Check both literal operands and applicable rights. Refuse protected slots and cross-mount changes before submission, even if two mounts share a backend. Dispatch once on a single eligible route. |
 | `WriteAtomic` | Publish only at the bound destination slot. Preserve the child’s visibility guarantee and the composite view’s mount-boundary rules. |
 | `Chmod`, `Chown`, `SetModTime` | Route metadata updates to the visible entry. Enforce the current view’s rights and the final-link rule at invocation. |
 | `SyncDir` | Route both the advance check and the barrier through the bound view. At a mounted child root, sync that child's directory. Expose the operation on a composite or synthetic root only if the wrapper can persist every mutable immediate entry it presents. |
@@ -4171,6 +4260,15 @@ Run these additional cases at the boundary where a caller would make its decisio
 
 ### Paths, handles, and resolution
 
+At each string or adapter boundary, test an embedded NUL whose prefix
+alone would succeed. Include an existing input and a vacant output.
+Check both operands of two-name operations separately. A rejected path
+must leave contents and vacancy intact. In archive fixtures use an
+effective name with an embedded NUL in a length-delimited field, distinct
+from format padding. Check remote names after protocol decoding and before
+issuing a request using that name. Keep opaque `LinkTarget` round trips
+separate from storage and traversal validation.
+
 | Case | Expected observation |
 | --- | --- |
 | Path grammar and display | Round-trip valid names with non-UTF-8 bytes, literal backslashes, controls, and printable Unicode. Check valid UTF-8 display, exact recovery with `strconv.Unquote`, and distinct display for a raw invalid byte and its literal escape spelling. Reject NUL, invalid components, zero paths, and unrepresentable native names at the appropriate boundary. Verify that `Parent` and `Base` on a zero path yield invalid values. A valid one-component path has `Root()` as its parent. |
@@ -4209,6 +4307,18 @@ Run these additional cases at the boundary where a caller would make its decisio
 | Restrictive `MkdirAll` | Under ordinary owner permissions create `/a/b` with `WithMode(0400)` on a backend enforcing these bits. If the first creation prevents descent, verify `ErrPermission / EffectPartial`, the original mode on `/a`, no `/a/b` and no attempt to widen permissions. Inspect with separate authority if necessary. |
 | Symlink target round trip | Create representable absolute, relative (`./shared/config`) and dangling targets. Check `ErrInvalidLink` for unrepresentable targets. Read their exact bytes through the creating view, subview and mount, and via host readlink using the documented reversible native encoding when supported. Give the three destinations in the [subview example](#creating-links-for-use-in-subviews) distinct contents. Rejecting absolute targets permits creation and reading but following gives `ErrInvalidLink`. |
 | Creation through a link | For a dangling `/alias`, default helper create returns `ErrSymlink` with its target absent. Explicit following permits ordinary helper create at that target. Exclusive create returns `ErrExist`. Atomic write rejects the link. Check both names afterward. |
+
+#### Chained links and recursive changes
+
+Run these milestone 12 cases in memory and on applicable native fixtures.
+Use a recording view for precise interleavings and cleanup counts.
+
+| Case | Required observation |
+| --- | --- |
+| [Chained targets](#internal-partial-resolution) | Exercise the missing and non-directory variants, a final target ending in a slash and a cycle. Repeat with the last expansion exactly at and one past the hop limit, including a hop spent in the CWD. Check that pending suffixes survive each expansion and links retain their original bytes. |
+| Concurrent `MkdirAll` | Release several creators together on one deep path, then on overlapping prefixes. With sufficient rights and stable directories all succeed. Vary creation modes and verify only the winning creation sets each new directory's initial policy, subject to backend filtering. Existing directories retain their modes. |
+| Interrupted `MkdirAll` | Between absence and insertion have a peer create a file, directory or symlink. Retry only a confirmed effect-free collision and reapply link policy. Separately remove a parent, cancel after one insertion and lose a creation reply. Check remaining names, partial or unknown effects and no replay of an uncertain mutation. |
+| Multi-batch `RemoveAll` | Force several listing batches. Inject a late read or close error and check zero child removals from that listing. Then exercise a vanished child, a directory replaced by a link and an insertion before final removal. Verify target survival, bounded completion and `ErrNotEmpty` for a confirmed nonempty directory. Account for earlier removals. |
 
 ### Acceptance cases for the recommended helpers
 
@@ -4478,6 +4588,16 @@ check what a successful Linux call promises and what survives a refusal. Run the
 positive branch for each supported configuration and the refusal branch wherever
 the guarantee is unavailable.
 
+Run selected cases in separate processes with `ENOSYS` for one syscall
+at a time. Check construction refusal for `openat2`, legacy metadata for
+`statx`, verified reopening without a clone for `open_tree`, and mutation
+refusals for operations requiring `fchmodat2`, `faccessat2` or `renameat2`.
+Verify the intended branch actually ran. Qualify timestamp fixtures outside
+the affected process. Compare known 64-bit timestamps and unknown legacy
+32-bit timestamps. Run the existing-file cases through automatic selection
+and each available forced admission mechanism. Record the procfs layout,
+mount isolation and any untested branch with the platform evidence.
+
 | Scenario | Observation required of the Go adapter |
 | --- | --- |
 | Existing open, new create, occupied exclusive create | Disable the kernel type check and pinned reopen. Verify a regular-only open and overwrite succeed, exclusive creation succeeds at a vacant name and an occupied dangling link gives `ErrExist`. Exercise nonexclusive create with valid creation settings unsupported on new entries. An existing file keeps its metadata. A refused vacant-slot create leaves no entry. |
@@ -4640,6 +4760,7 @@ that an annotated declaration is distinguishable from a checked implementation.
 | **4. Reusable conformance suite** | Extract the shared memory and Linux assertions into a runner usable by any `FS` implementer. Provide a fixture adapter for each backend and a minimal implementation exposing the core methods delivered so far. | One suite invocation per backend runs the same core cases in CI on memory and Linux. Confirm the suite catches a deliberately broken fixture, such as two opens sharing a stream offset. A new backend can register its fixtures without copying the assertions. [Maintaining the conformance suite](#maintaining-the-conformance-suite) |
 | **5. Complete the core interfaces** | Add `Mkdir`, `Remove` and `Rename` directly to `FS` on memory and Linux first. Then add `Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, and `Size` and `Truncate` to `File`. Extend the minimal backend and shared suite with each change. | Create a directory and file, rename the file and remove both. Test security at creation, nonempty directories, collisions, literal links, metadata, handle length and resize across name reuse. Check unsupported operations, root refusals and state after failure. [Core methods](#core-interfaces) · [Error precedence](#dispatch-and-error-precedence) · [Linux mutations](#linux-namespace-mutations) |
 | **6. Windows backend** | Implement the [read-only virtual root](#windows-virtual-root), drive routing and explicit directory views. Cover reparse points, share modes, independent cursors and creation security. | Check protected drive entries, cross-drive refusal and view lifetime. Run the shared suite in a writable directory, including `Mkdir`, `Remove`, `Rename` and representable symlink operations. Check operation-specific limitations and source moves. On NTFS, exercise direct and nested paths, concurrent ancestor moves and a handle that remains bound after name reuse. [Windows release cases](#windows-release-cases) |
+| **Before 7. Linux and shared tests** | Follow the [temporary plan](pre-macos-plan.md). Add the syscall and stream profiles, procfs fixtures, reusable race tests, Linux `OpenLocalFromFile` and combined coverage. | Record actual branches, outcomes and outstanding qualification work. Verify independent ownership after closing either the supplied file or the view. |
 | **7. macOS backend** | Implement the bound-directory profile on macOS. Cover direct and nested access, no-follow selection, independent subviews and regular-file admission for the operations claimed on the target volume. | Run the shared suite on macOS, including namespace mutations and the supported rename policies. Show a child view still reads its original directory after a move. Exercise the fallback walk and check the documented outcomes of moves during nested operations. [macOS confinement cases](#macos-confinement-cases) |
 | **8. Tar and ZIP** | Implement `fsarchive.Open` with a bounded, pinned image and a shared read-only namespace. Deliver plain tar first, then single-member tar.gz and single-disk ZIP. Give each format its own decoder and qualification fixtures. | Each format passes the read-only core suite with two independent opens and a subview. Test traversal names, conflicting members, byte limits, truncated data and format-specific integrity checks. Verify denial of write opens. Record the accepted formats and limits separately. [Archive release cases](#archive-image-release-cases) |
 | **9. First remote backend — WebDAV** | Bind one immutable export revision in `webdav/`. Implement metadata, directory scans, file reads and independent subviews. Use a controlled service for faults and a named deployment for the support claim. | Bind revision A, open a file and a child view, switch the service’s current revision to B, and close the parent. While A remains available, both existing references still read A. After retirement they may serve pinned bytes or report the loss of A. Check exact EOF, interrupted listings, early close, and denial of writes before submission. [Remote release cases](#remote-release-cases) |
@@ -4659,7 +4780,25 @@ having a genuinely revision-pinned WebDAV export.
 [RFC 4918 §9.1](https://www.rfc-editor.org/rfc/rfc4918.html#section-9.1) ·
 [9P protocol](https://9p.io/magic/man2html/5/intro)
 
+#### Work carried into later milestones
+
+| Milestone | Work and acceptance |
+| --- | --- |
+| 7 | Reuse the coordinated actor tests on Darwin. Qualify [binding an open directory](#binding-an-open-directory) with both close orders and name reuse, or document the platform refusal. |
+| 8 and 9 | Include the [valid-prefix NUL cases](#paths-handles-and-resolution) for effective archive names and decoded WebDAV names. Repeat at each later adapter boundary. |
+| 10 | Add optional [atomic exchange](#proposed-namespace-extensions) alongside `RenameAtomic`. Verify swapped markers and live handles, missing operands, unsupported dispatch, read-only denial and uncertain completion. |
+| 11 | Exercise both exchange operands through mounts, aliases and rebased subviews. Check protected and cross-route refusals leave both slots intact. |
+| 12 | Implement [partial resolution](#internal-partial-resolution) with the helper walk. Run the [recursive cases](#chained-links-and-recursive-changes) and string-boundary tests. Add [`MkdirAllSub`](#creating-and-binding-a-subview) alongside `MkdirAll` as a separately qualified helper. |
+| 13 | Evaluate [hard-link creation](#proposed-namespace-extensions), including wrapper and mount policy. Qualify remaining native directory-handle profiles, including Windows, and record outstanding Linux configuration evidence. Keep general-purpose procfs access outside the v1 API. |
+
 #### Maintaining the conformance suite
+
+For native races share the assertions across platforms and supply a
+platform-specific second actor. Use barriers for known orderings and a
+bounded stress pass with a deadline. Pause changes before inspecting
+markers and final state. Compare each result against permitted combinations
+of selected object, error, effect and state. Report outcome counts and
+skips per profile even when combining coverage across test runs.
 
 A fixture supplies a fresh root, a known tree, cleanup, and the workload the
 backend claims to support. Set up files, directories and links outside the API
@@ -4877,13 +5016,15 @@ trusted specification and a real backend.
 ### Prior art
 
 Fuchsia's directory handles and composed namespaces inform the view model.
-Existing Go libraries cover complementary parts of the design.
+The following projects cover complementary parts of the design.
 
 | Reference | Relevant design idea |
 | --- | --- |
 | [Fuchsia filesystem architecture](https://fuchsia.dev/fuchsia-src/concepts/filesystems/filesystems) | Directory handles and namespace routing |
 | [Afero](https://github.com/spf13/afero), [go-billy](https://github.com/go-git/go-billy) | Go filesystem interfaces, wrappers, and scoped views |
 | [go-vfs](https://github.com/twpayne/go-vfs) | Declarative filesystem fixtures |
+| [filepath-securejoin](https://github.com/cyphar/filepath-securejoin/tree/9e667cafd6b022fac5ae8711ace2204eeec95207/pathrs-lite) | Handle-returning directory creation, partial lookup fixtures and concurrent creators |
+| [libpathrs](https://github.com/cyphar/libpathrs/tree/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913) | Directory-handle construction, atomic exchange, race outcomes and missing-syscall CI profiles |
 | [gost](https://github.com/usmanhalalit/gost), [c2fo/vfs](https://github.com/C2FO/vfs) | File and directory facades for storage backends |
 
 ### Directory API precedents
@@ -4930,12 +5071,13 @@ for each v1 capability and the limits on each substitute.
 
 | Scope | Public API |
 | --- | --- |
-| Constructors | `NewMemory`, `OpenLocal`, `ReadOnly` and `NewMountFS`. See [view ownership](#acquiring-the-first-view). |
+| Constructors | `NewMemory`, `OpenLocal`, `OpenLocalFromFile` on supporting platforms, `ReadOnly` and `NewMountFS`. See [view ownership](#acquiring-the-first-view). |
 | Public helpers | The [complete helper index](#public-helper-index) marks each declaration as baseline or proposed. |
 | Core `FS` | `Open`, `Lstat`, `OpenDir`, `Sub`, `Mkdir`, `Remove`, `Rename`, `Readlink`, `CreateSymlink`, `Chmod`, `Chown`, `SetModTime`, `Close` |
 | Core `File` | `Read`, `Write`, `Size`, `Truncate`, `Close` |
 | Core `Dir` | `ReadDir`, `Close` |
 | View extensions | `WriteAtomic`, `RenameAtomic`, `CheckDirSync` and `SyncDir` |
+| Separately qualified proposals | [`Exchange` and `HardLink`](#proposed-namespace-extensions), [`MkdirAllSub`](#creating-and-binding-a-subview) |
 | File extensions | `Seek`, `ReadAt`, `WriteAt`, `Identity`, `Sync`, `TryLockExclusive` |
 | V1, selectable open guarantees | `RegularOnly`, `Coherent`, exclusive creation and creation security. Each successful open must satisfy all requested options. |
 | Deferred | `TempCreate` (temporary file creation), `ConditionalWrite`, `Watch` |
@@ -5081,6 +5223,8 @@ func RenameAtomic(ctx context.Context, view FS, oldPath, newPath Path, opts Rena
 ##### Proposed additions
 
 ```go
+func Exchange(ctx context.Context, view FS, first, second Path) error
+func HardLink(ctx context.Context, view FS, source, destination Path) error
 func SyncIfSupported(ctx context.Context, file File) (synced bool, err error)
 func DirSyncSupported(ctx context.Context, dir FS) (supported bool, err error)
 func SyncDirIfSupported(ctx context.Context, dir FS) (synced bool, err error)
@@ -5172,6 +5316,7 @@ func MkdirAll(ctx context.Context, view FS, cwd Path, input string, security Cre
 ##### Proposed additions
 
 ```go
+func MkdirAllSub(ctx context.Context, view FS, cwd Path, input string, security CreateSecurity, opts Options) (FS, error)
 func ReadlinkIfSupported(ctx context.Context, view FS, path Path) (target LinkTarget, known bool, err error)
 func RemoveIfExists(ctx context.Context, view FS, path Path) error
 func SameFileIfKnown(ctx context.Context, a, b File) (same, known bool, err error)
