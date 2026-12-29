@@ -165,16 +165,7 @@ func TestLocalReopenPartialHandoff(t *testing.T) {
 }
 
 func FuzzLocalPinnedReopen(f *testing.F) {
-	modes := []struct {
-		opts OpenOptions
-		want int
-	}{
-		{OpenOptions{Read: true}, unix.O_RDONLY},
-		{OpenOptions{Write: true, Append: true}, unix.O_WRONLY | unix.O_APPEND},
-		{OpenOptions{Read: true, Write: true}, unix.O_RDWR},
-		{OpenOptions{Write: true}, unix.O_WRONLY},
-		{OpenOptions{Read: true, Write: true, Append: true}, unix.O_RDWR | unix.O_APPEND},
-	}
+	modes := localStreamModes
 	for i := range modes {
 		f.Add([]byte("original"), []byte("updated"), uint8(i))
 	}
@@ -198,7 +189,7 @@ func FuzzLocalPinnedReopen(f *testing.F) {
 		}
 		mode := modes[int(access)%len(modes)]
 		reopenFlags := streamFlags(mode.opts).reopen
-		if want := mode.want | unix.O_NOCTTY | unix.O_LARGEFILE; reopenFlags != want {
+		if want := mode.flags | unix.O_NOCTTY | unix.O_LARGEFILE; reopenFlags != want {
 			t.Fatalf("reopen request = %#x, want %#x", reopenFlags, want)
 		}
 		file, err := linuxReopen(pin, reopenFlags)
@@ -208,8 +199,8 @@ func FuzzLocalPinnedReopen(f *testing.F) {
 		defer file.Close()
 		flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
 		const accessFlags = unix.O_ACCMODE | unix.O_APPEND | unix.O_NONBLOCK
-		if err != nil || flags&accessFlags != mode.want {
-			t.Fatalf("reopen flags = %#x, %v, want access flags %#x", flags, err, mode.want)
+		if err != nil || flags&accessFlags != mode.flags {
+			t.Fatalf("reopen flags = %#x, %v, want access flags %#x", flags, err, mode.flags)
 		}
 		if mode.opts.Write {
 			if n, err := file.Write(payload); n != len(payload) || err != nil {

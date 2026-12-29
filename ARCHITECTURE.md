@@ -512,12 +512,23 @@ Both constructors and all three mutation profiles returned
 Trial runs rejected missing tests, skipped subtests, an extra unscoped open
 and altered traces with the wrong descriptor, rights or rename flags.
 
-The [stream table](local_stream_cases_linux_test.go) ran all four routes.
-Automatic selection used kernel admission here. The table checks that
-selection matches the observed probe and reopen results. It also checks
-temporary descriptor cleanup and close-on-exec on every returned stream.
-After name reuse, the pinned stream kept the original file and the
-checked nonblocking open selected the replacement.
+The [stream table](local_stream_cases_linux_test.go) opens two streams
+per access mode through automatic selection, kernel admission, pinned
+reopen and checked lookup by name. It covers read-only, write-only,
+read/write and both writable append modes. The tests check the selected
+route, `O_ACCMODE`, `O_APPEND`, cleared `O_NONBLOCK` and `FD_CLOEXEC`.
+They verify bytes after each write, `EBADF` for disallowed I/O, independent
+offsets and release of temporary and returned descriptors. After name
+reuse, the pinned stream kept the original file and the checked
+nonblocking open selected the replacement.
+
+All four routes were available on Linux 7.3.7. Automatic selection used
+kernel admission. An ordinary user (UID 1001) got `ErrPermission` with
+`EffectNone` on all four attempts to truncate a mode-0400 file. Its bytes
+survived. The table also passed with `TMPDIR` on each of the six mount
+fixtures. Separate amd64 runs injected `ENOSYS` for `open_tree` and
+`statx` in the stream, deleted-directory and unlinked-file tests.
+Both passed without skips.
 
 The [public `open_tree` case](local_profiles_linux_test.go) pins its thread.
 To force two `FS.Open` calls through procfs, the runner also returns
@@ -853,6 +864,47 @@ tests against one source change at a time through Go build overlays.
 The directory checks exercise a canceled read immediately after draining
 the cursor. An intervening read with a live context could set the EOF flag
 and hide a backend that forgot to record exhaustion during collection.
+
+#### Directory lifetime after removal
+
+The [shared test](directory_lifetime_test.go) retains a subview and an
+unread cursor on an empty directory. After removal it reuses the name
+and writes a marker in the replacement. The old root still reports a
+directory and opens a second cursor. Neither cursor sees the marker.
+The replacement keeps its original bytes and never acquires `new`.
+
+| Old view | `Lstat("/marker")` | Both cursors | `Mkdir("/new")` |
+| --- | --- | --- | --- |
+| Memory | `ErrNotExist` | Empty | Succeeds only in the detached tree |
+| [Linux](directory_lifetime_linux_test.go) | `ErrNotExist` from `ENOENT` | `ENOENT`, nil code | `ErrNotExist` from `ENOENT` |
+| [Windows NTFS](directory_lifetime_windows_test.go) with POSIX removal | `STATUS_DELETE_PENDING`, nil code | Empty | `STATUS_DELETE_PENDING`, nil code |
+
+All failures above carry `EffectNone`. Repeated bounded and unbounded reads
+preserve the same terminal error on Linux. An empty successful scan gives
+EOF on the next bounded read and an empty slice on the next unbounded read.
+
+Memory and Linux matched the [original observations](docs/securejoin-libpathrs-review.md#a-deleted-directory-is-different-from-a-moved-directory).
+Linux tested both a `Sub` bound before removal and a directory file opened
+before removal and passed to `OpenLocalFromFile` after name reuse. Both
+passed on ext4, XFS, Btrfs, tmpfs, ramfs and OverlayFS.
+[Unlinked regular files](local_reopen_linux_test.go) remained readable
+and writable through pinned reopens.
+
+The Windows fixture ran on amd64 Windows PE build 20348 with Go 1.22.12
+and 1.27.5. A temporary test wrapper supplied a separate local NTFS volume
+with flags `0x3e706ff` alongside the default PE temporary directory.
+An extra handle denying delete sharing on NTFS made removal fail with
+`STATUS_SHARING_VIOLATION`, nil code and `EffectNone`. The default PE
+directory and Wine 11.0 also blocked ordinary removal. In every refusal
+case the parent saw the directory created through the retained subview.
+
+On Linux 7.3.7, `just test-min` (Go 1.22.12) and `just test-race`
+(Go 1.27.5) passed. Full amd64 and 386 runs with both versions on Btrfs
+skipped only three 32-bit cases on amd64 and two 64-bit cases on 386.
+Each passed on its intended architecture. `just test-mounts`,
+`just test-syscalls` and `just test-moves` passed without skips, including
+the detached and restricted procfs layouts, syscall trace checks and
+10,000 concurrent exchanges plus 26 ordered cases.
 
 ## Proposed macOS backend
 

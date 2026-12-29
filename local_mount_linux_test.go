@@ -73,6 +73,7 @@ func TestOpenLocalMounts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(root, tc.name)
 			requireMountType(t, dir, tc.magic)
+			t.Run("deleted-directory", func(t *testing.T) { checkLinuxDeletedDirectory(t, dir) })
 			t.Run("borrowed-directory", func(t *testing.T) {
 				host := filepath.Join(dir, "borrowed")
 				if err := os.Mkdir(host, 0700); err != nil {

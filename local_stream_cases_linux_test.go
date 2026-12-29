@@ -13,9 +13,20 @@ import (
 )
 
 type localStreamCase struct {
-	name string
-	opts OpenOptions
-	want error
+	name  string
+	opts  OpenOptions
+	flags int
+	want  error
+}
+
+// Keep the access expectations independent of streamFlags. The pinned
+// reopen fuzzer uses the same modes after unlinking the selected file.
+var localStreamModes = []localStreamCase{
+	{"read-only", OpenOptions{Read: true}, unix.O_RDONLY, nil},
+	{"write-append", OpenOptions{Write: true, Append: true}, unix.O_WRONLY | unix.O_APPEND, nil},
+	{"read-write", OpenOptions{Read: true, Write: true}, unix.O_RDWR, nil},
+	{"write-only", OpenOptions{Write: true}, unix.O_WRONLY, nil},
+	{"read-write-append", OpenOptions{Read: true, Write: true, Append: true}, unix.O_RDWR | unix.O_APPEND, nil},
 }
 
 func (tc localStreamCase) fifo() bool {
@@ -30,6 +41,11 @@ func TestLocalStreamSelection(t *testing.T) {
 	truncate := OpenOptions{Write: true, Create: true, Truncate: true, Coherent: true}
 	for _, route := range []string{"automatic", "kernel", "pinned", "name"} {
 		t.Run(route, func(t *testing.T) {
+			if route == "pinned" {
+				if _, err := os.Stat("/proc/thread-self/fd"); errors.Is(err, os.ErrNotExist) {
+					t.Skipf("pinned reopen unavailable: %v", err)
+				}
+			}
 			if route == "kernel" {
 				root, err := os.Open(t.TempDir())
 				if err != nil {
@@ -44,17 +60,18 @@ func TestLocalStreamSelection(t *testing.T) {
 					t.Skip("OPENAT2_REGULAR unavailable")
 				}
 			}
-			for _, tc := range []localStreamCase{
-				{"offsets", OpenOptions{}, nil},
-				{"append", OpenOptions{Write: true, Append: true, RegularOnly: true}, nil},
-				{"truncate", truncate, nil},
-				{"denied", truncate, ErrPermission},
-				{"link", truncate, ErrSymlink},
-				{"directory", OpenOptions{Read: true, Coherent: true}, ErrIsDir},
-				{"fifo-reader", OpenOptions{Read: true, RegularOnly: true}, ErrNotSupported},
-				{"fifo-writer", OpenOptions{Write: true, Truncate: true}, ErrNotSupported},
-				{"fifo-both", OpenOptions{Read: true, Write: true, Truncate: true}, ErrNotSupported},
-			} {
+			cases := []localStreamCase{
+				{"offsets", OpenOptions{}, unix.O_RDONLY, nil},
+				{"append", OpenOptions{Write: true, Append: true, RegularOnly: true}, unix.O_WRONLY | unix.O_APPEND, nil},
+				{"truncate", truncate, unix.O_WRONLY, nil},
+				{"denied", truncate, 0, ErrPermission},
+				{"link", truncate, 0, ErrSymlink},
+				{"directory", OpenOptions{Read: true, Coherent: true}, 0, ErrIsDir},
+				{"fifo-reader", OpenOptions{Read: true, RegularOnly: true}, 0, ErrNotSupported},
+				{"fifo-writer", OpenOptions{Write: true, Truncate: true}, 0, ErrNotSupported},
+				{"fifo-both", OpenOptions{Read: true, Write: true, Truncate: true}, 0, ErrNotSupported},
+			}
+			for _, tc := range append(cases, localStreamModes...) {
 				t.Run(tc.name, func(t *testing.T) {
 					tc.check(t, route)
 				})
@@ -158,17 +175,7 @@ func (tc localStreamCase) check(t *testing.T, route string) {
 		}
 	case tc.name == "denied":
 		check(path, "original")
-	case tc.name == "offsets":
-		other, _ := tc.acquire(t, host, route, replace)
-		for _, reader := range []*os.File{f, other} {
-			data, err := io.ReadAll(reader)
-			must(err)
-			must(reader.Close())
-			if string(data) != "original" {
-				t.Fatal(string(data))
-			}
-		}
-	default:
+	case tc.name == "append" || tc.name == "truncate":
 		_, err := f.WriteString("!")
 		must(err)
 		must(f.Close())
@@ -183,7 +190,56 @@ func (tc localStreamCase) check(t *testing.T, route string) {
 			prefix = ""
 		}
 		check(chosen, prefix+"!")
+	default:
+		other, _ := tc.acquire(t, host, route, replace)
+		// Closing the first must leave the second at offset zero.
+		want := tc.checkAccess(t, f, "original", "!")
+		check(path, want)
+		check(path, tc.checkAccess(t, other, want, "?"))
 	}
+}
+
+// Check the offset explicitly because append ignores it on write.
+func (tc localStreamCase) checkAccess(t *testing.T, f *os.File, data, payload string) string {
+	t.Helper()
+	if off, err := unix.Seek(int(f.Fd()), 0, io.SeekCurrent); err != nil || off != 0 {
+		t.Fatalf("initial offset = %d, %v", off, err)
+	}
+	access := tc.flags & unix.O_ACCMODE
+	switch access {
+	case unix.O_RDONLY:
+		if got, err := io.ReadAll(f); err != nil || string(got) != data {
+			t.Fatalf("read = %q, %v, want %q", got, err, data)
+		}
+	case unix.O_WRONLY:
+		if n, err := f.Read(make([]byte, 1)); n != 0 || !errors.Is(err, unix.EBADF) {
+			t.Fatalf("write-only read = %d, %v", n, err)
+		}
+	case unix.O_RDWR:
+		var b [1]byte
+		if n, err := f.Read(b[:]); n != 1 || err != nil || b[0] != data[0] {
+			t.Fatalf("read = %q, %d, %v, want %q", b, n, err, data[0])
+		}
+	}
+
+	n, err := f.WriteString(payload)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case access == unix.O_RDONLY:
+		if n != 0 || !errors.Is(err, unix.EBADF) {
+			t.Fatalf("read-only write = %d, %v", n, err)
+		}
+		return data
+	case n != len(payload) || err != nil:
+		t.Fatalf("write = %d, %v", n, err)
+	case tc.opts.Append:
+		return data + payload
+	case access == unix.O_RDWR:
+		return data[:1] + payload + data[1+n:]
+	}
+	return payload + data[n:]
 }
 
 // Observe every native acquisition, including pins and failed handoffs.
@@ -263,6 +319,14 @@ func (tc localStreamCase) acquire(t *testing.T, host, route string, replace func
 		return f, err
 	}
 	f, err := openLocalStream(context.Background(), root, MustPath("/file"), tc.opts, open, reopen)
+	if f != nil {
+		t.Cleanup(func() {
+			if f.Fd() != ^uintptr(0) {
+				f.Close()
+				t.Error("stream was not released")
+			}
+		})
+	}
 	if selected == "" && pins == 1 {
 		selected = "pin refusal"
 	}
@@ -315,8 +379,9 @@ func (tc localStreamCase) acquire(t *testing.T, host, route string, replace func
 	if err != nil {
 		t.Fatal(err)
 	}
-	if flags&unix.O_NONBLOCK != 0 || (flags&unix.O_APPEND != 0) != tc.opts.Append {
-		t.Fatalf("returned flags %#x", flags)
+	const accessFlags = unix.O_ACCMODE | unix.O_APPEND | unix.O_NONBLOCK
+	if flags&accessFlags != tc.flags {
+		t.Fatalf("returned flags %#x, want access flags %#x", flags, tc.flags)
 	}
 
 	return f, selected

@@ -4317,9 +4317,13 @@ Use a recording view for precise interleavings and cleanup counts.
 | Case | Required observation |
 | --- | --- |
 | [Chained targets](#internal-partial-resolution) | Exercise the missing and non-directory variants, a final target ending in a slash and a cycle. Repeat with the last expansion exactly at and one past the hop limit, including a hop spent in the CWD. Check that pending suffixes survive each expansion and links retain their original bytes. |
+| [Nested link fixture](securejoin-libpathrs-review.md#recursive-helpers) | With `/a` pointing to `b/outer`, `/b` to `c` and `/c` to `d/inner`, resolve `/a/end`. Check the prefix `/d`, the failure at a missing `inner` and the pending suffix `outer/end`. A file at `inner` gives `ErrNotDir`. On the complete tree two hops give `ErrSymlinkLoop` and three reach `/d/inner/outer/end`. Repeat with an absolute target in a subview and verify the suffix survives the reset. |
+| Linux link policy | Vary `fs.protected_symlinks` and `MS_NOSYMFOLLOW` independently. In a sticky world-writable directory use links owned by the caller, directory owner and a third user. Change only the group as a control. Include a nested mount with a different policy. Record active settings, compare literal `Readlink`, default refusal and explicit following, and verify zero writes through refused links. |
+| Ordered creation and binding | On an empty tree `MkdirAll("/a/../b")` creates both directories. Exercise `MkdirAllSub` through a parent that grants search and creation but denies enumeration. Verify binding requires no listing. |
 | Concurrent `MkdirAll` | Release several creators together on one deep path, then on overlapping prefixes. With sufficient rights and stable directories all succeed. Vary creation modes and verify only the winning creation sets each new directory's initial policy, subject to backend filtering. Existing directories retain their modes. |
-| Interrupted `MkdirAll` | Between absence and insertion have a peer create a file, directory or symlink. Retry only a confirmed effect-free collision and reapply link policy. Separately remove a parent, cancel after one insertion and lose a creation reply. Check remaining names, partial or unknown effects and no replay of an uncertain mutation. |
-| Multi-batch `RemoveAll` | Force several listing batches. Inject a late read or close error and check zero child removals from that listing. Then exercise a vanished child, a directory replaced by a link and an insertion before final removal. Verify target survival, bounded completion and `ErrNotEmpty` for a confirmed nonempty directory. Account for earlier removals. |
+| Interrupted `MkdirAll` | Between absence and insertion have a peer create a file, directory or symlink. Retry only a confirmed effect-free collision and reapply link policy. In separate runs, delete the top directory, the deepest existing prefix or a newly created child. Also test cancellation after one insertion and loss of a creation reply. Check remaining names, partial or unknown effects and no replay of an uncertain mutation. |
+| Multi-batch `RemoveAll` | Force several listing batches. Inject a late read or close error, including one caused by `ENOENT`, and require propagation with zero child removals from that listing. Then exercise a vanished child, a directory replaced by a link and an insertion before final removal. Verify target survival, bounded completion and `ErrNotEmpty` for a confirmed nonempty directory. Account for earlier removals. |
+| Competing `RemoveAll` calls | Start two removers together on the same deep, branching tree, then on overlapping subtrees. Rebuild the fixture each round. Include a link to an outside marker and verify its target survives. Count live cursors, require each listing to close before child deletion, bound completion and check each call's effects against the observed changes. |
 
 ### Acceptance cases for the recommended helpers
 
@@ -4784,11 +4788,13 @@ having a genuinely revision-pinned WebDAV export.
 
 | Milestone | Work and acceptance |
 | --- | --- |
-| 7 | Supply a Darwin actor for the [shared move assertions](../local_race_test.go). Qualify [binding an open directory](#binding-an-open-directory) with both close orders and name reuse, or document the platform refusal. |
+| 7 | Supply a Darwin actor for the [shared move assertions](../local_race_test.go). Run the [deleted-directory case](securejoin-libpathrs-review.md#a-deleted-directory-is-different-from-a-moved-directory) with cursors opened before and after removal. Verify isolation after name reuse or continued usability if deletion is blocked. Qualify [binding an open directory](#binding-an-open-directory) with both close orders and name reuse, or document the platform refusal. |
 | 8 and 9 | Include the [valid-prefix NUL cases](#paths-handles-and-resolution) for effective archive names and decoded WebDAV names. Repeat at each later adapter boundary. |
-| 10 | Add optional [atomic exchange](#proposed-namespace-extensions) alongside `RenameAtomic`. Verify swapped markers and live handles, missing operands, unsupported dispatch, read-only denial and uncertain completion. |
-| 11 | Exercise both exchange operands through mounts, aliases and rebased subviews. Check protected and cross-route refusals leave both slots intact. |
-| 12 | Implement [partial resolution](#internal-partial-resolution) with the helper walk. Run the [recursive cases](#chained-links-and-recursive-changes) and string-boundary tests. Add [`MkdirAllSub`](#creating-and-binding-a-subview) alongside `MkdirAll` as a separately qualified helper. |
+| 10 | Evaluate optional read-only reopening alongside `ReadAt` and removal by kind alongside namespace mutations. Record adoption or deferral for each in the [extension batches](#extension-batches-and-remaining-work). Keep the required interfaces unchanged. |
+| 10 | Add optional [atomic exchange](#proposed-namespace-extensions) alongside `RenameAtomic`. Swap a populated directory and a dangling link across parents in both orders. Verify markers, literal link text, children, live handles and a retained subview. Define and test the refusal when one operand is an ancestor of the other. Cover missing operands, unsupported dispatch and uncertain completion. Verify that read-only denial leaves both slots intact. |
+| 11 | Exercise both exchange operands through mounts, aliases and rebased subviews. Repeat the mixed-kind exchange and check that protected and cross-route refusals leave both slots intact. Check routing and wrapper restrictions for each optional operation adopted in milestone 10. |
+| 12 | Before implementing `FollowSymlinks`, specify whether it promises native enforcement or virtual expansion. Keep literal core lookup and default rejection. Native enforcement requires backend support to authorize and read the same link. Define the refusal when unavailable. Run the [Linux link policy cases](#chained-links-and-recursive-changes). |
+| 12 | Implement [partial resolution](#internal-partial-resolution) with the helper walk. Run the [nested-link, interrupted creation and competing removal cases](#chained-links-and-recursive-changes) and string-boundary tests. Preserve `ErrEscape` above root and reject repeated separators. Add [`MkdirAllSub`](#creating-and-binding-a-subview) alongside `MkdirAll` as a separately qualified helper. |
 | 13 | Evaluate [hard-link creation](#proposed-namespace-extensions), including wrapper and mount policy. Qualify remaining native directory-handle profiles, including Windows, and extend the [Linux observations](../ARCHITECTURE.md#linux-profiles-and-directory-races) to remaining architectures and kernel versions. Repeat unavailable admission, procfs clone and restricted-mount cases on each claimed configuration. Run the [remaining Linux capability cases](#linux-capability-and-failure-cases) on the target storage. Keep general-purpose procfs access outside the v1 API. |
 
 #### Maintaining the conformance suite
@@ -4805,6 +4811,13 @@ backend claims to support. Set up files, directories and links outside the API
 under test. An encoded archive or a preloaded WebDAV revision can therefore run
 the same read cases as a writable memory tree. Test through the public
 interfaces. Retain platform-specific setup and observations in each fixture.
+Share typed fixtures across direct, restricted and rebased views as each
+becomes available. Preserve raw name and link target bytes.
+
+Keep ordinary CI coverage and unprivileged controls for permission tests.
+If CI splits a suite, compare each build configuration's test inventory
+with the union of its groups and run any remaining tests. Retain syscall
+trace assertions and per-profile skips alongside merged coverage.
 
 | When | What the runner does |
 | --- | --- |
@@ -4817,6 +4830,11 @@ interfaces. Retain platform-specific setup and observations in each fixture.
 1. **Opened-file extensions.** Add `Seek`, `ReadAt`, `WriteAt` and `Identity`.
    Test the interfaces exposed in each open mode. Positioned I/O preserves
    the stream cursor. Identity refers to the opened object across name reuse.
+   In milestone 10, check whether `ReadAt` suffices for independent readers.
+   If a read-only reopen is needed, require a readable regular file, preserved
+   wrapper restrictions, independent offsets and independent close. Verify
+   the same object survives rename, unlink and name reuse. Refuse reopening
+   when the backend cannot preserve that identity.
 2. **Atomicity, durability and ownership.** Add `WriteAtomic`, `RenameAtomic`,
    `Sync`, `CheckDirSync`, `SyncDir` and `TryLockExclusive`. Qualify each
    guarantee independently. Test competing operations, ambiguous outcomes and
@@ -4838,7 +4856,15 @@ interfaces. Retain platform-specific setup and observations in each fixture.
      rename and a barrier on the original bound directory. Stop on any error.
      Check visible names and contents separately from recovery after restart.
 
-3. **Follow-on work.** Use the appendix’s **Proposed additions** as the backlog
+3. **Removal by kind.** In milestone 10, evaluate optional `RemoveDir` for
+   empty directories and `Unlink` for non-directories, including literal
+   links. Require the kind check at the mutation. Swap kinds immediately
+   before submission in both directions. A mismatch must preserve the
+   replacement with `EffectNone` and zero retries using the other removal
+   form. Cover nonempty directories and links to directories. Document
+   that a replacement of the same kind can still be removed.
+
+4. **Follow-on work.** Use the appendix’s **Proposed additions** as the backlog
    for bounded reads, reusable views, streaming and fallback helpers,
    single-writer operations, copy/delete moves and polling. Qualify each adopted
    helper separately. Remaining backend candidates include writable WebDAV,
@@ -5026,6 +5052,10 @@ The following projects cover complementary parts of the design.
 | [filepath-securejoin](https://github.com/cyphar/filepath-securejoin/tree/9e667cafd6b022fac5ae8711ace2204eeec95207/pathrs-lite) | Handle-returning directory creation, partial lookup fixtures and concurrent creators |
 | [libpathrs](https://github.com/cyphar/libpathrs/tree/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913) | Directory-handle construction, atomic exchange, race outcomes and missing-syscall CI profiles |
 | [gost](https://github.com/usmanhalalit/gost), [c2fo/vfs](https://github.com/C2FO/vfs) | File and directory facades for storage backends |
+
+The [filepath-securejoin and libpathrs review](securejoin-libpathrs-review.md)
+compares these projects with the current backends and proposes additional
+tests for directory lifetime, link expansion and recursive operations.
 
 ### Directory API precedents
 
