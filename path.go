@@ -1,6 +1,10 @@
 package gofs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
+)
 
 // Name is one nonempty virtual path component. It is comparable by its exact
 // bytes and may contain invalid UTF-8. Its zero value is invalid.
@@ -19,7 +23,7 @@ type Path struct{ value string }
 // strings containing '/' or NUL. On failure it returns a zero Name and an
 // error wrapping ErrInvalidName.
 func ParseName(s string) (n Name, err error) {
-	if !validName(s) {
+	if !fssupport.ValidName(s) {
 		return Name{}, invalidName(s)
 	}
 	return Name{s}, nil
@@ -47,7 +51,7 @@ func MustName(s string) (n Name) {
 // It preserves the exact input bytes. On failure it returns a zero Path and
 // an error wrapping ErrInvalidPath.
 func ParsePath(s string) (p Path, err error) {
-	if !validPath(s) {
+	if !fssupport.ValidPath(s) {
 		return Path{}, invalidPath(s)
 	}
 	return Path{s}, nil
@@ -107,7 +111,7 @@ func (p Path) Base() (n Name, ok bool) {
 	if p.value == "" || p.IsRoot() {
 		return Name{}, false
 	}
-	i := lastByte(p.value, '/')
+	i := fssupport.LastByte(p.value, '/')
 	return Name{p.value[i+1:]}, true
 }
 
@@ -122,7 +126,7 @@ func (p Path) Parent() (parent Path) {
 	if p.IsRoot() {
 		return p
 	}
-	i := lastByte(p.value, '/')
+	i := fssupport.LastByte(p.value, '/')
 	if i < 0 {
 		return Path{}
 	}
@@ -161,11 +165,11 @@ func (p Path) Child(name Name) (child Path, err error) {
 	prefix := p.joinPrefix()
 	size := appendedLen(len(prefix), len(name.component))
 	if size < 0 {
-		return Path{}, pathTooLong()
+		return Path{}, fssupport.PathTooLong(ErrInvalidPath)
 	}
 	var path strings.Builder // @ addressable: path
-	if !reserveString(&path, size) {
-		return Path{}, pathTooLong()
+	if !fssupport.ReserveString(&path, size) {
+		return Path{}, fssupport.PathTooLong(ErrInvalidPath)
 	}
 	path.WriteString(prefix)
 	path.WriteByte('/')
@@ -298,7 +302,7 @@ func (p Path) RelativeTo(base Path) (names []Name, ok bool, err error) {
 // has ".local". A trailing dot is the extension ".". The zero name returns
 // two empty strings. Both results preserve the original bytes.
 func (n Name) SplitExt() (stem, ext string) {
-	i := lastByte(n.component, '.')
+	i := fssupport.LastByte(n.component, '.')
 	if i <= 0 {
 		return n.component, ""
 	}
@@ -321,10 +325,24 @@ const invalidPathText = "invalid path"
 
 // @ ensures err != nil
 func invalidName(s string) (err error) {
-	return wrapInvalidOperand(ErrInvalidName, quoteDiagnostic(s, len(invalidNameText)+len(diagnosticSeparator)))
+	return fssupport.WrapInvalidOperand(ErrInvalidName, fssupport.QuoteDiagnostic(s, len(invalidNameText)+len(fssupport.DiagnosticSeparator)))
 }
 
 // @ ensures err != nil
 func invalidPath(s string) (err error) {
-	return wrapInvalidOperand(ErrInvalidPath, quoteDiagnostic(s, len(invalidPathText)+len(diagnosticSeparator)))
+	return fssupport.WrapInvalidOperand(ErrInvalidPath, fssupport.QuoteDiagnostic(s, len(invalidPathText)+len(fssupport.DiagnosticSeparator)))
+}
+
+// @ requires ErrNameTooLong != nil
+// @ ensures err == nil ==> result == name
+// @ ensures err != nil ==> result == Name{}
+// Clone returns an independent copy of the name bytes.
+// It returns ErrNameTooLong if allocation fails.
+func (name Name) Clone() (result Name, err error) {
+	var leaf strings.Builder // @ addressable: leaf
+	if !fssupport.ReserveString(&leaf, len(name.component)) {
+		return Name{}, ErrNameTooLong
+	}
+	leaf.WriteString(name.component)
+	return Name{component: leaf.String()}, nil
 }

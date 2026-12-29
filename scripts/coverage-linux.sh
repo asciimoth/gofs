@@ -19,7 +19,7 @@ run() {
 
 # Use identical counter modes. Keep each run's counters, diagnostics and
 # capability skips available independently of the union.
-run ordinary go test -count=1 -cover -covermode=atomic -v . -args -test.gocoverdir="$GOFS_COVER_DIR/ordinary-tests"
+run ordinary go test -count=1 -cover -coverpkg=./... -covermode=atomic -v ./... -args -test.gocoverdir="$GOFS_COVER_DIR/ordinary-tests"
 run syscalls sh scripts/test-syscalls.sh
 run mounts sh scripts/test-mounts.sh
 grep -hE 'SKIP|injections=|^mount profile=|^kernel=|^arch=.*case=' "$out"/*.log > "$out/profiles.txt"

@@ -10,24 +10,18 @@ import (
 	"time"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
-var fullProfile = gofs.ConformanceProfile{
-	Writable: true, Exclusive: true, Truncate: true, Append: true,
-	Coherent: true, KnownSize: true, Symlinks: true, ByteNames: true,
-	Size: true, Resize: true, Mkdir: true, Remove: true, Rename: true, CreateSymlink: true,
-	Chmod: true, LinkChmod: true, SetModTime: true, LinkSetModTime: true,
-	Scenarios: gofs.ConformanceScenarios{Git: true, Database: true, Rsync: true, LogRotation: true},
-}
-
 func TestMemoryConformance(t *testing.T) {
-	gofs.RunConformance(t, fullProfile, func(*testing.T) gofs.FS {
-		return gofs.ConformanceMemory(true)
+	gofs.RunConformance(t, testfs.FullProfile, func(*testing.T) gofs.FS {
+		return testfs.ConformanceMemory(mem.NewMemory(), true)
 	})
 }
 
 func TestConformanceScenarioSelection(t *testing.T) {
-	p := fullProfile
+	p := testfs.FullProfile
 	for _, tc := range []struct {
 		name     string
 		enable   gofs.ConformanceScenarios
@@ -39,21 +33,21 @@ func TestConformanceScenarioSelection(t *testing.T) {
 		{"scenario/log-rotation", gofs.ConformanceScenarios{LogRotation: true}, []*bool{&p.Append, &p.Coherent, &p.Rename}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := &control{name: tc.name}
+			probe := &testfs.Control{Name: tc.name}
 			p.Scenarios = gofs.ConformanceScenarios{}
-			gofs.RunConformance(probe, p, func(*control) gofs.FS {
+			gofs.RunConformance(probe, p, func(*testfs.Control) gofs.FS {
 				t.Fatal("disabled scenario requested a fixture")
 				return nil
 			})
 			p.Scenarios = tc.enable
 			for _, flag := range append(tc.requires, &p.Writable) {
 				*flag = false
-				probe.diagnostics = nil
-				gofs.RunConformance(probe, p, func(*control) gofs.FS {
-					return gofs.ConformanceMemory(true)
+				probe.Diagnostics = nil
+				gofs.RunConformance(probe, p, func(*testfs.Control) gofs.FS {
+					return testfs.ConformanceMemory(mem.NewMemory(), true)
 				})
-				if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "requires Writable") {
-					t.Errorf("profile %+v: missing prerequisite diagnostics = %q", p, probe.diagnostics)
+				if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "requires Writable") {
+					t.Errorf("profile %+v: missing prerequisite diagnostics = %q", p, probe.Diagnostics)
 				}
 				*flag = true
 			}
@@ -72,57 +66,17 @@ func TestConformanceOptionalCases(t *testing.T) {
 		{"coherent-cursors", gofs.ConformanceProfile{Writable: true, Coherent: true, Truncate: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := &control{name: tc.name}
+			probe := &testfs.Control{Name: tc.name}
 			calls := 0
-			gofs.RunConformance(probe, tc.profile, func(*control) gofs.FS {
+			gofs.RunConformance(probe, tc.profile, func(*testfs.Control) gofs.FS {
 				calls++
-				return gofs.ConformanceMemory(false)
+				return testfs.ConformanceMemory(mem.NewMemory(), false)
 			})
-			if calls != 1 || len(probe.diagnostics) != 0 {
-				t.Fatalf("fixtures = %d, diagnostics = %q", calls, probe.diagnostics)
+			if calls != 1 || len(probe.Diagnostics) != 0 {
+				t.Fatalf("fixtures = %d, diagnostics = %q", calls, probe.Diagnostics)
 			}
 		})
 	}
-}
-
-// control runs one named case and records its diagnostics. Fatalf stops
-// only that case. Unexpected panics still fail the enclosing Go test.
-type control struct {
-	name        string
-	diagnostics []string
-	cleanups    []func()
-}
-
-func (t *control) Run(name string, check func(*control)) bool {
-	if name == t.name {
-		defer func() {
-			// Finish the subtest before the caller inspects its diagnostics.
-			for len(t.cleanups) > 0 {
-				last := len(t.cleanups) - 1
-				cleanup := t.cleanups[last]
-				t.cleanups = t.cleanups[:last]
-				cleanup()
-			}
-			if v := recover(); v != nil && v != t {
-				panic(v)
-			}
-		}()
-		check(t)
-	}
-	return len(t.diagnostics) == 0
-}
-
-func (t *control) Cleanup(fn func()) {
-	t.cleanups = append(t.cleanups, fn)
-}
-
-func (t *control) Errorf(format string, args ...any) {
-	t.diagnostics = append(t.diagnostics, fmt.Sprintf(format, args...))
-}
-
-func (t *control) Fatalf(format string, args ...any) {
-	t.Errorf(format, args...)
-	panic(t)
 }
 
 // Keep independent close responsibilities even when both opens incorrectly
@@ -454,12 +408,12 @@ func conformanceFaults(value byte) []conformanceFault {
 
 func (fault conformanceFault) check(t *testing.T) {
 	t.Helper()
-	probe := &control{name: fault.test}
-	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-		return faultyOpen{gofs.ConformanceMemory(true), fault.wrap}
+	probe := &testfs.Control{Name: fault.test}
+	gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+		return faultyOpen{testfs.ConformanceMemory(mem.NewMemory(), true), fault.wrap}
 	})
-	if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], fault.diagnostic) {
-		t.Fatalf("%s diagnostics = %q, want %q", fault.name, probe.diagnostics, fault.diagnostic)
+	if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], fault.diagnostic) {
+		t.Fatalf("%s diagnostics = %q, want %q", fault.name, probe.Diagnostics, fault.diagnostic)
 	}
 }
 
@@ -473,9 +427,9 @@ func TestConformanceDetectsFaults(t *testing.T) {
 // 100 consecutive empty reads and restart the count after each byte.
 func TestConformanceReadProgress(t *testing.T) {
 	for _, stalls := range []int{1, 99, 100} {
-		probe := &control{name: "independent-reads"}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+		probe := &testfs.Control{Name: "independent-reads"}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+			return faultyOpen{testfs.ConformanceMemory(mem.NewMemory(), true), func(f gofs.File) gofs.File {
 				left := stalls
 				return faultyFile{f, func(p []byte) (int, error) {
 					if left > 0 {
@@ -488,11 +442,11 @@ func TestConformanceReadProgress(t *testing.T) {
 			}}
 		})
 		if stalls == 100 {
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "no progress in 100 calls") {
-				t.Errorf("after %d stalls: %q", stalls, probe.diagnostics)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "no progress in 100 calls") {
+				t.Errorf("after %d stalls: %q", stalls, probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 0 {
-			t.Errorf("after %d stalls: %q", stalls, probe.diagnostics)
+		} else if len(probe.Diagnostics) != 0 {
+			t.Errorf("after %d stalls: %q", stalls, probe.Diagnostics)
 		}
 	}
 }
@@ -500,26 +454,26 @@ func TestConformanceReadProgress(t *testing.T) {
 // Neither built-in backend implements ReaderAt. Exercise a valid optional
 // implementation too, so rejecting every positioned read cannot pass.
 func TestConformancePositionedRead(t *testing.T) {
-	probe := &control{name: "independent-reads"}
-	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-		return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+	probe := &testfs.Control{Name: "independent-reads"}
+	gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+		return faultyOpen{testfs.ConformanceMemory(mem.NewMemory(), true), func(f gofs.File) gofs.File {
 			return positionedFile{f, strings.NewReader("abcde")}
 		}}
 	})
-	if len(probe.diagnostics) != 0 {
-		t.Fatal(probe.diagnostics)
+	if len(probe.Diagnostics) != 0 {
+		t.Fatal(probe.Diagnostics)
 	}
 }
 
 func TestConformanceEmptyReadAtEOF(t *testing.T) {
-	probe := &control{name: "open/00000100/missing"}
-	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-		return faultyOpen{gofs.ConformanceMemory(true), func(f gofs.File) gofs.File {
+	probe := &testfs.Control{Name: "open/00000100/missing"}
+	gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+		return faultyOpen{testfs.ConformanceMemory(mem.NewMemory(), true), func(f gofs.File) gofs.File {
 			return emptyReadEOF{f}
 		}}
 	})
-	if len(probe.diagnostics) != 0 {
-		t.Fatal(probe.diagnostics)
+	if len(probe.Diagnostics) != 0 {
+		t.Fatal(probe.Diagnostics)
 	}
 }
 
@@ -543,17 +497,17 @@ func TestConformanceStaleMetadata(t *testing.T) {
 		{"core-validation", "missing "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := &control{name: tc.name}
-			gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-				return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+			probe := &testfs.Control{Name: tc.name}
+			gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+				return faultyStat{testfs.ConformanceMemory(mem.NewMemory(), true), func(info gofs.Info, err error) (gofs.Info, error) {
 					if errors.Is(err, gofs.ErrNotExist) {
 						info.Kind = gofs.KindFile
 					}
 					return info, err
 				}}
 			})
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
-				t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.diagnostic) {
+				t.Fatalf("diagnostics = %q, want %q", probe.Diagnostics, tc.diagnostic)
 			}
 		})
 	}
@@ -566,15 +520,15 @@ func TestConformanceAppendObservations(t *testing.T) {
 		size  int64
 		known bool
 	}{{0, false}, {-32, true}, {1, true}, {1 << 20, true}} {
-		probe := &control{name: "concurrent-append"}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+		probe := &testfs.Control{Name: "concurrent-append"}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+			return faultyStat{testfs.ConformanceMemory(mem.NewMemory(), true), func(info gofs.Info, err error) (gofs.Info, error) {
 				info.SizeKnown, info.Size = tc.known, tc.size
 				return info, err
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "stat during append") {
-			t.Errorf("observation %+v: diagnostics = %q", tc, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "stat during append") {
+			t.Errorf("observation %+v: diagnostics = %q", tc, probe.Diagnostics)
 		}
 	}
 }
@@ -588,17 +542,17 @@ func TestConformanceCancellationOutcome(t *testing.T) {
 		{Effect: gofs.EffectUnknown, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
 		{Effect: gofs.EffectApplied, Err: errors.Join(context.Canceled, gofs.ErrNotExist)},
 	} {
-		probe := &control{name: "validation"}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+		probe := &testfs.Control{Name: "validation"}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+			return faultyStat{testfs.ConformanceMemory(mem.NewMemory(), true), func(info gofs.Info, err error) (gofs.Info, error) {
 				if errors.Is(err, context.Canceled) {
 					return info, failure
 				}
 				return info, err
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "Lstat /:") {
-			t.Errorf("cancellation %+v: diagnostics = %q", failure, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "Lstat /:") {
+			t.Errorf("cancellation %+v: diagnostics = %q", failure, probe.Diagnostics)
 		}
 	}
 }
@@ -612,22 +566,22 @@ func FuzzConformanceFileSize(f *testing.F) {
 		f.Add(flags, int64(-1))
 	}
 	f.Fuzz(func(t *testing.T, flags byte, size int64) {
-		p := fullProfile
+		p := testfs.FullProfile
 		p.KnownSize = flags&1 != 0
 		known := flags&2 != 0
-		probe := &control{name: "open/00000000/file"}
-		gofs.RunConformance(probe, p, func(*control) gofs.FS {
-			return faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+		probe := &testfs.Control{Name: "open/00000000/file"}
+		gofs.RunConformance(probe, p, func(*testfs.Control) gofs.FS {
+			return faultyStat{testfs.ConformanceMemory(mem.NewMemory(), true), func(info gofs.Info, err error) (gofs.Info, error) {
 				info.SizeKnown, info.Size = known, size
 				return info, err
 			}}
 		})
 		if known && size != 5 || !known && p.KnownSize {
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "want size 5") {
-				t.Fatalf("missing size diagnostic: %q", probe.diagnostics)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "want size 5") {
+				t.Fatalf("missing size diagnostic: %q", probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 0 {
-			t.Fatal(probe.diagnostics)
+		} else if len(probe.Diagnostics) != 0 {
+			t.Fatal(probe.Diagnostics)
 		}
 	})
 }
@@ -645,7 +599,7 @@ func FuzzConformanceFaults(f *testing.F) {
 // Observe the actual Open calls. A subtest name alone cannot show that the
 // requested combination reached the backend, particularly for invalid flags.
 type openMatrix struct {
-	*control
+	*testfs.Control
 	calls map[string]bool
 }
 
@@ -653,8 +607,8 @@ func (m *openMatrix) Run(name string, check func(*openMatrix)) bool {
 	if !strings.HasPrefix(name, "open/") {
 		return true
 	}
-	m.name = name
-	return m.control.Run(name, func(*control) { check(m) })
+	m.Name = name
+	return m.Control.Run(name, func(*testfs.Control) { check(m) })
 }
 
 type recordingOpens struct {
@@ -670,21 +624,21 @@ func (v recordingOpens) Open(ctx context.Context, p gofs.Path, o gofs.OpenOption
 		}
 	}
 	// Ignore the additional ordinary opens used to check the contents.
-	if name := fmt.Sprintf("open/%08b%s", bits, p); name == v.matrix.name {
+	if name := fmt.Sprintf("open/%08b%s", bits, p); name == v.matrix.Name {
 		v.matrix.calls[name] = true
 	}
 	return v.FS.Open(ctx, p, o)
 }
 
 func TestConformanceOpenMatrix(t *testing.T) {
-	m := &openMatrix{&control{}, make(map[string]bool)}
-	gofs.RunConformance(m, fullProfile, func(*openMatrix) gofs.FS {
-		return recordingOpens{gofs.ConformanceMemory(true), m}
+	m := &openMatrix{&testfs.Control{}, make(map[string]bool)}
+	gofs.RunConformance(m, testfs.FullProfile, func(*openMatrix) gofs.FS {
+		return recordingOpens{testfs.ConformanceMemory(mem.NewMemory(), true), m}
 	})
-	if len(m.diagnostics) > 0 {
-		t.Fatal(m.diagnostics)
+	if len(m.Diagnostics) > 0 {
+		t.Fatal(m.Diagnostics)
 	}
-	for _, p := range []gofs.Path{filePath, gofs.MustPath("/missing")} {
+	for _, p := range []gofs.Path{testfs.FilePath, gofs.MustPath("/missing")} {
 		for bits := range 256 {
 			if name := fmt.Sprintf("open/%08b%s", bits, p); !m.calls[name] {
 				t.Fatalf("missing matching Open call for %s", name)
@@ -704,7 +658,7 @@ type changingMetadata struct {
 
 func (v *changingMetadata) Open(ctx context.Context, p gofs.Path, opts gofs.OpenOptions) (gofs.File, error) {
 	f, err := v.FS.Open(ctx, p, opts)
-	if p == filePath && opts.Exclusive && errors.Is(err, gofs.ErrExist) {
+	if p == testfs.FilePath && opts.Exclusive && errors.Is(err, gofs.ErrExist) {
 		v.refused = true
 	}
 	return f, err
@@ -712,7 +666,7 @@ func (v *changingMetadata) Open(ctx context.Context, p gofs.Path, opts gofs.Open
 
 func (v *changingMetadata) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) {
 	info, err := v.FS.Lstat(ctx, p)
-	if err != nil || p != filePath {
+	if err != nil || p != testfs.FilePath {
 		return info, err
 	}
 	value := v.before
@@ -747,9 +701,9 @@ func FuzzConformanceRefusedOpen(f *testing.F) {
 	f.Fuzz(func(t *testing.T, field byte, before, after int16) {
 		fields := []string{"mode", "modification time", "owner", "group"}
 		field %= byte(len(fields))
-		probe := &control{name: "open/00001100/file"}
-		v := &changingMetadata{FS: gofs.ConformanceMemory(true), field: field, before: before, after: after}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS { return v })
+		probe := &testfs.Control{Name: "open/00001100/file"}
+		v := &changingMetadata{FS: testfs.ConformanceMemory(mem.NewMemory(), true), field: field, before: before, after: after}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS { return v })
 		if !v.refused {
 			t.Fatal("missing exclusive create refusal")
 		}
@@ -759,11 +713,11 @@ func FuzzConformanceRefusedOpen(f *testing.F) {
 			changed = before&0777 != after&0777
 		}
 		if before >= 0 && after >= 0 && changed {
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], fields[field]+" changed") {
-				t.Fatalf("missed change in %s: %q", fields[field], probe.diagnostics)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], fields[field]+" changed") {
+				t.Fatalf("missed change in %s: %q", fields[field], probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 0 {
-			t.Fatalf("unexpected change in %s: %q", fields[field], probe.diagnostics)
+		} else if len(probe.Diagnostics) != 0 {
+			t.Fatalf("unexpected change in %s: %q", fields[field], probe.Diagnostics)
 		}
 	})
 }
@@ -798,18 +752,18 @@ func TestConformanceSetModTime(t *testing.T) {
 		{"unknown-time", "SetModTime", func(i *gofs.Info) { i.ModTimeKnown = false }},
 		{"wrong-time", "SetModTime", func(i *gofs.Info) { i.ModTime = i.ModTime.Add(time.Second) }},
 	} {
-		for name, path := range map[string]gofs.Path{"metadata": filePath, "links": gofs.MustPath("/link")} {
+		for name, path := range map[string]gofs.Path{"metadata": testfs.FilePath, "links": gofs.MustPath("/link")} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				probe := &control{name: name}
-				gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-					return timedMetadata{gofs.ConformanceMemory(true), path, tc.change}
+				probe := &testfs.Control{Name: name}
+				gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+					return timedMetadata{testfs.ConformanceMemory(mem.NewMemory(), true), path, tc.change}
 				})
 				if tc.diagnostic == "" {
-					if len(probe.diagnostics) != 0 {
-						t.Fatal(probe.diagnostics)
+					if len(probe.Diagnostics) != 0 {
+						t.Fatal(probe.Diagnostics)
 					}
-				} else if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
-					t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+				} else if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.diagnostic) {
+					t.Fatalf("diagnostics = %q, want %q", probe.Diagnostics, tc.diagnostic)
 				}
 			})
 		}
@@ -851,14 +805,14 @@ func (d *recyclingDir) Close() error {
 
 func TestConformanceDirectoryOwnership(t *testing.T) {
 	for _, limit := range []int{0, -1, 2} {
-		probe := &control{name: "directory"}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			return directoryView{gofs.ConformanceMemory(true), func(d gofs.Dir) gofs.Dir {
+		probe := &testfs.Control{Name: "directory"}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+			return directoryView{testfs.ConformanceMemory(mem.NewMemory(), true), func(d gofs.Dir) gofs.Dir {
 				return &recyclingDir{Dir: d, limit: limit}
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "batch changed") {
-			t.Errorf("ReadDir(%d) diagnostics = %q, want changed batch", limit, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "batch changed") {
+			t.Errorf("ReadDir(%d) diagnostics = %q, want changed batch", limit, probe.Diagnostics)
 		}
 	}
 }
@@ -918,14 +872,14 @@ func TestConformanceDirectoryResults(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := &control{name: "directory"}
-			gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-				return directoryView{gofs.ConformanceMemory(true), func(d gofs.Dir) gofs.Dir {
+			probe := &testfs.Control{Name: "directory"}
+			gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+				return directoryView{testfs.ConformanceMemory(mem.NewMemory(), true), func(d gofs.Dir) gofs.Dir {
 					return faultyDir{d, tc.alter}
 				}}
 			})
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
-				t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, tc.diagnostic)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.diagnostic) {
+				t.Fatalf("diagnostics = %q, want %q", probe.Diagnostics, tc.diagnostic)
 			}
 		})
 	}
@@ -945,9 +899,9 @@ func TestConformanceAppendListing(t *testing.T) {
 		{0, 1 << 20, true, "listing during append"},
 		{0, 32, true, "stat during append"},
 	} {
-		probe := &control{name: "concurrent-append"}
-		gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-			v := faultyStat{gofs.ConformanceMemory(true), func(info gofs.Info, err error) (gofs.Info, error) {
+		probe := &testfs.Control{Name: "concurrent-append"}
+		gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+			v := faultyStat{testfs.ConformanceMemory(mem.NewMemory(), true), func(info gofs.Info, err error) (gofs.Info, error) {
 				info.Size, info.SizeKnown = tc.stat, true
 				return info, err
 			}}
@@ -962,8 +916,8 @@ func TestConformanceAppendListing(t *testing.T) {
 				}}
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Errorf("observations %+v: diagnostics = %q", tc, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Errorf("observations %+v: diagnostics = %q", tc, probe.Diagnostics)
 		}
 	}
 }

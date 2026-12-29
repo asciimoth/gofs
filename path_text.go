@@ -3,6 +3,8 @@ package gofs
 import (
 	"bytes"
 	"strings"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
 )
 
 // @ requires ErrInvalidName != nil
@@ -42,7 +44,7 @@ func marshalASCII(s string, invalid error) (text []byte, err error) {
 	if !ok {
 		return nil, invalid
 	}
-	text, ok = allocateText(size)
+	text, ok = fssupport.AllocateText(size)
 	if !ok {
 		return nil, invalid
 	}
@@ -86,7 +88,7 @@ func (n *Name) UnmarshalText(text []byte) (err error) {
 // @ ensures err == nil ==> n.component == raw
 // @ ensures n != nil && err != nil ==> *n == old(*n)
 func (n *Name) setDecoded(raw string, ok bool) (err error) {
-	if n == nil || !ok || !validName(raw) {
+	if n == nil || !ok || !fssupport.ValidName(raw) {
 		return ErrInvalidName
 	}
 	*n = Name{raw}
@@ -111,7 +113,7 @@ func (p *Path) UnmarshalText(text []byte) (err error) {
 // @ ensures err == nil ==> p.value == raw
 // @ ensures err != nil && p != nil ==> *p == old(*p)
 func (p *Path) setDecoded(raw string, ok bool) (err error) {
-	if p == nil || !ok || !validPath(raw) {
+	if p == nil || !ok || !fssupport.ValidPath(raw) {
 		return ErrInvalidPath
 	}
 	*p = Path{raw}
@@ -189,11 +191,11 @@ func decodeASCII(text []byte) (result string, ok bool) {
 		size++
 	}
 	if size == len(text) {
-		return copyText(text)
+		return fssupport.CopyText(text)
 	}
 
 	var raw strings.Builder // @ addressable: raw
-	if !reserveString(&raw, size) {
+	if !fssupport.ReserveString(&raw, size) {
 		return "", false
 	}
 	// @ invariant 0 <= i && i <= len(text) && acc(text, 1/2)

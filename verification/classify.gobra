@@ -22,7 +22,7 @@ pure func boundaryResult(e *OpError, code error, effect Effect) bool {
 // Only dynamic interface detection is opaque. Allow either kind of wrapper
 // or neither. Unwrap results and the number of children are unconstrained.
 ensures err == nil ==> single == nil && multi == nil
-func errorWrappers(err error) (single singleUnwrapper, multi multiUnwrapper)
+func ErrorWrappers(err error) (single SingleUnwrapper, multi MultiUnwrapper)
 
 // The Go package initializes each core sentinel with a comparable pointer.
 ghost

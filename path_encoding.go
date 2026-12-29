@@ -1,6 +1,10 @@
 package gofs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
+)
 
 /*@ import "strconv" @*/
 
@@ -16,7 +20,7 @@ func (n Name) Display() (text string, err error) {
 	if len(n.component) == 0 {
 		return "", ErrInvalidName
 	}
-	text, ok := boundedQuote(n.component, maxPathLen)
+	text, ok := fssupport.BoundedQuote(n.component, maxPathLen)
 	if !ok {
 		return "", ErrInvalidName
 	}
@@ -35,7 +39,7 @@ func (p Path) Display() (text string, err error) {
 	if len(p.value) == 0 {
 		return "", ErrInvalidPath
 	}
-	text, ok := boundedQuote(p.value, maxPathLen)
+	text, ok := fssupport.BoundedQuote(p.value, maxPathLen)
 	if !ok {
 		return "", ErrInvalidPath
 	}
@@ -137,7 +141,7 @@ func boundedASCII(s string, limit int) (text string, ok bool) {
 		return s, true
 	}
 	var encoded strings.Builder // @ addressable: encoded
-	if !reserveString(&encoded, size) {
+	if !fssupport.ReserveString(&encoded, size) {
 		return "", false
 	}
 	// Copy runs of unchanged bytes directly from the input.

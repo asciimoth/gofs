@@ -1,6 +1,10 @@
 package gofs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
+)
 
 // @ requires len(names) <= maxPathLen
 // @ requires len(p.value) <= maxPathLen && (forall j int :: { &names[j] } 0 <= j && j < len(names) ==> acc(&names[j], 1/2))
@@ -51,12 +55,12 @@ func (p Path) joinNames(names []Name) (result Path, err error) {
 		size = appendedLen(size, len(name.component))
 	}
 	if size < 0 {
-		return Path{}, pathTooLong()
+		return Path{}, fssupport.PathTooLong(ErrInvalidPath)
 	}
 
 	var path strings.Builder // @ addressable: path
-	if !reserveString(&path, size) {
-		return Path{}, pathTooLong()
+	if !fssupport.ReserveString(&path, size) {
+		return Path{}, fssupport.PathTooLong(ErrInvalidPath)
 	}
 	path.WriteString(prefix)
 	// @ invariant 0 <= i && i <= len(names) && acc(names, 1/2)

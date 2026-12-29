@@ -188,9 +188,9 @@ profile() {
 for arch in amd64 386; do
     set -- -c -tags gofs_profiles -o "$work/gofs.test"
     if [ -n "${GOFS_COVER_DIR:-}" ]; then
-        set -- "$@" -cover -covermode=atomic
+        set -- "$@" -cover -coverpkg=./... -covermode=atomic
     fi
-    GOARCH=$arch CGO_ENABLED=0 go test "$@" .
+    GOARCH=$arch CGO_ENABLED=0 go test "$@" ./native
     profile openat2 3 TestLinuxProfileOpenat2
     profile statx 2 TestLinuxProfileStatx
     if [ "$arch" = amd64 ]; then

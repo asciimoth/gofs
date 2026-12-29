@@ -2,21 +2,6 @@ package gofs
 
 import "encoding/json"
 
-func allocateText(size int) ([]byte, bool) {
-	return allocateSlice[byte](size)
-}
-
-// Make an owned string even for an unescaped input. The caller's slice
-// may be larger than the runtime allows in a single heap allocation.
-func copyText(text []byte) (raw string, ok bool) {
-	defer func() {
-		if recover() != nil {
-			raw, ok = "", false
-		}
-	}()
-	return string(text), true
-}
-
 // The JSON decoder can grow its scratch space beyond the allocation limit
 // when unquoting or replacing invalid UTF-8. Keep recovery local to the
 // library call and its result conversion.

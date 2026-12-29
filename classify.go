@@ -1,46 +1,6 @@
 package gofs
 
-// Caller-provided unwrap methods expose a stable chain to Classify.
-type singleUnwrapper interface {
-	// @ ensures typeOf(cause) == type[*OpError] ==> acc(readableBoundary(cause), _)
-	Unwrap() (cause error)
-}
-
-type multiUnwrapper interface {
-	// @ ensures len(causes) == 1 ==> acc(&causes[0], _) && (typeOf(causes[0]) == type[*OpError] ==> acc(readableBoundary(causes[0]), _))
-	Unwrap() (causes []error)
-}
-
-// Stop at an explicit operation boundary. Multiple independent causes cannot
-// establish a single outcome for the operation.
-//
-// @ requires typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
-// @ ensures typeOf(leaf) == type[*OpError] ==> acc(readableBoundary(leaf), _)
-// @ ensures old(err) == nil ==> leaf == nil
-// @ ensures typeOf(old(err)) == type[*OpError] ==> leaf == old(err)
-func singleCause(err error) (leaf error) {
-	// @ ghost initial := err
-	// @ invariant typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
-	// @ invariant initial == nil ==> err == nil
-	// @ invariant typeOf(initial) == type[*OpError] ==> err == initial
-	for {
-		if _, ok := err.(*OpError); ok {
-			return err
-		}
-		wrapper, joined := errorWrappers(err)
-		if wrapper != nil {
-			err = wrapper.Unwrap()
-		} else if joined != nil {
-			causes := joined.Unwrap()
-			if len(causes) != 1 {
-				return nil
-			}
-			err = causes[0]
-		} else {
-			return err
-		}
-	}
-}
+import "github.com/asciimoth/gofs/internal/fssupport"
 
 // @ requires classifierSentinels()
 // @ preserves typeOf(err) == type[*OpError] ==> acc(readableBoundary(err), _)
@@ -64,10 +24,10 @@ func singleCause(err error) (leaf error) {
 // Unwrap methods along the chain must be safe to call and form a finite,
 // stable chain.
 func Classify(err error) (code error, effect Effect) {
-	cause := singleCause(err)
+	cause := fssupport.SingleCause[*OpError](err)
 	if e, ok := cause.(*OpError); ok {
 		// @ unfold acc(readableBoundary(cause), _)
-		if e == nil || e.Effect > EffectApplied || (e.Code != nil && !comparableError(e.Code)) {
+		if e == nil || e.Effect > EffectApplied || (e.Code != nil && !fssupport.ComparableError(e.Code)) {
 			return nil, EffectUnknown
 		}
 		return e.Code, e.Effect

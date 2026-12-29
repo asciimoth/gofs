@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 // Vary the reported permissions without changing the fixture's ability to
@@ -47,23 +49,23 @@ func FuzzConformanceModes(f *testing.F) {
 	f.Fuzz(func(t *testing.T, index byte, bits uint16, known bool) {
 		tc := cases[int(index)%len(cases)]
 		perm := gofs.Mode(bits).Perm()
-		profile := fullProfile
+		profile := testfs.FullProfile
 		profile.Rename = false // Keep the changed observation at one path.
-		probe := &control{name: tc.name}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
+		probe := &testfs.Control{Name: tc.name}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
 			mode := gofs.OptionalMode{Set: known, Value: perm}
-			return reportedMode{gofs.ConformanceMemory(true), gofs.MustPath(tc.path), mode}
+			return reportedMode{testfs.ConformanceMemory(mem.NewMemory(), true), gofs.MustPath(tc.path), mode}
 		})
 		valid := !known || perm&^tc.perm == 0
 		if tc.exact {
 			valid = known && perm == tc.perm
 		}
 		if valid {
-			if len(probe.diagnostics) > 0 {
-				t.Fatal(probe.diagnostics)
+			if len(probe.Diagnostics) > 0 {
+				t.Fatal(probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.diagnostic) {
-			t.Fatalf("%s mode %o (known %t): diagnostics = %q, want %q", tc.path, perm, known, probe.diagnostics, tc.diagnostic)
+		} else if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.diagnostic) {
+			t.Fatalf("%s mode %o (known %t): diagnostics = %q, want %q", tc.path, perm, known, probe.Diagnostics, tc.diagnostic)
 		}
 	})
 }
@@ -90,16 +92,16 @@ func (v refusedLink) CreateSymlink(ctx context.Context, p gofs.Path, target gofs
 func TestConformanceLinkRefusal(t *testing.T) {
 	profile := gofs.ConformanceProfile{Writable: true, RelativeLinksOnly: true, SymlinkPermissionDenied: true}
 	for _, leak := range []bool{false, true} {
-		probe := &control{name: "links"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return refusedLink{gofs.ConformanceMemory(false), leak}
+		probe := &testfs.Control{Name: "links"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return refusedLink{testfs.ConformanceMemory(mem.NewMemory(), false), leak}
 		})
 		if leak {
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "empty") {
-				t.Fatalf("missed leftover stage: %v", probe.diagnostics)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "empty") {
+				t.Fatalf("missed leftover stage: %v", probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 0 {
-			t.Fatal(probe.diagnostics)
+		} else if len(probe.Diagnostics) != 0 {
+			t.Fatal(probe.Diagnostics)
 		}
 	}
 }
@@ -111,12 +113,12 @@ func TestConformanceFilePolicyRefusal(t *testing.T) {
 		{Writable: true, NoOwnerOnly: true},
 		{Writable: true, NoExplicitMode: true},
 	} {
-		probe := &control{name: "namespace"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return gofs.ConformanceMemory(false)
+		probe := &testfs.Control{Name: "namespace"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return testfs.ConformanceMemory(mem.NewMemory(), false)
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "unsupported file creation policy") {
-			t.Fatalf("profile %+v: %v", profile, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "unsupported file creation policy") {
+			t.Fatalf("profile %+v: %v", profile, probe.Diagnostics)
 		}
 	}
 }
@@ -133,12 +135,12 @@ func (v leakingLink) CreateSymlink(ctx context.Context, p gofs.Path, target gofs
 }
 
 func TestConformanceLinkPublication(t *testing.T) {
-	probe := &control{name: "links"}
-	gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-		return leakingLink{gofs.ConformanceMemory(true)}
+	probe := &testfs.Control{Name: "links"}
+	gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+		return leakingLink{testfs.ConformanceMemory(mem.NewMemory(), true)}
 	})
-	if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "staged") {
-		t.Fatalf("missed leftover stage: %v", probe.diagnostics)
+	if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "staged") {
+		t.Fatalf("missed leftover stage: %v", probe.Diagnostics)
 	}
 }
 
@@ -166,9 +168,9 @@ func (v changedListing) OpenDir(ctx context.Context, p gofs.Path) (gofs.Dir, err
 func TestConformanceCreatedLinkKind(t *testing.T) {
 	profile := gofs.ConformanceProfile{Writable: true, CreateSymlink: true}
 	for _, staleLookup := range []bool{false, true} {
-		probe := &control{name: "links"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			v := changedListing{gofs.ConformanceMemory(false), func(batch []gofs.Entry) ([]gofs.Entry, error) {
+		probe := &testfs.Control{Name: "links"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			v := changedListing{testfs.ConformanceMemory(mem.NewMemory(), false), func(batch []gofs.Entry) ([]gofs.Entry, error) {
 				for i := range batch {
 					if batch[i].Info.IsSymlink() {
 						batch[i].Info.Kind = gofs.KindFile
@@ -186,8 +188,8 @@ func TestConformanceCreatedLinkKind(t *testing.T) {
 				return info, err
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "kind") {
-			t.Fatalf("stale lookup %t: %v", staleLookup, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "kind") {
+			t.Fatalf("stale lookup %t: %v", staleLookup, probe.Diagnostics)
 		}
 	}
 }
@@ -201,9 +203,9 @@ func TestConformanceLinkSiblingMetadata(t *testing.T) {
 		{"size", func(info *gofs.Info) { info.SizeKnown = false }},
 		{"mount protection", func(info *gofs.Info) { info.MountProtected = true }},
 	} {
-		probe := &control{name: "links"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return changedListing{gofs.ConformanceMemory(false), func(batch []gofs.Entry) ([]gofs.Entry, error) {
+		probe := &testfs.Control{Name: "links"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return changedListing{testfs.ConformanceMemory(mem.NewMemory(), false), func(batch []gofs.Entry) ([]gofs.Entry, error) {
 				for i := range batch {
 					if batch[i].Name.String() == "inner" {
 						tc.change(&batch[i].Info)
@@ -212,8 +214,8 @@ func TestConformanceLinkSiblingMetadata(t *testing.T) {
 				return batch, nil
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Errorf("expected %q diagnostic, got %v", tc.want, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Errorf("expected %q diagnostic, got %v", tc.want, probe.Diagnostics)
 		}
 	}
 }
@@ -230,17 +232,17 @@ func TestConformanceLinkListing(t *testing.T) {
 		{"repeated child", func(b []gofs.Entry) ([]gofs.Entry, error) { return []gofs.Entry{b[0], b[0]}, nil }},
 		{"ReadDir", func(b []gofs.Entry) ([]gofs.Entry, error) { return b, gofs.ErrPermission }},
 	} {
-		probe := &control{name: "links"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return changedListing{gofs.ConformanceMemory(false), func(b []gofs.Entry) ([]gofs.Entry, error) {
+		probe := &testfs.Control{Name: "links"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return changedListing{testfs.ConformanceMemory(mem.NewMemory(), false), func(b []gofs.Entry) ([]gofs.Entry, error) {
 				if len(b) == 2 {
 					return tc.change(b)
 				}
 				return b, nil
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Fatalf("wanted %q, got %v", tc.want, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Fatalf("wanted %q, got %v", tc.want, probe.Diagnostics)
 		}
 	}
 }
@@ -267,16 +269,16 @@ func (v refusedDirectoryReplace) Rename(ctx context.Context, from, to gofs.Path,
 func TestConformanceDirectoryReplacementRefusal(t *testing.T) {
 	profile := gofs.ConformanceProfile{Writable: true, Rename: true, NoDirectoryReplace: true}
 	for _, change := range []bool{false, true} {
-		probe := &control{name: "rename"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return refusedDirectoryReplace{gofs.ConformanceMemory(false), change}
+		probe := &testfs.Control{Name: "rename"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return refusedDirectoryReplace{testfs.ConformanceMemory(mem.NewMemory(), false), change}
 		})
 		if change {
-			if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "mode changed") {
-				t.Fatalf("missed changed source: %v", probe.diagnostics)
+			if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "mode changed") {
+				t.Fatalf("missed changed source: %v", probe.Diagnostics)
 			}
-		} else if len(probe.diagnostics) != 0 {
-			t.Fatal(probe.diagnostics)
+		} else if len(probe.Diagnostics) != 0 {
+			t.Fatal(probe.Diagnostics)
 		}
 	}
 }
@@ -327,15 +329,15 @@ func TestConformanceBlockedRemoval(t *testing.T) {
 		{false, nil, gofs.EffectUnknown, "remove open file"},
 		{false, nil, gofs.EffectApplied, "remove open file"},
 	} {
-		probe := &control{name: "namespace"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return &blockedRemoval{FS: gofs.ConformanceMemory(false), detach: tc.detach, code: tc.code, effect: tc.effect}
+		probe := &testfs.Control{Name: "namespace"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return &blockedRemoval{FS: testfs.ConformanceMemory(mem.NewMemory(), false), detach: tc.detach, code: tc.code, effect: tc.effect}
 		})
-		if tc.want == "" && len(probe.diagnostics) == 0 {
+		if tc.want == "" && len(probe.Diagnostics) == 0 {
 			continue
 		}
-		if tc.want == "" || len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Fatalf("case %+v: %v", tc, probe.diagnostics)
+		if tc.want == "" || len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Fatalf("case %+v: %v", tc, probe.Diagnostics)
 		}
 	}
 }
@@ -386,16 +388,16 @@ func TestConformanceLimitedCreation(t *testing.T) {
 		}
 		policies := make(map[gofs.CreateSecurity]bool)
 		for _, name := range []string{"namespace", "links", "lookup"} {
-			probe := &control{name: name}
-			gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-				return limitedCreation{gofs.ConformanceMemory(false), exclusive, policies}
+			probe := &testfs.Control{Name: name}
+			gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+				return limitedCreation{testfs.ConformanceMemory(mem.NewMemory(), false), exclusive, policies}
 			})
 			if name == "lookup" {
-				if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "coherent open at root") {
-					t.Fatalf("missed wrong root precedence: %v", probe.diagnostics)
+				if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "coherent open at root") {
+					t.Fatalf("missed wrong root precedence: %v", probe.Diagnostics)
 				}
-			} else if len(probe.diagnostics) != 0 {
-				t.Fatalf("%s, exclusive %t: %v", name, exclusive, probe.diagnostics)
+			} else if len(probe.Diagnostics) != 0 {
+				t.Fatalf("%s, exclusive %t: %v", name, exclusive, probe.Diagnostics)
 			}
 		}
 		for _, policy := range []gofs.CreateSecurity{{Access: gofs.OwnerOnly}, {Perm: gofs.WithMode(0)}} {

@@ -28,22 +28,22 @@ var ErrClosed error
 // fmt.Errorf writes the sentinel text, ": " and the quoted operand.
 // Both parser sentinels have the same byte length. A refused buffer growth
 // uses the short operand marker in the Go adapter.
-requires len(quoted) + len(invalidNameText) + len(diagnosticSeparator) <= maxPathLen
-requires len(quoted) + len(invalidPathText) + len(diagnosticSeparator) <= maxPathLen
+requires len(quoted) + len(invalidNameText) + len(DiagnosticSeparator) <= maxPathLen
+requires len(quoted) + len(invalidPathText) + len(DiagnosticSeparator) <= maxPathLen
 ensures err != nil
-func wrapInvalidOperand(code error, quoted string) (err error)
+func WrapInvalidOperand(code error, quoted string) (err error)
 
 ensures err != nil
-func pathTooLong() (err error)
+func PathTooLong(code error) (err error)
 
 // Even a matching dynamic type does not establish safe equality.
 decreases
-func sameErrorType(a, b error) bool
+func SameErrorType(a, b error) bool
 
-// comparableError checks type comparability at each dynamic interface value.
+// ComparableError checks type comparability at each dynamic interface value.
 ensures ok ==> isComparable(err)
 decreases
-func comparableError(err error) (ok bool)
+func ComparableError(err error) (ok bool)
 pred (e *OpError) ErrorMem() { e != nil ==> acc(e, 1/2) }
 
 ghost
@@ -78,7 +78,7 @@ decreases
 func renderQuote(s string) (text string, ok bool)
 
 requires 0 < len(parts) && len(parts) <= 7 && acc(parts, 1/2)
-requires diagnosticBytes(parts, len(parts)) + (len(parts)-1)*len(diagnosticSeparator) <= maxPathLen
+requires diagnosticBytes(parts, len(parts)) + (len(parts)-1)*len(DiagnosticSeparator) <= maxPathLen
 ensures acc(parts, 1/2)
 decreases
 func renderDiagnosticFields(parts []string) string

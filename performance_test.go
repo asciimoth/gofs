@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 var marshaledText []byte
@@ -61,7 +62,7 @@ func BenchmarkPathText(b *testing.B) {
 func BenchmarkMemoryRegrow(b *testing.B) {
 	const size = 1 << 20
 	ctx := context.Background()
-	v := gofs.NewMemory()
+	v := mem.NewMemory()
 	defer v.Close()
 	p := gofs.MustPath("/file")
 	data := make([]byte, size)
@@ -97,7 +98,7 @@ func BenchmarkMemorySequentialWrite(b *testing.B) {
 	for _, chunk := range []int{1024, 32 << 10, size} {
 		b.Run(strconv.Itoa(chunk), func(b *testing.B) {
 			ctx := context.Background()
-			v := gofs.NewMemory()
+			v := mem.NewMemory()
 			defer v.Close()
 			path := gofs.MustPath("/file")
 			data := make([]byte, chunk)
@@ -126,7 +127,7 @@ func BenchmarkMemorySnapshot(b *testing.B) {
 	ctx := context.Background()
 	for _, count := range []int{1, 16, 1024, 8192} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
-			v := gofs.NewMemory()
+			v := mem.NewMemory()
 			defer v.Close()
 			for i := range count {
 				f, err := v.Open(ctx, gofs.MustPath(fmt.Sprintf("/file-%08d", i)), gofs.OpenOptions{Create: true})
@@ -158,7 +159,7 @@ func BenchmarkMemorySnapshot(b *testing.B) {
 
 func BenchmarkMemoryOpenExisting(b *testing.B) {
 	ctx := context.Background()
-	v := gofs.NewMemory()
+	v := mem.NewMemory()
 	defer v.Close()
 	path := gofs.MustPath("/file")
 	f, err := v.Open(ctx, path, gofs.OpenOptions{Create: true})
@@ -204,7 +205,7 @@ func BenchmarkMemoryCreate(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		v := gofs.NewMemory()
+		v := mem.NewMemory()
 		for _, path := range paths {
 			f, err := v.Open(ctx, path, gofs.OpenOptions{Create: true})
 			if err != nil {

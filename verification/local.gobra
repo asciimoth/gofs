@@ -20,7 +20,7 @@ pred (f *localFile) fileState(read, write bool) {
 ensures code == nil || isComparable(code)
 ensures effect <= EffectApplied
 func Classify(err error) (code error, effect Effect)
-func singleCause(err error) error
+func SingleCause(err error) error
 
 // Lookup flags are opaque. Each Go build checks the constant fits the syscall argument.
 var linuxSubFlags uint64

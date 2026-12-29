@@ -5,6 +5,30 @@ set -eu
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+# These proofs share ghost predicates across the public API and backend
+# implementations. Stage their Go sources in one Gobra package. Keep line
+# numbers and specialize the error walk to its only boundary type.
+mkdir "$scratch/source"
+for source in ./*.go mem/*.go native/*.go internal/backend/*.go internal/fssupport/*.go; do
+    case "$source" in *_test.go|*/doc.go) continue ;; esac
+    target="$scratch/source/${source##*/}"
+    if [ -e "$target" ]; then
+        printf 'Duplicate proof source basename: %s\n' "$source" >&2
+        exit 1
+    fi
+    sed -E '
+        /^package /s/.*/package gofs/
+        /^(import )?[[:space:]]*"github\.com\/asciimoth\/gofs[^"]*"[[:space:]]*$/s/.*//
+        s/\b(gofs|backend|fssupport)\.//g
+        s/<nil *OpError>/<nil *gofs.OpError>/
+        s/SingleCause\[(Boundary error|\*OpError)\]/SingleCause/g
+        s/\.\(Boundary\)/.(*OpError)/g
+    ' "$source" > "$target"
+done
+verification_dir="$PWD/verification"
+ln -s "$verification_dir" "$scratch/source/verification"
+cd "$scratch/source"
+
 # Gobra selects members by source line. Fail before starting the verifier
 # if an edit removed a marker or made it ambiguous.
 line_of() {
@@ -105,7 +129,7 @@ check_variants() {
 }
 
 # Removing the lower bound lets the Name scanner read s[-1].
-sed '/^func validName(/,/^}/s/i > 0; i--/i >= 0; i--/' grammar.go > "$scratch/grammar.go"
+sed '/^func ValidName(/,/^}/s/i > 0; i--/i >= 0; i--/' grammar.go > "$scratch/grammar.go"
 if cmp -s grammar.go "$scratch/grammar.go"; then
     echo "Could not weaken the Name scanner loop guard" >&2
     exit 1
@@ -133,8 +157,8 @@ win_header=$(line_of win_codec.go 'length := binary.LittleEndian.Uint32')
 win_unit=$(line_of win_codec.go 'le.PutUint16(data[20+2*i:]')
 sed 's/out\[len(out)-1\] = entry/out[len(out)] = entry/' local_cursor_windows.go > "$scratch/local_cursor_windows.go"
 win_entry=$(line_of local_cursor_windows.go 'out[len(out)-1] = entry')
-sed 's/chunk > maxPathLen-len(prefix)/len(prefix)+chunk > maxPathLen/' local_dir.go > "$scratch/local_dir.go"
-local_growth=$(line_of local_dir.go 'chunk > maxPathLen-len(prefix)')
+sed 's/chunk > math.MaxInt-len(prefix)/len(prefix)+chunk > math.MaxInt/' local_dir.go > "$scratch/local_dir.go"
+local_growth=$(line_of local_dir.go 'chunk > math.MaxInt-len(prefix)')
 
 # A read count must fit the actual slice, even for a small request.
 sed 's/got > uint64(count)/got > uint64(winMaxTransfer)/' local_stream_windows.go > "$scratch/local_stream_windows.go"
@@ -146,13 +170,15 @@ win_count=$(line_of local_stream_windows.go '// @ ensures 0 <= n && n <= len(p)'
 sed '/^func (v \*memoryFS) lockLiveTree(/,/^}/s/if v.root == nil {/if false {/
      s|v.mu.RUnlock( .*|v.mu.Unlock( /*@ region{v.mu} @*/ )|
      s/if parent.dir == nil {/if false {/
-     s/return Name{}, ErrNameTooLong/return Name{}, nil/' memory_namespace.go > "$scratch/memory_namespace.go"
+' memory_namespace.go > "$scratch/memory_namespace.go"
 root_guard=$(line_of memory_namespace.go 'v.lockTree(write')
 unlock_line=$(line_of memory_namespace.go 'v.mu.RUnlock(')
 root_bound=$(line_of memory_namespace.go 'ensures err == nil ==> v.locked')
 insert_line=$(line_of memory_namespace.go 'parent.dir.children[name] = node')
-leaf_line=$(line_of "$scratch/memory_namespace.go" 'return Name{}, nil')
-leaf_bound=$(line_of memory_namespace.go 'ensures err == nil ==> result == name')
+mkdir "$scratch/leaf"
+sed 's/return Name{}, ErrNameTooLong/return Name{}, nil/' path.go > "$scratch/leaf/path.go"
+leaf_line=$(line_of "$scratch/leaf/path.go" 'return Name{}, nil')
+leaf_bound=$(line_of path.go 'ensures err == nil ==> result == name')
 
 # Writers already own the scan share. Taking it again via the mutex
 # would duplicate permission to the child map and the order cache.
@@ -284,14 +310,14 @@ close_call_line=$(line_of verification/memory.gobra '_ = f.Close(true, false)')
 # Directory acquisition must hand off a cursor on success.
 mkdir "$scratch/handoff"
 sed '/^func (v \*memoryFS) OpenDir(/,/^}/s/return d, nil/return nil, nil/' \
-    memory_dir.go > "$scratch/handoff/memory_dir.go"
-handoff_bound_line=$(line_of memory_dir.go '// @ ensures err == nil ==> d != nil')
-handoff_line=$(line_of memory_dir.go 'return d, nil')
+    open_dir.go > "$scratch/handoff/open_dir.go"
+handoff_bound_line=$(line_of open_dir.go '// @ ensures err == nil ==> d != nil')
+handoff_line=$(line_of open_dir.go 'return d, nil')
 
 # A two-index slice can transfer unused capacity with a whole snapshot.
-sed 's/d.entries\[:n:n\]/d.entries[:n]/' memory_dir.go > "$scratch/memory_dir.go"
-batch_bound_line=$(line_of memory_dir.go '// @ ensures cap(entries) == len(entries)')
-batch_line=$(line_of memory_dir.go 'batch := d.entries')
+sed 's/d.entries\[:n:n\]/d.entries[:n]/' snapshot_dir.go > "$scratch/snapshot_dir.go"
+batch_bound_line=$(line_of snapshot_dir.go '// @ ensures cap(entries) == len(entries)')
+batch_line=$(line_of snapshot_dir.go 'batch := d.entries')
 
 # A batch can preserve every name while corrupting snapshot metadata.
 mkdir "$scratch/entry"
@@ -301,9 +327,9 @@ sed '/batch := d.entries/a\
         batch[0].Info.ModeKnown = false\
         // @ fold ownedEntry(\&batch[0])\
     }
-' memory_dir.go > "$scratch/entry/memory_dir.go"
-entry_bound_line=$(line_of memory_dir.go '// @ ensures unfolding entryBuffer(entries)')
-entry_line=$(line_of "$scratch/entry/memory_dir.go" 'batch[0].Info.ModeKnown = false')
+' snapshot_dir.go > "$scratch/entry/snapshot_dir.go"
+entry_bound_line=$(line_of snapshot_dir.go '// @ ensures unfolding entryBuffer(entries)')
+entry_line=$(line_of "$scratch/entry/snapshot_dir.go" 'batch[0].Info.ModeKnown = false')
 
 # A scoped root lookup needs the relative operand ".", even for virtual "/".
 sed 's@return "\."@return "/"@' local_policy_linux.go > "$scratch/local_policy_linux.go"
@@ -316,8 +342,8 @@ sed 's/entries\[n\] = entry/entries[len(entries)] = entry/' local_handles_linux.
 local_index_line=$(line_of local_handles_linux.go 'entries[n] = entry')
 
 # Interface equality can panic for two errors of the same uncomparable type.
-sed 's/return comparableError(a) \&\& comparableError(b) \&\& a == b/return a == b/' op_error.go > "$scratch/op_error.go"
-comparison_line=$(line_of "$scratch/op_error.go" 'return a == b')
+sed 's/return ComparableError(a) \&\& ComparableError(b) \&\& a == b/return a == b/' error_identity.go > "$scratch/error_identity.go"
+comparison_line=$(line_of "$scratch/error_identity.go" 'return a == b')
 
 # Omitting a field slot must fail for an OpError with all seven fields present.
 mkdir "$scratch/fields"
@@ -330,7 +356,7 @@ as_line=$(line_of local_errors_linux.go 'if pe != nil')
 
 # Ignoring separator bytes can overflow the final Join even when all fields fit.
 mkdir "$scratch/diagnostic"
-sed 's/separators := (len(parts) - 1) \* len(diagnosticSeparator)/separators := 0/' op_error.go > "$scratch/diagnostic/op_error.go"
+sed 's/separators := (len(parts) - 1) \* len(DiagnosticSeparator)/separators := 0/' op_error.go > "$scratch/diagnostic/op_error.go"
 join_line=$(line_of op_error.go 'assert diagnosticBytes(parts, len(parts))')
 
 # A callback can return a missing descriptor. A non-nil but uninitialized
@@ -404,7 +430,7 @@ sed 's/ && strings.IndexByte(raw, 0) < 0//' local_mutation_linux.go > "$scratch/
 link_line=$(line_of local_mutation_linux.go 'return 0 < len(raw)')
 link_bound=$(line_of local_mutation_linux.go 'ensures ok == (0 < len(raw)')
 sed 's/n < 0 || n > size/n > size/' local_entry_linux.go > "$scratch/local_entry_linux.go"
-link_count_line=$(line_of local_entry_linux.go 'copyText(buf[:n])')
+link_count_line=$(line_of local_entry_linux.go 'CopyText(buf[:n])')
 
 # A late descriptor close error must discard sampled metadata and pending handles.
 sed 's/return Info{}, linuxFailure("Lstat"/return info, linuxFailure("Lstat"/
@@ -445,24 +471,24 @@ spelling_bound=$(line_of path_join.go 'invariant path.text ==')
 # Classification must handle empty joins and typed-nil operation boundaries.
 # Returning an in-range effect still fails if the boundary supplied a different one.
 mkdir "$scratch/classify" "$scratch/unwrap"
-sed 's/if len(causes) != 1/if len(causes) > 1/
-     s/return e.Code, e.Effect/return e.Code, EffectNone/' classify.go > "$scratch/unwrap/classify.go"
+sed 's/if len(causes) != 1/if len(causes) > 1/' error_walk.go > "$scratch/unwrap/error_walk.go"
+sed 's/return e.Code, e.Effect/return e.Code, EffectNone/' classify.go > "$scratch/unwrap/classify.go"
 effect_line=$(line_of "$scratch/unwrap/classify.go" 'return e.Code, EffectNone')
 effect_bound=$(line_of classify.go 'ensures typeOf(err) == type[*OpError] ==> (unfolding')
-unwrap_line=$(line_of classify.go 'err = causes[0]')
+unwrap_line=$(line_of error_walk.go 'err = causes[0]')
 sed 's/if e == nil || e.Effect/if e.Effect/' classify.go > "$scratch/classify/classify.go"
 nil_boundary_line=$(line_of classify.go 'if e == nil || e.Effect')
 
 verify_classifier() {
     set -- "$@" --include verification/stubs -i grammar.go path_length.go path.go op_error.go \
-        verification/components.gobra verification/diagnostics.gobra verification/classify.gobra
+        verification/components.gobra verification/diagnostics.gobra verification/classify.gobra quote.go error_identity.go
     printf 'Checking error classification (%s-bit)\n' "$width"
-    check_proofs "$@" classify.go
-    check_variants "$@" "$scratch/unwrap/classify.go@$unwrap_line,$effect_line" <<EOF
+    check_proofs "$@" classify.go error_walk.go
+    check_variants "$@" "$scratch/unwrap/classify.go@$effect_line" "$scratch/unwrap/error_walk.go@$unwrap_line" <<EOF
 classify.go:$effect_bound:Postcondition might not hold
-classify.go:$unwrap_line:Assignment might fail
+error_walk.go:$unwrap_line:Assignment might fail
 EOF
-    check_variants "$@" "$scratch/classify/classify.go@$nil_boundary_line" <<EOF
+    check_variants "$@" error_walk.go "$scratch/classify/classify.go@$nil_boundary_line" <<EOF
 classify.go:$nil_boundary_line:Assignment might fail
 EOF
 }
@@ -471,12 +497,13 @@ verify_sources() {
     set -- "$@" --include verification/stubs -i memory_tree.go link_target.go file_length.go \
         open_options.go metadata.go security.go verification/security_types.gobra \
         grammar.go path_length.go verification/diagnostics.gobra \
-        verification/components.gobra verification/client.gobra
+        verification/components.gobra verification/client.gobra \
+        quote.go context_error.go entries.go ownership.go
     printf 'Checking source proofs (%s-bit)\n' "$width"
     check_proofs "$@" verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
-        path_join.go path_view.go path_encoding.go path.go op_error.go \
+        path_join.go path_view.go path_encoding.go path.go op_error.go error_identity.go \
         path_text.go link_target_text.go verification/text.gobra \
-        core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra \
+        core.go open_dir.go snapshot_dir.go memory_range.go memory_stream.go verification/memory.gobra \
         local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
         native_linux.go local_constructor_linux.go local_view_linux.go local_length_linux.go \
         local_mutation_linux.go local_entry_linux.go local_handles_linux.go \
@@ -489,13 +516,13 @@ verify_sources() {
         "$(go_bodies local_stream_windows.go)" verification/windows_stream.gobra \
         "$(go_bodies local_cursor_windows.go)" "$(go_bodies local_query_windows.go)" verification/windows_dir.gobra \
         verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
-        path_join.go path_encoding.go path.go op_error.go core.go memory_dir.go memory_range.go memory_stream.go verification/memory.gobra
+        path_join.go path_encoding.go path.go op_error.go error_identity.go core.go open_dir.go snapshot_dir.go memory_range.go memory_stream.go verification/memory.gobra
     printf 'PASS [%s-bit] Source proofs verified\n' "$width"
     printf 'Checking deliberately broken variants (%s-bit)\n' "$width"
 
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
-    check_variants "$@" core.go verification/memory.gobra "$scratch/memory_locks.gobra@$wait_step" \
+    check_variants "$@" core.go op_error.go snapshot_dir.go verification/memory.gobra "$scratch/memory_locks.gobra@$wait_step" \
         local.go "$scratch/local_from_file_unsupported.go@$unsupported_line" \
         verification/windows_stream.gobra "$scratch/local_stream_windows.go@$win_read" \
         verification/windows_dir.gobra local_query_windows.go "$scratch/local_cursor_windows.go@$win_entry" \
@@ -503,11 +530,11 @@ verify_sources() {
         verification/windows.gobra win_bounds.go win_policy.go "$scratch/win_codec.go@$win_surrogate,$win_flags,$win_header,$win_unit" \
         "$scratch/memory_mutation.go@$scan_line,$metadata_line" \
         "$scratch/memory_length.go@$resize_line,$zero_line" \
-        "$scratch/memory_namespace.go@$root_guard,$insert_line,$leaf_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
+        "$scratch/memory_namespace.go@$root_guard,$insert_line,$unlock_line" "$scratch/memory_snapshot.go@$snapshot_line" \
         "$scratch/memory_data.go@$write_refusal_line" "$scratch/path_join.go@$extra_byte_line" \
         "$scratch/path_view.go@$translate_line" \
         "$scratch/path_encoding.go@$display_line" "$scratch/path.go@$suffix_line" \
-        "$scratch/op_error.go@$comparison_line" "$scratch/handoff/memory_dir.go@$handoff_line" \
+        "$scratch/error_identity.go@$comparison_line" "$scratch/handoff/open_dir.go@$handoff_line" \
         "$scratch/memory_range.go@$write_end_line" "$scratch/memory_stream.go@$cursor_line,$write_line" <<EOF
 memory_locks.gobra:$wait_bound:Postcondition might not hold
 local_from_file_unsupported.go:$unsupported_bound:Postcondition might not hold
@@ -524,7 +551,6 @@ memory_mutation.go:$scan_line:Precondition of call parent.mu.Lock
 memory_mutation.go:$metadata_bound:Postcondition might not hold
 memory_namespace.go:$root_bound:Postcondition might not hold
 memory_namespace.go:$insert_line:Assignment might fail
-memory_namespace.go:$leaf_bound:Postcondition might not hold
 memory_namespace.go:$unlock_line:Precondition of call v.mu.Unlock
 memory_snapshot.go:$snapshot_line:Assignment might fail
 memory_data.go:$write_refusal_bound:Postcondition might not hold
@@ -532,17 +558,17 @@ path_join.go:$extra_byte_line:Precondition of call path.WriteString
 path_view.go:$translate_bound:Postcondition might not hold
 path_encoding.go:$display_bound:Postcondition might not hold
 path.go:$suffix_bound:Postcondition might not hold
-op_error.go:$comparison_line:Comparison might panic
-memory_dir.go:$handoff_bound_line:Postcondition might not hold
+error_identity.go:$comparison_line:Comparison might panic
+open_dir.go:$handoff_bound_line:Postcondition might not hold
 memory_range.go:$write_end_line:Expression may cause integer overflow.
 memory_stream.go:$cursor_bound:Postcondition might not hold
 memory_stream.go:$write_line:Precondition of call f.writeAt
 EOF
 
-    set -- "$@" verification/memory_locks.gobra memory_mutation.go path.go memory_stream.go
-    check_variants "$@" core.go "$scratch/repeat/memory_snapshot.go@$repeat_line" "$scratch/diagnostic/op_error.go@$join_line" \
+    set -- "$@" verification/memory_locks.gobra memory_mutation.go memory_stream.go error_identity.go
+    check_variants "$@" core.go open_dir.go path.go "$scratch/repeat/memory_snapshot.go@$repeat_line" "$scratch/diagnostic/op_error.go@$join_line" \
         "$scratch/refusal/memory_length.go@$refusal_line" "$scratch/cache/memory_namespace.go@$cache_line" \
-        "$scratch/memory_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
+        "$scratch/snapshot_dir.go@$batch_line" "$scratch/payload/memory_range.go@$read_payload_line,$write_payload_line" \
         "$scratch/publish/memory_data.go@$publish_line" "$scratch/size/path_encoding.go@$ascii_line" \
         "$scratch/memory.gobra@$close_call_line" <<EOF
 memory_snapshot.go:$repeat_bound:Loop invariant might not be preserved
@@ -551,31 +577,32 @@ memory_length.go:$refusal_bound:Assert might fail
 memory_namespace.go:$cache_bound:Assert might fail
 path_encoding.go:$ascii_bound:Postcondition might not hold
 op_error.go:$join_line:Assert might fail
-memory_dir.go:$batch_bound_line:Postcondition might not hold
+snapshot_dir.go:$batch_bound_line:Postcondition might not hold
 memory_range.go:$read_payload_line:Assert might fail
 memory_range.go:$write_payload_line:Assert might fail
 memory.gobra:$close_line:Postcondition might not hold
 EOF
 
     set -- "$@" memory_snapshot.go memory_length.go memory_namespace.go memory_data.go path_encoding.go
-    check_variants "$@" core.go verification/memory.gobra \
+    check_variants "$@" core.go open_dir.go verification/memory.gobra \
         "$scratch/link_target_text.go@$target_line" \
-        verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
+        "$scratch/leaf/path.go@$leaf_line" verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
         "$scratch/gap/memory_range.go@$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
-        "$scratch/fields/op_error.go@$field_line" "$scratch/entry/memory_dir.go@$entry_line" <<EOF
+        "$scratch/fields/op_error.go@$field_line" "$scratch/entry/snapshot_dir.go@$entry_line" <<EOF
 path_text.go:$text_write_line:Assignment might fail
 path_text.go:$json_slice_line:Precondition of call might not hold
 path_text.go:$nil_name_line:Assignment might fail
 path_text.go:$reset_bound:Postcondition might not hold
 link_target_text.go:$target_bound:Postcondition might not hold
+path.go:$leaf_bound:Postcondition might not hold
 memory_range.go:$gap_bound:Loop invariant might not be preserved
 path_join.go:$spelling_bound:Loop invariant might not be preserved
 op_error.go:$field_line:Assignment might fail
-memory_dir.go:$entry_bound_line:Postcondition might not hold
+snapshot_dir.go:$entry_bound_line:Postcondition might not hold
 EOF
 
     # The weakened public read contract affects clients. Test it in isolation.
-    set -- "$@" op_error.go memory_dir.go
+    set -- "$@" path.go op_error.go open_dir.go snapshot_dir.go
     check_variants "$@" memory_range.go "$scratch/core.go" "verification/memory.gobra@$payload_line" <<EOF
 memory.gobra:$payload_line:Assert might fail
 EOF

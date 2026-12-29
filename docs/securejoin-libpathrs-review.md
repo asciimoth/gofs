@@ -16,7 +16,7 @@ the helper will honor. Both changes can proceed without adding a dependency.
 
 [filepath-securejoin checks for deleted inodes](https://github.com/cyphar/filepath-securejoin/blob/9e667cafd6b022fac5ae8711ace2204eeec95207/pathrs-lite/internal/fd/fd_linux.go#L60-L78)
 and [tests deletion at several depths](https://github.com/cyphar/filepath-securejoin/blob/9e667cafd6b022fac5ae8711ace2204eeec95207/pathrs-lite/mkdir_linux_test.go#L443-L505).
-The [gofs constructor tests](../local_from_file_linux_test.go) already
+The [gofs constructor tests](../native/local_from_file_linux_test.go) already
 exercise moves and name reuse. Deleting an empty directory while retaining
 its subview exposes a second lifetime case.
 
@@ -28,7 +28,7 @@ amd64, using memory, Btrfs and tmpfs.
 2. In the child, inspect `/` and `/marker`, open and drain a new cursor on
    `/`, then try `Mkdir("/new")`. Inspect both trees.
 3. On Linux, repeat with an ordinary directory file opened before removal
-   and passed to `OpenLocalFromFile` **after** removal and name reuse.
+   and passed to `native.OpenLocalFromFile` **after** removal and name reuse.
 
 | Old view | Memory | Linux on both filesystems |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ when its cause matches absence. In particular, `RemoveAll` must not turn it
 into successful removal. Also test a cursor acquired **before** deletion and
 check repeated reads after any terminal error.
 
-Keep the existing [pinned regular file behavior](../local_reopen_linux_test.go).
+Keep the existing [pinned regular file behavior](../native/local_reopen_linux_test.go).
 An unlinked regular file can still serve a live handle. A blanket rejection
 of zero link counts would lose that behavior.
 
@@ -55,7 +55,7 @@ of zero link counts would lose that behavior.
 [libpathrs exposes separate file and directory removals](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/src/root.rs#L449-L486).
 A cleanup routine might intend to remove an empty temporary directory and
 want to preserve a file that has since taken its name. The current
-[Linux `Remove`](../local_mutation_linux.go) deliberately accepts either kind.
+[Linux `Remove`](../native/local_mutation_linux.go) accepts either kind.
 
 Consider optional `RemoveDir` and `Unlink` operations if callers need this
 distinction. The first accepts only an empty directory. The second accepts
@@ -76,7 +76,7 @@ other removal form. Keep these operations outside the required `FS` interface.
 [pathrs-lite's two-step open](https://github.com/cyphar/filepath-securejoin/blob/9e667cafd6b022fac5ae8711ace2204eeec95207/pathrs-lite/open.go#L20-L45)
 and [libpathrs handle reopening](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/src/handle.rs#L195-L215)
 separate object
-selection from stream acquisition. The [Linux backend](../local_reopen_linux.go)
+selection from stream acquisition. The [Linux backend](../native/local_reopen_linux.go)
 already uses this internally. If a consumer needs independent sequential
 readers of one file, consider an optional read-only reopen on an
 existing readable regular file. Keep any wrapper restrictions and require
@@ -150,7 +150,7 @@ through refused links.
 
 ### Atomic exchange
 
-The [existing Linux race actor](../local_race_linux_test.go) already swaps
+The [existing Linux race actor](../native/local_race_linux_test.go) already swaps
 a directory and a symlink. Use that pair as a public
 [`Exchange` case](filesystem-abstraction-design.md#proposed-namespace-extensions)
 alongside the [libpathrs mixed-kind cases](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/src/tests/test_root_ops.rs#L831-L849).
@@ -167,10 +167,10 @@ refusal for a cycle before implementation and verify both slots survive.
    and [libpathrs](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/src/tests/common/handle.rs#L133-L181)
    inspect status flags
    separately from descriptor flags. Extend the existing
-   [four-route table](../local_stream_cases_linux_test.go) with successful
+   [four-route table](../native/local_stream_cases_linux_test.go) with successful
    read/write and read/write append cases. Assert `O_ACCMODE` alongside
    append, blocking state and close-on-exec. Reuse the expectations from
-   the [pinned reopen tests](../local_reopen_linux_test.go). A successful
+   the [pinned reopen tests](../native/local_reopen_linux_test.go). A successful
    write alone cannot distinguish write-only from read/write access.
 2. **Reuse a small fixture across entry points.**
    [libpathrs repeats each operation across root forms and resolvers](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/src/tests/test_root_ops.rs#L47-L114).
@@ -178,7 +178,7 @@ refusal for a cycle before implementation and verify both slots survive.
    Build fixtures independently of the operation being tested. Use typed Go
    data for names and link bytes so whitespace and invalid UTF-8 survive.
    Keep setup and backend-specific expectations separate from shared
-   assertions, as in the [existing move tests](../local_race_test.go).
+   assertions, as in the [existing move tests](../native/local_race_test.go).
 3. **Keep every CI test accounted for.**
    The [libpathrs matrix](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/.github/workflows/rust.yml#L493-L518)
    varies credentials and syscall availability. Its [partition script](https://github.com/cyphar/libpathrs/blob/1d5d9b0da32a053dc071ccaa5ca0c73d926b3913/hack/ci-compute-test-partition.jq)

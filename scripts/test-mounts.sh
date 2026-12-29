@@ -6,12 +6,12 @@ trap 'rm -rf -- "$work"' EXIT
 
 set -- -c -tags gofs_mounts -o "$work/gofs.test"
 if [ -n "${GOFS_COVER_DIR:-}" ]; then
-    set -- "$@" -cover -covermode=atomic
+    set -- "$@" -cover -coverpkg=./... -covermode=atomic
     for mode in mounts ordinary detached readonly subset masked; do
         mkdir "$GOFS_COVER_DIR/$mode"
     done
 fi
-go test "$@" .
+go test "$@" ./native
 for fs in ext4 xfs btrfs; do
     # A sparse 512 MiB image accommodates the XFS and Btrfs minimum sizes.
     truncate -s 512M "$work/$fs.img"

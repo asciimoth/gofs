@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 // All handles in the database scenario share the injection point. Corrupt
@@ -88,7 +90,7 @@ func (v *blockedRef) Lstat(ctx context.Context, p gofs.Path) (gofs.Info, error) 
 }
 
 func TestConformanceBlockedRef(t *testing.T) {
-	profile := fullProfile
+	profile := testfs.FullProfile
 	profile.NoOpenReplace = true
 	for _, tc := range []struct {
 		block, change bool
@@ -104,19 +106,19 @@ func TestConformanceBlockedRef(t *testing.T) {
 		{true, false, nil, gofs.EffectUnknown, "replace open ref"},
 		{true, false, gofs.ErrPermission, gofs.EffectPartial, "replace open ref"},
 	} {
-		probe := &control{name: "scenario/git"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			v := gofs.ConformanceMemory(true)
+		probe := &testfs.Control{Name: "scenario/git"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			v := testfs.ConformanceMemory(mem.NewMemory(), true)
 			if tc.block {
 				return &blockedRef{FS: v, changeProtection: tc.change, code: tc.code, effect: tc.effect}
 			}
 			return v
 		})
-		if tc.want == "" && len(probe.diagnostics) == 0 {
+		if tc.want == "" && len(probe.Diagnostics) == 0 {
 			continue
 		}
-		if tc.want == "" || len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Fatalf("case %+v: %v", tc, probe.diagnostics)
+		if tc.want == "" || len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Fatalf("case %+v: %v", tc, probe.Diagnostics)
 		}
 	}
 }
@@ -152,14 +154,14 @@ func TestConformanceMirrorMetadata(t *testing.T) {
 		{true, func(i *gofs.Info) { i.Mode = 0700 }, "executable mode"},
 		{true, func(i *gofs.Info) { i.Mode = 0755 }, "executable mode"},
 	} {
-		profile := fullProfile
+		profile := testfs.FullProfile
 		profile.Chmod = tc.chmod
-		probe := &control{name: "scenario/rsync"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			return mirrorMetadata{gofs.ConformanceMemory(true), tc.change}
+		probe := &testfs.Control{Name: "scenario/rsync"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			return mirrorMetadata{testfs.ConformanceMemory(mem.NewMemory(), true), tc.change}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], tc.want) {
-			t.Errorf("wanted %q, got %v", tc.want, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], tc.want) {
+			t.Errorf("wanted %q, got %v", tc.want, probe.Diagnostics)
 		}
 	}
 }

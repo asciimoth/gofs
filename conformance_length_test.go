@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 // Simulate a backend that re-resolves the original name for Size instead
@@ -65,15 +67,15 @@ func TestConformanceHeldLength(t *testing.T) {
 			}},
 		} {
 			t.Run(change.name+"/"+fault.name, func(t *testing.T) {
-				probe := &control{name: "length"}
-				gofs.RunConformance(probe, fullProfile, func(*control) gofs.FS {
-					v := gofs.ConformanceMemory(true)
+				probe := &testfs.Control{Name: "length"}
+				gofs.RunConformance(probe, testfs.FullProfile, func(*testfs.Control) gofs.FS {
+					v := testfs.ConformanceMemory(mem.NewMemory(), true)
 					return faultyHeldOpen{v, path, fault.writer, func(f gofs.File) gofs.File {
 						return fault.wrap(v, f)
 					}}
 				})
-				if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], fault.want) {
-					t.Fatalf("diagnostics = %q, want %q", probe.diagnostics, fault.want)
+				if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], fault.want) {
+					t.Fatalf("diagnostics = %q, want %q", probe.Diagnostics, fault.want)
 				}
 			})
 		}
@@ -91,17 +93,17 @@ func TestConformanceHeldLengthWithoutRename(t *testing.T) {
 		{true, true, "/file"},
 		{true, false, "/dir/inner"},
 	} {
-		profile := fullProfile
+		profile := testfs.FullProfile
 		profile.Rename, profile.Remove, profile.NoOpenRemove = false, tc.remove, tc.blocked
-		probe := &control{name: "length"}
-		gofs.RunConformance(probe, profile, func(*control) gofs.FS {
-			v := gofs.ConformanceMemory(true)
+		probe := &testfs.Control{Name: "length"}
+		gofs.RunConformance(probe, profile, func(*testfs.Control) gofs.FS {
+			v := testfs.ConformanceMemory(mem.NewMemory(), true)
 			return faultyHeldOpen{v, gofs.MustPath(tc.path), true, func(f gofs.File) gofs.File {
 				return skippedResize{f, 2}
 			}}
 		})
-		if len(probe.diagnostics) != 1 || !strings.Contains(probe.diagnostics[0], "want 2") {
-			t.Fatalf("%+v: %v", tc, probe.diagnostics)
+		if len(probe.Diagnostics) != 1 || !strings.Contains(probe.Diagnostics[0], "want 2") {
+			t.Fatalf("%+v: %v", tc, probe.Diagnostics)
 		}
 	}
 }

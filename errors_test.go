@@ -8,11 +8,12 @@ import (
 	"go/scanner"
 	"io"
 	"io/fs"
-	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 var coreCodes = []error{
@@ -41,7 +42,7 @@ func TestMemoryNestedCancellationCause(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(extensionError{payload})
-	view := gofs.NewMemory()
+	view := mem.NewMemory()
 	defer view.Close()
 	f, err := view.Open(ctx, gofs.MustPath("/file"), gofs.OpenOptions{Create: true})
 	var cause extensionError
@@ -56,7 +57,7 @@ func TestMemoryNestedCancellationCause(t *testing.T) {
 func TestNonComparableCause(t *testing.T) {
 	cause := scanner.ErrorList{&scanner.Error{Msg: "invalid token"}}
 	err := &gofs.OpError{Code: gofs.ErrInvalidOptions, Effect: gofs.EffectNone, Err: cause}
-	checkClass(t, err, gofs.ErrInvalidOptions, gofs.EffectNone)
+	testfs.CheckClass(t, err, gofs.ErrInvalidOptions, gofs.EffectNone)
 	if !errors.Is(err, gofs.ErrInvalidOptions) || !strings.Contains(err.Error(), cause.Error()) {
 		t.Fatal("lost code or scanner diagnostic", err)
 	}
@@ -71,13 +72,13 @@ func TestNonComparableCause(t *testing.T) {
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(cause)
-	view := gofs.NewMemory()
+	view := mem.NewMemory()
 	defer view.Close()
 	_, canceled := view.Lstat(ctx, gofs.Root())
 	if !errors.Is(canceled, context.Canceled) {
 		t.Fatalf("Lstat returned %v, want cancellation", canceled)
 	}
-	checkClass(t, canceled, nil, gofs.EffectNone)
+	testfs.CheckClass(t, canceled, nil, gofs.EffectNone)
 	checkCause(canceled)
 }
 
@@ -93,13 +94,13 @@ func (zeroSizeArrayError) Error() string { return "zero-size array" }
 func TestZeroSizeArrayErrorComparability(t *testing.T) {
 	code := zeroSizeArrayError{}
 	e := &gofs.OpError{Code: code, Effect: gofs.EffectNone}
-	checkClass(t, e, code, gofs.EffectNone)
+	testfs.CheckClass(t, e, code, gofs.EffectNone)
 }
 
 func TestComparableExtensionCode(t *testing.T) {
 	for _, code := range []extensionError{{nil}, {"text"}, {[2]any{nil, "text"}}} {
 		e := &gofs.OpError{Code: code, Effect: gofs.EffectNone}
-		checkClass(t, e, code, gofs.EffectNone)
+		testfs.CheckClass(t, e, code, gofs.EffectNone)
 		if !e.Is(code) || e.Is(extensionError{"different"}) || e.Is(extensionError{[]byte("text")}) {
 			t.Fatalf("incorrect identity match for %#v", code)
 		}
@@ -109,7 +110,7 @@ func TestComparableExtensionCode(t *testing.T) {
 func TestEmptyArrayErrorComparability(t *testing.T) {
 	for _, code := range []error{emptyArrayError{}, extensionError{[1]any{emptyArrayError{}}}} {
 		e := &gofs.OpError{Code: code, Err: code, Effect: gofs.EffectNone}
-		checkClass(t, e, nil, gofs.EffectUnknown)
+		testfs.CheckClass(t, e, nil, gofs.EffectUnknown)
 		if e.Is(code) || e.Error() == "" {
 			t.Fatal("invalid diagnostic for non-comparable code")
 		}
@@ -120,14 +121,6 @@ type joined []error
 
 func (joined) Error() string     { return "joined" }
 func (j joined) Unwrap() []error { return j }
-
-func checkClass(t *testing.T, err, want error, effect gofs.Effect) {
-	t.Helper()
-	code, got := gofs.Classify(err)
-	if code != want || got != effect {
-		t.Fatalf("Classify(%v) = (%v, %v), want (%v, %v)", err, code, got, want, effect)
-	}
-}
 
 func TestCoreCodes(t *testing.T) {
 	if gofs.ErrNotExist != fs.ErrNotExist || gofs.ErrExist != fs.ErrExist ||
@@ -145,10 +138,10 @@ func TestCoreCodes(t *testing.T) {
 		}
 		seen[code] = true
 		for _, err := range []error{code, fmt.Errorf("trace: %w", code), errors.Join(code)} {
-			checkClass(t, err, code, gofs.EffectNone)
+			testfs.CheckClass(t, err, code, gofs.EffectNone)
 		}
-		checkClass(t, errors.New(code.Error()), nil, gofs.EffectUnknown)
-		checkClass(t, lookalike{code}, nil, gofs.EffectUnknown)
+		testfs.CheckClass(t, errors.New(code.Error()), nil, gofs.EffectUnknown)
+		testfs.CheckClass(t, lookalike{code}, nil, gofs.EffectUnknown)
 	}
 }
 
@@ -161,7 +154,7 @@ func TestOpError(t *testing.T) {
 	for _, err := range []error{nil, absent, io.EOF, context.Canceled, bad, joined{},
 		errors.Join(io.EOF, gofs.ErrNotExist), errors.Join(gofs.ErrNotExist, gofs.ErrNotExist),
 		&gofs.OpError{Effect: 255}, &gofs.OpError{Code: bad, Effect: gofs.EffectNone}} {
-		checkClass(t, err, nil, gofs.EffectUnknown)
+		testfs.CheckClass(t, err, nil, gofs.EffectUnknown)
 	}
 	if (&gofs.OpError{Code: bad}).Is(bad) || (&gofs.OpError{Code: gofs.ErrExist}).Is(bad) ||
 		(&gofs.OpError{Code: gofs.ErrExist}).Is(nil) || (&gofs.OpError{}).Is(io.EOF) {
@@ -190,11 +183,11 @@ func TestOpError(t *testing.T) {
 			t.Fatalf("lost cause or code %v", target)
 		}
 	}
-	checkClass(t, adapter, nil, gofs.EffectUnknown)
-	checkClass(t, errors.Join(e), adapter, gofs.EffectPartial)
+	testfs.CheckClass(t, adapter, nil, gofs.EffectUnknown)
+	testfs.CheckClass(t, errors.Join(e), adapter, gofs.EffectPartial)
 	outer := &gofs.OpError{Effect: gofs.EffectApplied, Err: e}
 	wrapped := fmt.Errorf("trace: %w", outer)
-	checkClass(t, wrapped, nil, gofs.EffectApplied)
+	testfs.CheckClass(t, wrapped, nil, gofs.EffectApplied)
 	var boundary *gofs.OpError
 	if !errors.As(wrapped, &boundary) || boundary != outer || outer.Unwrap() != e {
 		t.Fatal("lost the operation boundary or its cause")
@@ -202,11 +195,11 @@ func TestOpError(t *testing.T) {
 	if !errors.Is(wrapped, adapter) {
 		t.Fatal("lost the inner code through the outer boundary")
 	}
-	checkClass(t, &gofs.OpError{Code: bad, Effect: gofs.EffectNone, Err: e}, nil, gofs.EffectUnknown)
-	checkClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: 255, Err: e}, nil, gofs.EffectUnknown)
-	checkClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: gofs.EffectUnknown}, gofs.ErrNotExist, gofs.EffectUnknown)
+	testfs.CheckClass(t, &gofs.OpError{Code: bad, Effect: gofs.EffectNone, Err: e}, nil, gofs.EffectUnknown)
+	testfs.CheckClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: 255, Err: e}, nil, gofs.EffectUnknown)
+	testfs.CheckClass(t, &gofs.OpError{Code: gofs.ErrNotExist, Effect: gofs.EffectUnknown}, gofs.ErrNotExist, gofs.EffectUnknown)
 	canceled := &gofs.OpError{Effect: gofs.EffectNone, Err: context.Canceled}
-	checkClass(t, canceled, nil, gofs.EffectNone)
+	testfs.CheckClass(t, canceled, nil, gofs.EffectNone)
 	if !errors.Is(canceled, context.Canceled) {
 		t.Fatal("lost the cancellation cause")
 	}
@@ -245,7 +238,7 @@ func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
 	if e.Error() != want || !errors.Is(e, distinct) || !errors.Is(e, code) {
 		t.Fatalf("repeated text or lost error identity: %v", e)
 	}
-	checkDiagnosticJSON(t, e, map[string]any{
+	testfs.CheckDiagnosticJSON(t, e, map[string]any{
 		"Op": "open", "Path": "/a", "Code": code.Error(), "Err": code.Error(), "Effect": float64(0),
 	})
 	// Distinct causes still carry their own context, even when they match the code.
@@ -255,20 +248,8 @@ func TestOpErrorCodeAndCauseDiagnostic(t *testing.T) {
 	}
 }
 
-func checkDiagnosticJSON(t *testing.T, value any, want map[string]any) {
-	t.Helper()
-	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("diagnostic = %s, %v, want %v", data, err, want)
-	}
-}
-
 func TestOpErrorJSON(t *testing.T) {
-	checkDiagnosticJSON(t, gofs.OpError{}, map[string]any{"Effect": float64(gofs.EffectUnknown)})
+	testfs.CheckDiagnosticJSON(t, gofs.OpError{}, map[string]any{"Effect": float64(gofs.EffectUnknown)})
 	cause := errors.Join(errors.New("first"), errors.New("second"))
 	e := &gofs.OpError{
 		Op: "Rename", Stage: "publish", Path: gofs.MustPath("/\xff"),
@@ -279,43 +260,18 @@ func TestOpErrorJSON(t *testing.T) {
 		"Op": "Rename", "Stage": "publish", "Path": "/%FF", "NewPath": "/%25FF", "Component": "/",
 		"Code": gofs.ErrPermission.Error(), "Effect": float64(gofs.EffectPartial), "Err": cause.Error(),
 	}
-	checkDiagnosticJSON(t, e, want)
-	checkDiagnosticJSON(t, *e, want)
-	checkClass(t, e, gofs.ErrPermission, gofs.EffectPartial)
+	testfs.CheckDiagnosticJSON(t, e, want)
+	testfs.CheckDiagnosticJSON(t, *e, want)
+	testfs.CheckClass(t, e, gofs.ErrPermission, gofs.EffectPartial)
 	if e.Unwrap() != cause {
 		t.Fatal("encoding changed the cause")
 	}
 }
 
-func checkCanceledLookup(t *testing.T, v gofs.FS) {
-	t.Helper()
-	plain, stop := context.WithCancel(ctx)
-	stop()
-	_, err := v.Lstat(plain, gofs.Root())
-	var op *gofs.OpError
-	if !errors.As(err, &op) || op.Unwrap() != context.Canceled {
-		t.Fatalf("plain cancellation should retain a single cause, got %v", err)
-	}
-	c, cancel := context.WithCancelCause(ctx)
-	cancel(gofs.ErrNotExist)
-	info, err := v.Lstat(c, gofs.Root())
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, gofs.ErrNotExist) || info.IsDir() || info.IsRegular() || info.IsSymlink() {
-		t.Fatalf("canceled root lookup = %+v, %v", info, err)
-	}
-	checkClass(t, err, nil, gofs.EffectNone)
-	checkDiagnosticJSON(t, err, map[string]any{
-		"Op": "Lstat", "Path": "/", "Stage": "context", "Effect": float64(gofs.EffectNone),
-		"Err": errors.Join(context.Canceled, gofs.ErrNotExist).Error(),
-	})
-	if info, err := v.Lstat(ctx, gofs.Root()); err != nil || !info.IsDir() {
-		t.Fatalf("live root lookup = %+v, %v", info, err)
-	}
-}
-
 func TestMemoryCanceledLookup(t *testing.T) {
-	v := gofs.NewMemory()
+	v := mem.NewMemory()
 	defer v.Close()
-	checkCanceledLookup(t, v)
+	testfs.CheckCanceledLookup(t, v)
 }
 
 func FuzzOpError(f *testing.F) {
@@ -394,7 +350,7 @@ func FuzzOpError(f *testing.F) {
 				want, effect = zeroSizeArrayError{}, gofs.EffectNone
 				err = &gofs.OpError{Code: want, Effect: effect}
 			}
-			checkClass(t, err, want, effect)
+			testfs.CheckClass(t, err, want, effect)
 		}
 		if e, ok := err.(*gofs.OpError); ok {
 			if _, err := json.Marshal(e); err != nil {

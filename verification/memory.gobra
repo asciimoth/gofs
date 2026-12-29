@@ -185,7 +185,7 @@ func viewClient(v FS, ctx context.Context, p Path, target LinkTarget) {
 }
 
 ensures !isNil ==> ctx != nil
-func nilContext(ctx context.Context) (isNil bool)
+func NilContext(ctx context.Context) (isNil bool)
 
 // Keep each record folded while slicing. The cursor transfers whole entries
 // and does not need permission to inspect their individual metadata fields.
@@ -200,20 +200,20 @@ pure func entryValue(e *Entry) Entry {
 pred entryBuffer(entries []Entry) {
     forall i int :: { &entries[i] } 0 <= i && i < len(entries) ==> ownedEntry(&entries[i])
 }
-pred (d *memoryDir) dirState(closed bool) {
+pred (d *SnapshotDir) dirState(closed bool) {
     acc(d) && entryBuffer(d.entries) && len(d.entries) <= maxMemoryLen &&
         closed == d.closed && (d.eof ==> len(d.entries) == 0) && (closed ==> len(d.entries) == 0 && !d.eof) &&
         ErrInvalidOptions != nil && ErrClosed != nil && io.EOF != nil &&
         isComparable(ErrInvalidOptions) && isComparable(io.EOF)
 }
 
-(*memoryDir) implements Dir {
-    (d *memoryDir) ReadDir(ctx context.Context, maxEntries int, ghost closed bool) (entries []Entry, err error) {
+(*SnapshotDir) implements Dir {
+    (d *SnapshotDir) ReadDir(ctx context.Context, maxEntries int, ghost closed bool) (entries []Entry, err error) {
         unfold d.dirState(closed)
         entries, err = d.ReadDir(ctx, maxEntries, closed)
         fold d.dirState(closed)
     }
-    (d *memoryDir) Close(ghost closed bool) (err error) {
+    (d *SnapshotDir) Close(ghost closed bool) (err error) {
         unfold d.dirState(closed)
         err = d.Close(closed)
         fold entryBuffer(d.entries)
@@ -272,7 +272,7 @@ ensures !ok ==> forall i int :: { &grown[i] } 0 <= i && i < len(data) ==> &grown
 ensures !ok ==> forall i int :: 0 <= i && i < len(grown) ==> grown[i] == old(data[i])
 func appendMemory(data, p []byte, start int, ghost q perm) (grown []byte, ok bool)
 
-func doneReady(done context.Signal) bool
+func DoneReady(done context.Signal) bool
 
 ghost
 ensures len(s) <= maxPathLen

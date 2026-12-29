@@ -77,7 +77,7 @@ func (s CreateSecurity) Validate() (err error) {
 			return ErrInvalidOptions
 		}
 	}
-	if !s.Owner.valid() || !s.Group.valid() {
+	if !s.Owner.IsValid() || !s.Group.IsValid() {
 		return ErrInvalidOptions
 	}
 	return nil
@@ -86,7 +86,8 @@ func (s CreateSecurity) Validate() (err error) {
 // @ decreases
 // @ ensures valid == validPrincipal(p)
 // @ pure
-func (p OptionalPrincipal) valid() (valid bool) {
+// IsValid reports whether an absent or fully specified principal is supplied.
+func (p OptionalPrincipal) IsValid() (valid bool) {
 	return !p.Set || (p.Value.Authority != "" && p.Value.Scheme != "" && p.Value.ID != "")
 }
 
@@ -105,11 +106,4 @@ func (s CreateSecurity) Equal(other CreateSecurity) (equal bool) {
 // @ pure
 func samePrincipal(a, b OptionalPrincipal) bool {
 	return a.Set == b.Set && (!a.Set || a.Value == b.Value)
-}
-
-// @ decreases
-// @ ensures valid == ((owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group))
-// @ pure
-func validOwnership(owner, group OptionalPrincipal) (valid bool) {
-	return (owner.Set || group.Set) && owner.valid() && group.valid()
 }

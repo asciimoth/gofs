@@ -2,6 +2,11 @@
 
 ## Implemented
 
+The `gofs` package contains the public contracts and conformance runner.
+The `mem` and `native` packages implement those contracts independently.
+`native` also provides host path conversion and user directory helpers.
+Internal packages share allocation, diagnostics, and snapshot cursor code.
+
 The root package defines byte-preserving virtual names and paths, metadata,
 open and creation policies, and portable errors. Its core API provides
 rooted filesystem views with independently closable files, directory cursors,
@@ -53,7 +58,7 @@ exact `io.EOF` at exhaustion. A nonpositive limit collects the remaining
 entries and returns the completed prefix with any failure. Exhaustion
 succeeds with a non-nil empty slice in this mode, even on a repeated call.
 
-`NewMemory` creates an independent in-memory filesystem. Handles on the same
+`mem.NewMemory` creates an independent in-memory filesystem. Handles on the same
 file share its contents and maintain independent offsets. Directory cursors
 enumerate snapshots in raw name byte order. Memory use at `OpenDir` scales
 with the entire listing regardless of batch size. Cancellation of `ReadDir`
@@ -85,7 +90,7 @@ reservation, `Open` returns `ErrNameTooLong` before publishing a node.
 
 ### Memory namespace and file length
 
-[Entry changes](memory_mutation.go) hold the tree write lock from lookup
+[Entry changes](mem/memory_mutation.go) hold the tree write lock from lookup
 through publication. All views act as one owner. Search checks the execute
 bit on each parent, enumeration checks read access and namespace mutations
 check write access on the affected parents. A directory defaults to `0700`.
@@ -101,14 +106,14 @@ symlinks, a component prefix detects a move below the source. The operation
 copies the destination leaf before attaching the source and removing its
 old binding. Open handles and subviews keep their original nodes.
 
-[Size and Truncate](memory_length.go) use the held file node and its data
+[Size and Truncate](mem/memory_length.go) use the held file node and its data
 lock. Shrinking keeps the prefix. Growth uses the same checked reservation
 and gap clearing as a write beyond EOF. Neither changes any handle's offset
 or append flag. The caller serializes operations on each handle.
 
 ### Host paths
 
-[Host path conversion](host_path.go) sits outside the filesystem interfaces.
+[Host path conversion](native/host_path.go) sits outside the filesystem interfaces.
 The caller supplies the full local view when using the result. Conversion
 uses the process working directory for relative host input and cleans dot
 components lexically. On Linux, reading the working directory directly
@@ -117,7 +122,7 @@ avoids a symlink alias in `PWD`. If that read fails, an
 Virtual paths and core lookups remain independent of the working directory.
 Conversion checks no entries and captures no bindings.
 
-[Windows conversion](win_host_path.go) rejects empty input, NUL, device
+[Windows conversion](native/win_host_path.go) rejects empty input, NUL, device
 paths and the NT prefix `\??\` before cleaning. It validates the drive so `..`
 stops at the drive root. Only names left after cleaning need to pass
 the backend's name checks. Neither direction consults the captured drive
@@ -126,7 +131,7 @@ Working directories, user directory settings and Known Folders must
 provide an absolute path with a valid drive before cleaning. Only caller
 input can inherit the current drive.
 
-[Expansion](host_expand.go) rejects empty input and NUL before reading
+[Expansion](native/host_expand.go) rejects empty input and NUL before reading
 the environment. On Windows it rejects malformed UTF-8 and variable names
 longer than 32,767 UTF-16 code units before lookup. This prevents a lossy
 or truncated key from selecting another variable.
@@ -135,7 +140,7 @@ and checks the combined length. The second copies literals and cached
 values into a single buffer. Repeated references require no additional
 storage beyond the result. An expansion too large for a Go string
 gives `ErrInvalidPath`. The literal converter cleans the result without
-further expansion. [User directory helpers](host_dirs.go) also pass
+further expansion. [User directory helpers](native/host_dirs.go) also pass
 home-relative paths to the converter before cleaning, so a later `..`
 cannot hide an invalid prefix.
 
@@ -146,8 +151,8 @@ Documents and Downloads directly under home. No XDG settings are read.
 
 On XDG systems, Desktop, Documents and Downloads use an absolute
 environment override in preference to the last valid
-assignment in [user-dirs.dirs](host_dirs_xdg.go). The host lookup follows
-symlinks. [Unix open flags](host_dirs_unix.go) prevent waiting for a FIFO
+assignment in [user-dirs.dirs](native/host_dirs_xdg.go). The host lookup follows
+symlinks. [Unix open flags](native/host_dirs_unix.go) prevent waiting for a FIFO
 writer. The reader rejects non-regular files and files reporting more than
 1 MiB before reading. A separate read limit of 1 MiB plus one byte detects
 growth past the limit. EOF before the reported size gives
@@ -157,14 +162,14 @@ After a successful read the parser scans lines backwards and decodes
 quoted bytes in place until it finds a valid assignment. A close error
 discards the result and preserves any earlier error.
 
-On [Windows](host_dirs_windows.go), `KF_FLAG_DONT_VERIFY` requests the
+On [Windows](native/host_dirs_windows.go), `KF_FLAG_DONT_VERIFY` requests the
 current Known Folder path without checking its existence. A failed query
 selects the home-relative default. A conversion error after a successful
 query propagates to the caller.
 
 ### Linux core
 
-On Linux, `OpenLocal` maps an empty root to the process root `/` before
+On Linux, `native.OpenLocal` maps an empty root to the process root `/` before
 validating the canonical absolute host path. It accepts a single trailing
 slash. Both rules apply only to the constructor. Platforms without a native
 backend return a nil view and `ErrNotSupported`. Each Linux path call takes
@@ -176,16 +181,16 @@ length refusal maps to `ErrNameTooLong` and retains `ENAMETOOLONG`.
 Native descriptors use a fixed label so that an `os.PathError` cannot repeat
 raw filename bytes after the quoted virtual path in `OpError`.
 
-[`OpenLocalFromFile`](local_constructor_linux.go) borrows a Linux directory
-only during construction. `SyscallConn.Control` holds the caller's file
-live through `fstat` and `F_DUPFD_CLOEXEC`, so concurrent close cannot
+[`native.OpenLocalFromFile`](native/local_constructor_linux.go) borrows a
+Linux directory only during construction. `SyscallConn.Control` holds the
+caller's file live through `fstat` and `F_DUPFD_CLOEXEC`, so concurrent close cannot
 redirect the duplicate to a recycled descriptor number. Checking the kind
 before duplication avoids releasing POSIX record locks on a rejected file.
 For an ordinary directory, releasing the duplicate can still drop
 process-owned locks on the directory itself.
 
 Both constructors pass an owned bootstrap descriptor to
-[the binding helper](native_linux.go), which closes it on every return.
+[the binding helper](native/native_linux.go), which closes it on every return.
 For a supplied file, the scoped `O_PATH | O_DIRECTORY` probe of `.` becomes
 the root. It requires search permission and gives the view an independent
 file description. Both constructors establish the directory type before
@@ -193,7 +198,7 @@ the probe. A contradictory `ENOTDIR` at this stage keeps its native cause
 and has no portable code. Cleanup failure retires any pending view descriptor.
 The caller keeps the original file and its directory position.
 
-The [constructor tests](local_from_file_linux_test.go) exercise ordinary
+The [constructor tests](native/local_from_file_linux_test.go) exercise ordinary
 and `O_PATH` inputs, moves and name reuse before and after binding, both
 close orders, a close race, and refusal of closed files, regular files and
 literal symlink descriptors. Rejecting a pipe preserves its status flags.
@@ -202,7 +207,7 @@ caller's flags, kernel offset and remaining entries. The tests inspect
 the offset through `SyscallConn.Control` because `File.Seek` would discard
 buffered entries. A view cursor opened at that point reads the whole
 directory even after the view closes. The same check runs on all six
-[mount fixtures](local_mount_linux_test.go).
+[mount fixtures](native/local_mount_linux_test.go).
 An `F_OFD_GETLK` query confirms that a rejected regular file keeps its
 process-owned lock. After a search denial, restoring search permission
 through the same file permits binding and lookup. A fresh cursor still
@@ -277,7 +282,7 @@ its type. Reopening that descriptor through procfs gives the caller a fresh
 file description with the requested access, even after a rename or unlink.
 Neither path needs persistent device or inode numbers for the selected file.
 
-The [Linux reopen helper](local_reopen_linux.go) opens `/proc` without
+The [Linux reopen helper](native/local_reopen_linux.go) opens `/proc` without
 following symlinks. It requires a procfs directory with root inode 1.
 The goroutine stays on the OS thread that selected the file so
 `thread-self/fd` refers to the same descriptor table. The `openat2`
@@ -347,7 +352,7 @@ deliberately targets its bound directory even after a move.
 
 #### Linux entry changes
 
-[Namespace changes](local_mutation_linux.go) retain a root reference and
+[Namespace changes](native/local_mutation_linux.go) retain a root reference and
 use scoped `openat2` to select each distinct parent. Each native call
 receives just one basename per operand. A same-directory rename uses one
 parent descriptor. Moves of the selected parents can carry a change outside
@@ -375,7 +380,7 @@ retains both paths, the failed stage and the native cause. Cleanup failures
 retain the operation's effect, including `EffectNone` after an identical-path
 no-op.
 
-[Link and metadata operations](local_entry_linux.go) select the literal
+[Link and metadata operations](native/local_entry_linux.go) select the literal
 object with the same flags as `Lstat`. Metadata changes recheck cancellation
 after selection. Empty-path calls never re-resolve the old name. A full
 `readlinkat` buffer triggers another read on the pin.
@@ -388,7 +393,7 @@ as -1. `SetModTime` uses `UTIME_OMIT` for the access time.
 
 The backend trusts the kernel, filesystem and host namespace. It validates
 its operands, selects a supported kernel interface and handles native errors.
-It does not probe a mount for compliance. [File.Size](local_length_linux.go)
+It does not probe a mount for compliance. [File.Size](native/local_length_linux.go)
 checks the filesystem type to reject known pseudo-filesystems, including
 procfs and sysfs. Other mounts must supply an authoritative logical length.
 Each requirement applies only to the operations that use it.
@@ -443,7 +448,7 @@ pinned file after name reuse. For regular-file creation, moving a parent
 after the parent lookup leaves the moved directory untouched. Creation
 succeeds in a replacement directory and fails for a replacement symlink.
 
-The [procfs tests](local_procfs_linux_test.go) check that an invalid
+The [procfs tests](native/local_procfs_linux_test.go) check that an invalid
 root or a failed clone with `EIO` releases the pin and leaves the file
 intact. A subprocess with at most two free descriptor slots checks cleanup
 after failed and repeated successful reopens. Where `statx` reports mount
@@ -512,7 +517,7 @@ Both constructors and all three mutation profiles returned
 Trial runs rejected missing tests, skipped subtests, an extra unscoped open
 and altered traces with the wrong descriptor, rights or rename flags.
 
-The [stream table](local_stream_cases_linux_test.go) opens two streams
+The [stream table](native/local_stream_cases_linux_test.go) opens two streams
 per access mode through automatic selection, kernel admission, pinned
 reopen and checked lookup by name. It covers read-only, write-only,
 read/write and both writable append modes. The tests check the selected
@@ -530,7 +535,7 @@ fixtures. Separate amd64 runs injected `ENOSYS` for `open_tree` and
 `statx` in the stream, deleted-directory and unlinked-file tests.
 Both passed without skips.
 
-The [public `open_tree` case](local_profiles_linux_test.go) pins its thread.
+The [public `open_tree` case](native/local_profiles_linux_test.go) pins its thread.
 To force two `FS.Open` calls through procfs, the runner also returns
 `EINVAL` for the regular-file probes at `openat2` calls 2 and 6. Changes
 to the lookup sequence may require updating those call numbers.
@@ -539,10 +544,10 @@ same procfs directory descriptor at the failed clone, entry check and
 stream open. The numbered entry must match the metadata pin.
 Both handles read the original file after name reuse with independent
 offsets. A separate process accounts for three more injections during the
-[reopens after unlink](local_reopen_linux_test.go) and
-[mount ID check](local_procfs_linux_test.go).
+[reopens after unlink](native/local_reopen_linux_test.go) and
+[mount ID check](native/local_procfs_linux_test.go).
 
-All six mount fixtures ran. The [procfs cases](local_mount_reopen_linux_test.go)
+All six mount fixtures ran. The [procfs cases](native/local_mount_reopen_linux_test.go)
 ran on the original mount, a detached clone in a user namespace, read-only
 procfs, `subset=pid` and procfs with `/proc/sys` hidden. The mount ID
 changed only for the detached clone in the two identity checks. The runner
@@ -553,10 +558,10 @@ Both restricted layouts left principals unknown. Restoring
 `/proc/sys` restored principals on the same view. Detached cloning and
 `subset=pid` depend on host support. The runner reports unavailable cases.
 
-The [shared assertions](local_race_test.go) check entry types, contents
+The [shared assertions](native/local_race_test.go) check entry types, contents
 and live handles in both trees after each exchange. A refusal must identify
 the public method and full virtual path, even if selecting a parent failed.
-The [Linux fixture](local_race_linux_test.go) supplies the
+The [Linux fixture](native/local_race_linux_test.go) supplies the
 `RENAME_EXCHANGE` actor and the allowed outcomes for each operation.
 The caller yields to the scheduler on alternate iterations
 after requesting an exchange. The short race suite runs eight concurrent
@@ -602,8 +607,8 @@ for outstanding configurations.
 
 ### Windows core
 
-[OpenLocal](local_constructor_windows.go) binds either a drive-qualified
-directory or a synthetic root for `""` and `"/"`. The [view](local_view_windows.go)
+[native.OpenLocal](native/local_constructor_windows.go) binds either a drive-qualified
+directory or a synthetic root for `""` and `"/"`. The [view](native/local_view_windows.go)
 captures the logical drive mask once and retains a noninheritable handle or
 the binding error for each letter. The virtual root has no native handle.
 Only an exact first component such as `diskC` routes into a drive.
@@ -621,7 +626,7 @@ before consulting the caller's context or walking the tree. A context
 callback can close the view. Close retires it immediately. The last
 active call releases the anchors after its own guards and reports any
 cleanup failure. A root subview duplicates each owned handle. A child
-subview owns its selected directory. A [native cursor](local_cursor_windows.go)
+subview owns its selected directory. A [native cursor](native/local_cursor_windows.go)
 opens a fresh file object, using an empty relative name at the bound root. A new
 file object has independent scan state. It retains unprocessed records
 from `NtQueryDirectoryFile` across short batches and cancellation. Each
@@ -635,12 +640,12 @@ the diagnostic. A missing or unavailable drive identifies the first
 component. An intermediate directory failure includes the entire prefix
 through that directory. A later cleanup failure preserves this prefix.
 
-[Name and link codecs](win_codec.go) reject lossy UTF-16 conversions.
+[Name and link codecs](native/win_codec.go) reject lossy UTF-16 conversions.
 Lookup preserves case and uses the backing directory's native alias rules.
-After drive binding each [native open](native_windows.go) receives at most
+After drive binding each [native open](native/native_windows.go) receives at most
 one validated component and uses `FILE_OPEN_REPARSE_POINT`. Each directory
 is checked before descent. Symlinks and junctions have `KindSymlink`.
-Other reparse tags have `KindOther`. [Stream opens](local_open_windows.go)
+Other reparse tags have `KindOther`. [Stream opens](native/local_open_windows.go)
 inspect existing entries before requesting data access, check the actual
 disk handle again and only then truncate. A concurrent substitution can
 cause a brief open of another kind. Exclusive file creation and `Mkdir`
@@ -653,7 +658,7 @@ local Windows NTFS omit delete sharing because a moved directory on Wine
 could no longer serve relative renames and link publication. Intermediate handles
 normally omit delete sharing. The destination walk of a rename allows
 delete sharing so it can detect moves below the already selected source.
-[Remove and Rename](local_mutation_windows.go) retain a dedicated delete
+[Remove and Rename](native/local_mutation_windows.go) retain a dedicated delete
 handle without delete sharing through close. The bound volume's
 [`FILE_SUPPORTS_POSIX_UNLINK_RENAME` flag](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationw)
 selects the information classes on local NTFS before either mutation.
@@ -691,7 +696,7 @@ absence. This also applies to the rename that publishes a staged link.
 A concurrent move can carry a selected source or parent outside the view.
 Prevent such moves when a fixed location is essential.
 
-[Security](local_security_windows.go) passes a protected owner-only DACL
+[Security](native/local_security_windows.go) passes a protected owner-only DACL
 at insertion on ACL-capable volumes when the effective token's owner is
 its user. Selection of that SID and creation run on one OS thread. Other
 creations use ordinary inheritance. Readable principals use authority
@@ -699,7 +704,7 @@ creations use ordinary inheritance. Readable principals use authority
 named metadata lookups request `READ_CONTROL` so `Lstat` can report the
 same principals after `Sub`. If access is denied, the adapter retries
 without that optional right. Mode stays unknown.
-[Symlink creation](local_link_windows.go) checks the bound volume for
+[Symlink creation](native/local_link_windows.go) checks the bound volume for
 reparse support before creating a temporary name. An unknown capability
 declines creation. Wine's NTFS emulation supports relative links even
 when the handle query omits the reparse flag. The adapter stages a file
@@ -713,7 +718,7 @@ native spellings, so it cannot qualify this guarantee. On definite failure the
 held handle selects the object to discard. An uncertain publication can
 leave staging behind. Link operations never query the target.
 
-[File I/O](local_stream_windows.go) uses synchronous handles and a shared
+[File I/O](native/local_stream_windows.go) uses synchronous handles and a shared
 native read/write cursor. Each transfer checks the native count against
 the requested slice before converting it to a Go integer.
 Close retires the handle even when the native close fails. A writable
@@ -736,8 +741,8 @@ only public filesystem interfaces. Each subtest owns one fixture and
 registers cleanup as it acquires handles. Early closes share the same
 cleanup action. A failed acquisition must return a genuine nil interface.
 
-The [memory fixture](memory_fixture_test.go) builds nodes directly and
-the [Linux fixture](native_linux_test.go) creates a private host tree.
+The [memory fixture](mem/memory_fixture_test.go) builds nodes directly and
+the [Linux fixture](native/native_linux_test.go) creates a private host tree.
 Both require namespace changes, exact length, resizing and link timestamp
 changes. Memory requires link chmod and Linux requires reassignment of
 reported principals.
@@ -778,7 +783,7 @@ replays a saved page after reopening the file and verifies the journal
 again before committing the next transaction. Milestone 10
 adds [storage barriers](docs/filesystem-abstraction-design.md#extension-batches-and-remaining-work).
 
-The [Windows fixture](native_windows_test.go) runs the writable suite with
+The [Windows fixture](native/native_windows_test.go) runs the writable suite with
 specific refusals for modes, replacement of empty directories and absolute
 link targets. Unsupported creation policies must leave a vacant name
 untouched and allow opening an existing file with its metadata intact.
@@ -811,7 +816,7 @@ preserve the long name. The fixture checks host sharing, a second process
 moving a selected entry, private creation under an inheritable ACL, and
 open handles across name reuse. It also checks close from a context callback
 and a destination claimed just before rename.
-[Controlled drive fixtures](local_view_windows_test.go)
+[Controlled drive fixtures](native/local_view_windows_test.go)
 exercise failed bindings, reassignment, both rename operands and cursor
 errors. A synthetic user SID lets the descriptor test inspect the owner,
 protected DACL and exact grant even under a group-owner token.
@@ -827,7 +832,7 @@ The [CI workflow](.github/workflows/ci.yml) sets `GOFS_REQUIRE_NTFS=true`
 so a missing native NTFS fixture or a failed junction setup fails the job.
 Verbose logs include the Windows build, volume flags, conformance profile
 and skipped cases.
-The [NTFS tests](local_ntfs_windows_test.go) create an alternate data
+The [NTFS tests](native/local_ntfs_windows_test.go) create an alternate data
 stream, a filename with an unpaired UTF-16 surrogate and a sparse file
 for an append above 4 GiB. They also distinguish a denied write from a
 pending deletion and check name reuse after the last reader closes.
@@ -849,13 +854,13 @@ The [handle tests](conformance_length_test.go) simulate a size lookup
 through a reused name and stale coherent reads after rename and unlink.
 [`FuzzConformanceDatabase`](conformance_scenarios_test.go) corrupts a byte
 in one write at a time and checks which transaction step reports it.
-[`FuzzMemoryWriteGrowth`](memory_fixture_test.go) compares overwrites and
+[`FuzzMemoryWriteGrowth`](mem/memory_fixture_test.go) compares overwrites and
 extensions against a fresh zero-filled buffer, including when a gap
 overlaps stale bytes in spare capacity.
-[Linux fuzz tests](core_mutation_linux_test.go) also run
+[Linux fuzz tests](native/core_mutation_linux_test.go) also run
 core cases on moved subviews and compare mutation sequences against
 memory after each step.
-[`FuzzOpenLocalFromFile`](local_from_file_linux_test.go) varies the names,
+[`FuzzOpenLocalFromFile`](native/local_from_file_linux_test.go) varies the names,
 entry count, starting position and directory open flags. It checks that
 the caller and the view each see every name exactly once.
 
@@ -867,7 +872,7 @@ and hide a backend that forgot to record exhaustion during collection.
 
 #### Directory lifetime after removal
 
-The [shared test](directory_lifetime_test.go) retains a subview and an
+The [shared test](native/directory_lifetime_test.go) retains a subview and an
 unread cursor on an empty directory. After removal it reuses the name
 and writes a marker in the replacement. The old root still reports a
 directory and opens a second cursor. Neither cursor sees the marker.
@@ -876,8 +881,8 @@ The replacement keeps its original bytes and never acquires `new`.
 | Old view | `Lstat("/marker")` | Both cursors | `Mkdir("/new")` |
 | --- | --- | --- | --- |
 | Memory | `ErrNotExist` | Empty | Succeeds only in the detached tree |
-| [Linux](directory_lifetime_linux_test.go) | `ErrNotExist` from `ENOENT` | `ENOENT`, nil code | `ErrNotExist` from `ENOENT` |
-| [Windows NTFS](directory_lifetime_windows_test.go) with POSIX removal | `STATUS_DELETE_PENDING`, nil code | Empty | `STATUS_DELETE_PENDING`, nil code |
+| [Linux](native/directory_lifetime_linux_test.go) | `ErrNotExist` from `ENOENT` | `ENOENT`, nil code | `ErrNotExist` from `ENOENT` |
+| [Windows NTFS](native/directory_lifetime_windows_test.go) with POSIX removal | `STATUS_DELETE_PENDING`, nil code | Empty | `STATUS_DELETE_PENDING`, nil code |
 
 All failures above carry `EffectNone`. Repeated bounded and unbounded reads
 preserve the same terminal error on Linux. An empty successful scan gives
@@ -885,9 +890,9 @@ EOF on the next bounded read and an empty slice on the next unbounded read.
 
 Memory and Linux matched the [original observations](docs/securejoin-libpathrs-review.md#a-deleted-directory-is-different-from-a-moved-directory).
 Linux tested both a `Sub` bound before removal and a directory file opened
-before removal and passed to `OpenLocalFromFile` after name reuse. Both
+before removal and passed to `native.OpenLocalFromFile` after name reuse. Both
 passed on ext4, XFS, Btrfs, tmpfs, ramfs and OverlayFS.
-[Unlinked regular files](local_reopen_linux_test.go) remained readable
+[Unlinked regular files](native/local_reopen_linux_test.go) remained readable
 and writable through pinned reopens.
 
 The Windows fixture ran on amd64 Windows PE build 20348 with Go 1.22.12
@@ -916,8 +921,12 @@ fresh lookup begins at the bound root.
 ## Verification
 
 The [CI workflow](.github/workflows/ci.yml) runs `just verify` on Linux.
-It runs Gobra with Silicon and overflow checking for 64-bit and 32-bit
-integers. It also checks injectivity when acquiring quantified
+The runner stages the annotated Go source in one temporary package so the
+proofs can share ghost predicates across package boundaries. It preserves
+source line numbers and specializes the generic error walk to `*gofs.OpError`.
+Go builds and tests exercise the actual package boundaries and build tags.
+The runner uses Gobra with Silicon and overflow checking for 64-bit and
+32-bit integers. It also checks injectivity when acquiring quantified
 permissions, so distinct indices must identify distinct locations.
 [verification/check.sh](verification/check.sh) lists the source files
 for each run. The classifier runs separately so its proof can
@@ -930,44 +939,44 @@ out cycles in a model of blocked acquisitions. Termination remains open.
 
 Gobra checks the public constructor's dispatch, root shape, nil result on
 failure and view handoff against [binding assumptions](verification/windows.gobra).
-The [Windows policy proofs](win_policy.go) cover exact virtual drive spelling,
+The [Windows policy proofs](native/win_policy.go) cover exact virtual drive spelling,
 drive-letter normalization, preservation of the host path suffix and
 classification of reparse tags. Only an untagged directory qualifies for
-descent. The [record bounds proofs](win_bounds.go)
+descent. The [record bounds proofs](native/win_bounds.go)
 check that valid field ranges succeed and accepted records advance past
 the complete name within the supplied buffer without integer overflow.
 
-The [codec proofs](win_codec.go) follow the suffix and component loops,
+The [codec proofs](native/win_codec.go) follow the suffix and component loops,
 the UTF-16 decoder, directory record consumption and the two counted names
 in a relative symlink. Each binary load or store requires the full field
 width within the slice length. Native directory offsets and lengths are
 checked before conversion to `int`. The link encoder reserves both names
-and checks each write. The [conversion adapter](win_codec_adapter.go)
+and checks each write. The [conversion adapter](native/win_codec_adapter.go)
 assumes that UTF-16 encoding produces at most one unit per UTF-8 byte.
 Tests check the actual Unicode spellings and the native record layout.
 
-The [Windows adapter](native_windows.go) aligns [native buffers](win_buffer.go)
+The [Windows adapter](native/native_windows.go) aligns [native buffers](native/win_buffer.go)
 on 8-byte boundaries for file identity queries, directory scans, renames,
 resizes and append offsets. Alignment padding stays outside the slice
 passed to Windows.
 
-The [directory query](local_query_windows.go) accepts an arbitrary native
-count and must return a nonempty prefix on success. The [cursor proof](local_cursor_windows.go)
+The [directory query](native/local_query_windows.go) accepts an arbitrary native
+count and must return a nonempty prefix on success. The [cursor proof](native/local_cursor_windows.go)
 tracks the unread part of that buffer across calls, checks each entry
 write and verifies the public `Dir` batch and close contracts. It starts
 with a [cursor state](verification/windows_dir.gobra) supplied by acquisition.
 The proof assumes the allocator returns a slice with the requested length
-and capacity. [Buffer tests](win_codec_test.go) check those bounds and all
+and capacity. [Buffer tests](native/win_codec_test.go) check those bounds and all
 eight possible starting offsets on both integer widths. Native inspection,
 status translation and the actual syscall are assumptions.
 
-Gobra checks all five [Windows file methods](local_stream_windows.go) for
+Gobra checks all five [Windows file methods](native/local_stream_windows.go) for
 access direction, lifetime, buffer permissions and result bounds. The
 write loop preserves the input bytes and advances by a bounded count.
 The [native interface assumptions](verification/windows_stream.gobra)
 give synchronous calls a temporary borrow of the requested bytes.
-The same run checks the [non-Linux implementation](local_from_file_unsupported.go)
-of `OpenLocalFromFile`. It returns a nil view with `ErrInvalidOptions` for
+The same run checks the [non-Linux implementation](native/local_from_file_unsupported.go)
+of `native.OpenLocalFromFile`. It returns a nil view with `ErrInvalidOptions` for
 a nil input and `ErrNotSupported` for every other input.
 
 The Windows proofs do not cover the complete view implementation. In
@@ -986,10 +995,10 @@ Initialization survives close. The root mutex protects the guarantee
 that any stored root is initialized. Binding, retaining a root, scoped
 opens and handing off a subview preserve this guarantee.
 
-The [Linux constructor](local_constructor_linux.go) checks nil and zero
+The [Linux constructor](native/local_constructor_linux.go) checks nil and zero
 inputs before borrowing the file. Gobra checks the `SyscallConn` error
 path, the descriptor conversion in both directions, and the directory
-kind check before duplication. The [Control adapter](local_sys_linux.go)
+kind check before duplication. The [Control adapter](native/local_sys_linux.go)
 is trusted to invoke `duplicateLocalDir` with a live descriptor that fits
 a Go `int` and forward its results, or report a failed acquisition.
 The native calls and synchronization with the caller's close remain
@@ -1023,7 +1032,7 @@ than `PATH_MAX`, using the byte search contract for `strings.IndexByte`.
 The Linux and memory proofs check the supported mode masks on successful
 `Chmod` calls.
 
-The adapters in [local_change_sys_linux.go](local_change_sys_linux.go)
+The adapters in [local_change_sys_linux.go](native/local_change_sys_linux.go)
 supply the kernel and identity operations and extract the stage and cause
 for rename diagnostics. Their semantics, including descriptor binding and
 the atomic vacancy check, are tested outside Gobra.
@@ -1086,7 +1095,7 @@ external methods. File and directory callers serialize operations on each handle
 
 ### Memory filesystem
 
-Gobra checks [namespace operations](memory_namespace.go) from validation
+Gobra checks [namespace operations](mem/memory_namespace.go) from validation
 through lookup, selection, subview construction and close. Lookup starts at
 a live root. Each step either rejects a missing or non-directory intermediate
 node, or follows a child map protected by the namespace lock. A successful
@@ -1112,7 +1121,7 @@ refusal. Shrinking or keeping the length always succeeds in this helper.
 and propagates allocation refusal. Both `Size` and `Truncate` preserve the
 node, cursor and append mode.
 
-For [directory snapshots](memory_snapshot.go), the read lock pins the
+For [directory snapshots](mem/memory_snapshot.go), the read lock pins the
 child map and the directory lock serializes captures. The loop counts
 visited names to bound the index into either the stack buffer or a larger
 allocation. The cached path checks the name count and looks up every name
@@ -1162,11 +1171,11 @@ and any gap past EOF contains zeros. The loop clears the gap in reused storage.
 For new storage the proof relies on `growMemory` to zero the extension or
 `appendMemory` to copy the prefix and payload directly. The Go allocation
 adapters translate rejected backing sizes into operation errors for writes and
-directory snapshots. Linux and Windows use a [shared buffer helper](local_dir.go)
+directory snapshots. Linux and Windows use a [shared buffer helper](native/local_dir.go)
 for directory reads. If a result exceeds Go's allocation limit, both cursors
 return the accumulated prefix and make the error terminal. Gobra checks
 the shared reservation arithmetic, reslicing and permission to fill the
-new slots. The [allocation adapter](local_dir_alloc.go) limits recovery
+new slots. The [allocation adapter](native/local_dir_alloc.go) limits recovery
 to `slices.Grow`. Its [contract](verification/local_dir.gobra) allows
 failure even when the element count fits in `int`. The Linux proof models
 the wrapper that adds operation and pending enumeration diagnostics.
@@ -1286,7 +1295,7 @@ obtained channel without blocking. Directory cursors use no mutex.
 The model includes dependencies on every current holder of the requested
 lock. This covers a reader blocked behind a queued writer that needs the
 current readers to leave. In particular, a second read lock on the same
-file could deadlock a scan. Gobra checks in [the Go loops](memory_snapshot.go)
+file could deadlock a scan. Gobra checks in [the Go loops](mem/memory_snapshot.go)
 that both map iteration and cached lookup prepare distinct nodes and that
 each requested file is absent from the captured prefix. The proof assumes
 distinct cached names and distinct children for distinct map keys.
@@ -1297,7 +1306,7 @@ use disjoint file sets. Creation inserts fresh nodes, links are never
 followed, and rename removes the old binding before releasing the namespace
 write lock. Sorting permutes the keys of a single map and a mutation
 detaches its cache. These namespace and cache properties are reviewed
-assumptions, exercised by [lock tests](memory_locks_test.go).
+assumptions, exercised by [lock tests](mem/memory_locks_test.go).
 
 Under those conditions, Gobra proves that each dependency between blocked
 operations strictly increases rank. By induction, no nonempty chain can
@@ -1429,12 +1438,12 @@ while keeping opt-in copy/delete restricted to a vacant destination.
 ## Where to start
 
 - Core API and usage contracts in [core.go](core.go).
-- Memory backend entry point in [memory_tree.go](memory_tree.go) and usage
-  examples in [memory_test.go](memory_test.go).
-- Linux backend entry point in [local_constructor_linux.go](local_constructor_linux.go)
-  and scoped syscall helpers in [local_sys_linux.go](local_sys_linux.go).
-- Windows view routing in [local_view_windows.go](local_view_windows.go)
-  and handle operations in [native_windows.go](native_windows.go).
+- Memory backend entry point in [memory_tree.go](mem/memory_tree.go) and usage
+  examples in [memory_test.go](mem/memory_test.go).
+- Linux backend entry point in [local_constructor_linux.go](native/local_constructor_linux.go)
+  and scoped syscall helpers in [local_sys_linux.go](native/local_sys_linux.go).
+- Windows view routing in [local_view_windows.go](native/local_view_windows.go)
+  and handle operations in [native_windows.go](native/native_windows.go).
 - Gobra models, proof clients, and verification script in
   [verification/](verification/).
 - Development commands in the [README](README.md#development).

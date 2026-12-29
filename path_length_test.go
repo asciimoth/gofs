@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
 )
 
 func TestAppendedLen(t *testing.T) {
@@ -51,7 +53,7 @@ func FuzzQuotedContentFits(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, s string) {
 		size := len(strconv.Quote(s)) - 2
-		if !quotedContentFits(s, size) || (size > 0 && quotedContentFits(s, size-1)) {
+		if !fssupport.QuotedContentFits(s, size) || (size > 0 && fssupport.QuotedContentFits(s, size-1)) {
 			t.Errorf("wrong diagnostic boundary for %q (escaped content length %d)", s, size)
 		}
 	})
@@ -68,7 +70,7 @@ func FuzzEncodingLimit(f *testing.F) {
 		quoted := strconv.Quote(s)
 		for _, limit := range []int{int(budget), len(ascii), max(0, len(ascii)-1), len(quoted), len(quoted) - 1} {
 			checkEncodingBudget(t, s, limit, ascii, boundedASCII)
-			checkEncodingBudget(t, s, limit, quoted, boundedQuote)
+			checkEncodingBudget(t, s, limit, quoted, fssupport.BoundedQuote)
 		}
 	})
 }
@@ -89,7 +91,7 @@ func TestReserveUnrepresentableJoinedPath(t *testing.T) {
 		t.Skip("MaxInt exceeds the runtime allocation limit on 64-bit targets")
 	}
 	var path strings.Builder
-	if reserveString(&path, math.MaxInt) {
+	if fssupport.ReserveString(&path, math.MaxInt) {
 		t.Fatal("unexpectedly reserved MaxInt bytes")
 	}
 }
@@ -105,7 +107,7 @@ func TestUnrepresentableTextSlice(t *testing.T) {
 	if strconv.IntSize != 64 {
 		t.Skip("MaxInt bytes can be allocatable on 32-bit targets")
 	}
-	if text, ok := allocateText(math.MaxInt); ok || text != nil {
+	if text, ok := fssupport.AllocateText(math.MaxInt); ok || text != nil {
 		t.Fatalf("allocateText(MaxInt) returned %d bytes, %v", len(text), ok)
 	}
 }
@@ -116,10 +118,10 @@ func TestDiagnosticPrefixBudget(t *testing.T) {
 	raw := strings.Repeat("\xff", 16)
 	want := strconv.Quote(raw)
 	prefix := maxPathLen - len(want)
-	if got := quoteDiagnostic(raw, prefix); got != want {
+	if got := fssupport.QuoteDiagnostic(raw, prefix); got != want {
 		t.Fatalf("exact fit = %q, want %q", got, want)
 	}
-	if got := quoteDiagnostic(raw, prefix+1); got != longOperandDiagnostic {
+	if got := fssupport.QuoteDiagnostic(raw, prefix+1); got != fssupport.LongOperandDiagnostic {
 		t.Fatalf("overflow = %q, want fallback", got)
 	}
 }
@@ -140,7 +142,7 @@ func TestEncodingLimit(t *testing.T) {
 		{"\xff", 3, "", "%FF", false, true},
 		{"\xff", 6, "\"\\xff\"", "%FF", true, true},
 	} {
-		if text, ok := boundedQuote(test.raw, test.limit); text != test.quote || ok != test.quoteOK {
+		if text, ok := fssupport.BoundedQuote(test.raw, test.limit); text != test.quote || ok != test.quoteOK {
 			t.Errorf("boundedQuote(%q, %d) = %q, %v", test.raw, test.limit, text, ok)
 		}
 		if text, ok := boundedASCII(test.raw, test.limit); text != test.ascii || ok != test.asciiOK {

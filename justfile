@@ -26,7 +26,7 @@ test-race:
 # Exercise longer directory exchanges with a hard process deadline.
 [linux]
 test-moves:
-    GOFS_LONG_MOVES=1 go test -race -count=1 -timeout=2m -v -run '^TestLocalMoves$' .
+    GOFS_LONG_MOVES=1 go test -race -count=1 -timeout=2m -v -run '^TestLocalMoves$' ./native
 
 # Fuzz every target for 5 seconds by default.
 fuzz $fuzz_time="5s":
@@ -41,7 +41,7 @@ fuzz $fuzz_time="5s":
     done
 
 coverage:
-    go test -coverprofile=coverage.out ./...
+    go test -coverpkg=./... -coverprofile=coverage.out ./...
     go tool cover -func=coverage.out
 
 # Merge ordinary, syscall and private mount profiles. Requires sudo for mounts.

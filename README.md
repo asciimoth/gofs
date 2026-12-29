@@ -6,10 +6,13 @@ An [in-memory tree](#in-memory-files) and host directories on
 [Linux](#local-files-on-linux) and [Windows](#local-files-on-windows)
 share the same [`gofs.FS`](core.go) interface. Each view has its own root.
 Paths preserve the original filename bytes, and `FS` lookups never follow
-symlinks. The package requires Go 1.22 or newer.
+symlinks. The module requires Go 1.22 or newer.
 
-Start with `gofs.NewMemory()` for an empty tree. To read a host file,
-pass its parent directory to `gofs.OpenLocal`. For example, opening
+Import `github.com/asciimoth/gofs` for the interface and value types.
+Import `github.com/asciimoth/gofs/mem` for an empty tree with
+`mem.NewMemory()`, or `github.com/asciimoth/gofs/native` to open host files.
+To read a host file,
+pass its parent directory to `native.OpenLocal`. For example, opening
 `/srv/data` on Linux or `C:\work` on Windows lets the same function read
 `message.txt` from that directory.
 
@@ -40,7 +43,7 @@ separately and check the result of each `Close`. Closing the parent view
 leaves its handles usable. Calls on a view can run concurrently. Serialize
 operations on each file or cursor.
 
-See the [runnable write and read example](example_test.go), the
+See the [runnable write and read example](mem/example_test.go), the
 [architecture overview](ARCHITECTURE.md) for current support, and
 the [v1 design](docs/filesystem-abstraction-design.md) for planned APIs.
 
@@ -195,7 +198,7 @@ repeats until close. Close the cursor when you finish or abandon the scan.
 
 ## In-memory files
 
-`gofs.NewMemory()` creates an independent tree on each call. Views share
+`mem.NewMemory()` creates an independent tree on each call. Views share
 one implicit owner. Directories default to `0700`, files to `0600` and links
 to `0777`. Traversal needs the owner execute bit. Listing needs read access
 and changing a directory's children also requires write access on the parent.
@@ -212,9 +215,9 @@ requested access. Subsequent opens in memory fail with `ErrPermission`.
 
 ## Converting host paths
 
-Use `gofs.FromHostPath` to convert a literal native filename to a
+Use `native.FromHostPath` to convert a literal native filename to a
 `gofs.Path`. On Linux and Windows, use the result with the full local
-view opened by `gofs.OpenLocal("", gofs.LocalOptions{})`.
+view opened by `native.OpenLocal("", native.LocalOptions{})`.
 A path carries no record of its view. The same path can refer to a
 different file in a subview, an explicitly rooted directory or memory.
 If you know the subview's root in the full local view, use
@@ -224,12 +227,20 @@ to traverse a symlink in the converted path, even if the host would
 follow it.
 
 ```go
+import (
+    "context"
+    "errors"
+
+    "github.com/asciimoth/gofs"
+    "github.com/asciimoth/gofs/native"
+)
+
 func lstatHostFile(ctx context.Context, filename string) (gofs.Info, error) {
-    p, err := gofs.FromHostPath(filename)
+    p, err := native.FromHostPath(filename)
     if err != nil {
         return gofs.Info{}, err
     }
-    view, err := gofs.OpenLocal("", gofs.LocalOptions{})
+    view, err := native.OpenLocal("", native.LocalOptions{})
     if err != nil {
         return gofs.Info{}, err
     }
@@ -238,18 +249,18 @@ func lstatHostFile(ctx context.Context, filename string) (gofs.Info, error) {
 }
 ```
 
-`FromHostPath("./reports/../message.txt")` selects `message.txt` in the
+`native.FromHostPath("./reports/../message.txt")` selects `message.txt` in the
 process working directory, even if `reports` is missing or a symlink.
 Conversion cleans `.`, `..` and repeated separators before lookup. A `..`
 at the filesystem root stays there.
 A trailing slash imposes no directory check. Empty input and embedded
 NUL bytes give `gofs.ErrInvalidPath`.
-`gofs.ToHostPath(p)` returns the absolute native spelling. See the
-[runnable conversion example](example_test.go).
+`native.ToHostPath(p)` returns the absolute native spelling. See the
+[runnable conversion example](native/example_test.go).
 
 On macOS, path conversion, expansion and user directory lookup work
-independently of `OpenLocal`, which still returns `gofs.ErrNotSupported`.
-Use `gofs.ToHostPath` to pass a converted path to the Go `os` package.
+independently of `native.OpenLocal`, which still returns `gofs.ErrNotSupported`.
+Use `native.ToHostPath` to pass a converted path to the Go `os` package.
 On Linux and macOS, conversion preserves each remaining name's exact
 bytes, including its Unicode spelling. Only `/` separates components.
 
@@ -262,9 +273,9 @@ On Windows, `C:\work` converts to `/diskC/work` and back. Both separators
 work on input. A single leading separator uses the current drive.
 `C:work` is relative to the working directory when C is current and
 gives `gofs.ErrNotSupported` otherwise. Cleaning `..` stops at the drive
-root. With C current, `FromHostPath("/")` returns `/diskC`.
-`OpenLocal("/", gofs.LocalOptions{})` opens the virtual root
-above all drives. Calling `ToHostPath(gofs.Root())` gives
+root. With C current, `native.FromHostPath("/")` returns `/diskC`.
+`native.OpenLocal("/", native.LocalOptions{})` opens the virtual root
+above all drives. Calling `native.ToHostPath(gofs.Root())` gives
 `gofs.ErrNotSupported` because the synthetic root has no native spelling.
 UNC paths give `gofs.ErrNotSupported`. Device paths and the NT prefix
 `\??\` give `gofs.ErrInvalidPath` even if followed by `..`. Conversion
@@ -275,7 +286,7 @@ availability nor volume-specific length limits.
 
 ### Expanding host paths
 
-Use `gofs.ExpandHostPath` for input like `~/notes`. It also expands
+Use `native.ExpandHostPath` for input like `~/notes`. It also expands
 `$HOME/notes` and `${HOME}/notes` on Linux and macOS or `%APPDATA%\notes`
 on Windows.
 Expansion runs once, before cleaning. A tilde expands only as the first
@@ -297,14 +308,15 @@ that contains invalid UTF-8 or exceeds 32,767 UTF-16 code units gives
 `gofs.ErrInvalidPath`.
 
 Only expand input you trust to read the process environment. Use
-`FromHostPath` for literal filenames, including the output of `ToHostPath`,
+`native.FromHostPath` for literal filenames, including the output of `native.ToHostPath`,
 so variable names in a filename survive a round trip.
 
 ### User directories
 
 These functions return `(gofs.Path, error)`. Here `~` denotes the home
 directory. Linux ignores empty or relative XDG variables. The last three
-Windows entries are fallbacks when the Known Folder query fails.
+The functions are in `native`. Windows entries are fallbacks when the
+Known Folder query fails.
 
 | Function | Linux variable | Linux default | Windows |
 | --- | --- | --- | --- |
@@ -325,13 +337,13 @@ use `~/Desktop`, `~/Documents` and `~/Downloads` directly.
 When a lookup needs the home directory, a missing or relative home
 gives `gofs.ErrInvalidPath`. On Windows, `USERPROFILE`, `APPDATA` and
 `LOCALAPPDATA` must supply a drive and an absolute path when used.
-A path such as `\work` is valid input to `FromHostPath` but cannot serve
+A path such as `\work` is valid input to `native.FromHostPath` but cannot serve
 as a user directory because it depends on the current drive.
 
 On Linux, Desktop, Documents and Downloads honor custom locations.
 Without an absolute environment override, each call reads
 [`user-dirs.dirs`](https://man.archlinux.org/man/user-dirs.dirs.5.en)
-in `UserConfigDir()` (normally `~/.config`). This host lookup follows
+in `native.UserConfigDir()` (normally `~/.config`). This host lookup follows
 symlinks to regular configuration files. The last valid assignment wins.
 Values must be double-quoted absolute paths or home-relative paths like
 `"$HOME/Bureau"`. A backslash quotes the next byte. Only a leading
@@ -350,12 +362,12 @@ fails, gofs uses the home-relative fallback. A successful query that
 returns an unsupported path, such as a UNC share, gives a conversion error.
 
 The selected folder need not exist. None of the helpers create it.
-`FromHostPath`, `ExpandHostPath` and `ToHostPath` remain lexical and
-never read configuration files.
+`native.FromHostPath`, `native.ExpandHostPath` and `native.ToHostPath`
+remain lexical and never read configuration files.
 
 ## Local files on Linux
 
-On Linux, `gofs.OpenLocal("", gofs.LocalOptions{})` selects the same
+On Linux, `native.OpenLocal("", native.LocalOptions{})` selects the same
 filesystem root as passing `"/"`.
 For a specific directory, pass a canonical absolute host path without
 symlinks. One trailing slash is allowed, so `/srv/data` and `/srv/data/`
@@ -366,7 +378,7 @@ Linux and Windows currently return `gofs.ErrNotSupported`.
 ### Binding an open directory
 
 If you already have a directory open as an `*os.File`, use
-`gofs.OpenLocalFromFile(dir, gofs.LocalOptions{})`. Linux accepts both
+`native.OpenLocalFromFile(dir, native.LocalOptions{})`. Linux accepts both
 ordinary and `O_PATH` directory handles. The constructor never looks up
 `dir.Name()`, so renaming the directory and reusing its old name cannot
 redirect the view. If you followed a symlink to open `dir`, the view
@@ -374,7 +386,7 @@ starts at the directory you reached. Lookups inside the view still
 refuse to follow symlinks.
 
 You keep ownership of `dir` on success and failure. Close the file and
-the view in either order. The [runnable example](local_from_file_linux_test.go)
+the view in either order. The [runnable example](native/local_from_file_linux_test.go)
 closes `dir` before using the view. If a concurrent `dir.Close()` runs
 before the constructor acquires the descriptor, construction returns
 `gofs.ErrClosed`.
@@ -510,7 +522,7 @@ this function uses [`readMessage`](#gofs) to read `C:\work\message.txt`.
 
 ```go
 func readLocalMessage(ctx context.Context) ([]byte, error) {
-    view, err := gofs.OpenLocal(`C:\work`, gofs.LocalOptions{})
+    view, err := native.OpenLocal(`C:\work`, native.LocalOptions{})
     if err != nil {
         return nil, err
     }
@@ -665,7 +677,7 @@ independently of the `KnownSize` metadata flag. `Resize` covers handle
 truncation independently of open-time `Truncate`. Use disposable storage
 for writable tests.
 
-The [Windows fixture](native_windows_test.go) uses `NoExplicitMode`,
+The [Windows fixture](native/native_windows_test.go) uses `NoExplicitMode`,
 `NoDirectoryReplace` and `RelativeLinksOnly` to test specific refusals.
 `NoOpenRemove` checks that an open writer blocks classic deletion,
 can still update the file and allows removal after close.

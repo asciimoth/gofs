@@ -33,7 +33,8 @@ type OpenOptions struct {
 
 // @ decreases
 // @ pure
-func (o OpenOptions) readable() bool {
+// Readable reports whether the options request read access.
+func (o OpenOptions) Readable() bool {
 	return o.Read || !o.Write
 }
 

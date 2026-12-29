@@ -1,6 +1,10 @@
 package gofs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/asciimoth/gofs/internal/fssupport"
+)
 
 // @ ghost
 // @ decreases
@@ -33,8 +37,8 @@ func (p Path) InParentView(subRoot Path) (result Path, err error) {
 	// The leading slash of p separates the two paths.
 	size := appendedLen(len(subRoot.value), len(p.value)-1)
 	var path strings.Builder // @ addressable: path
-	if size < 0 || !reserveString(&path, size) {
-		return Path{}, pathTooLong()
+	if size < 0 || !fssupport.ReserveString(&path, size) {
+		return Path{}, fssupport.PathTooLong(ErrInvalidPath)
 	}
 	path.WriteString(subRoot.value)
 	path.WriteString(p.value)

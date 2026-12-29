@@ -4,17 +4,19 @@ import (
 	"testing"
 
 	"github.com/asciimoth/gofs"
+	"github.com/asciimoth/gofs/internal/testfs"
+	"github.com/asciimoth/gofs/mem"
 )
 
 func TestTranslateNestedSubviews(t *testing.T) {
-	root := gofs.NewMemory()
-	ownHandle(t, root)
+	root := mem.NewMemory()
+	testfs.OwnHandle(t, root)
 	newChild := func(parent gofs.FS, dir gofs.Path) gofs.FS {
 		t.Helper()
-		checkMutation(t, parent.Mkdir(ctx, dir, gofs.CreateSecurity{}), nil)
+		testfs.CheckMutation(t, parent.Mkdir(ctx, dir, gofs.CreateSecurity{}), nil)
 		child, err := parent.Sub(ctx, dir)
-		checkMutation(t, err, nil)
-		ownHandle(t, child)
+		testfs.CheckMutation(t, err, nil)
+		testfs.OwnHandle(t, child)
 		return child
 	}
 	foo, bar := gofs.MustPath("/foo"), gofs.MustPath("/bar")
@@ -26,7 +28,7 @@ func TestTranslateNestedSubviews(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, ok, err := filePath.Translate(childRoot, gofs.Root())
+		p, ok, err := testfs.FilePath.Translate(childRoot, gofs.Root())
 		if err != nil || !ok {
 			t.Fatalf("translate from %q to root = %q, %t, %v", childRoot, p, ok, err)
 		}
@@ -35,29 +37,29 @@ func TestTranslateNestedSubviews(t *testing.T) {
 
 	// Write through the child, read through the top view and remove through
 	// the middle view. All three paths must select the same file.
-	writeBytes(t, openFile(t, child, gofs.OpenOptions{Create: true, Write: true}), []byte("shared"))
+	testfs.WriteBytes(t, testfs.OpenFile(t, child, gofs.OpenOptions{Create: true, Write: true}), []byte("shared"))
 	original := fileInRoot(foo)
 	_, err := root.Lstat(ctx, original)
-	checkMutation(t, err, nil)
+	testfs.CheckMutation(t, err, nil)
 
 	// Moving the parent leaves both subviews bound to their directories.
 	// The old translation is stale until we update their recorded roots.
 	moved := gofs.MustPath("/moved")
-	checkMutation(t, root.Rename(ctx, foo, moved, gofs.RenameOptions{}), nil)
+	testfs.CheckMutation(t, root.Rename(ctx, foo, moved, gofs.RenameOptions{}), nil)
 	_, err = root.Lstat(ctx, original)
-	checkMutation(t, err, gofs.ErrNotExist)
+	testfs.CheckMutation(t, err, gofs.ErrNotExist)
 	inRoot := fileInRoot(moved)
 	reader, err := root.Open(ctx, inRoot, gofs.OpenOptions{})
-	checkMutation(t, err, nil)
-	ownHandle(t, reader)
-	checkRemaining(t, reader, "shared")
+	testfs.CheckMutation(t, err, nil)
+	testfs.OwnHandle(t, reader)
+	testfs.CheckRemaining(t, reader, "shared")
 	inParent, ok, err := inRoot.Translate(gofs.Root(), moved)
 	if err != nil || !ok {
 		t.Fatalf("translate to parent = %q, %t, %v", inParent, ok, err)
 	}
-	checkMutation(t, parent.Remove(ctx, inParent), nil)
-	_, err = child.Lstat(ctx, filePath)
-	checkMutation(t, err, gofs.ErrNotExist)
+	testfs.CheckMutation(t, parent.Remove(ctx, inParent), nil)
+	_, err = child.Lstat(ctx, testfs.FilePath)
+	testfs.CheckMutation(t, err, gofs.ErrNotExist)
 }
 
 func TestPathTranslate(t *testing.T) {

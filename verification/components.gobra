@@ -65,4 +65,4 @@ pure func joinSpelling(base string, names []Name, n integer) (text string) {
 // The caller passes a fresh builder. A successful Grow reserves at least size bytes.
 requires acc(path) && *path == strings.Builder{} && size >= 0
 ensures ok ==> acc(path) && path.remaining == size && path.text == ""
-func reserveString(path *strings.Builder, size int) (ok bool)
+func ReserveString(path *strings.Builder, size int) (ok bool)

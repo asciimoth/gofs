@@ -70,10 +70,10 @@ multi-call transactions and host sandboxing remain outside the core contract.
 | `fsarchive/` | The optional read-only archive adapter implements `gofs.FS` for the admitted tar and ZIP profiles. |
 | Optional debug and test subpackages | Tracing wrappers, fault injection and protocol-specific test fixtures can use the root interfaces and conformance tools. |
 
-Applications can use the in-memory implementation, open a native directory, or
-run the conformance suite with the root package alone. Optional subpackages
-depend on `gofs`. The native implementation lives in the root directory, where
-Go build constraints select the source files for the target OS.
+Applications import `gofs` for the public contracts and conformance suite.
+The `mem` package provides the in-memory tree, and the `native` package
+provides host directory views. Both depend on `gofs`. Build constraints in
+`native` select the platform implementation.
 
 ### Acquiring the first view
 
@@ -82,9 +82,14 @@ existing view or composes several views. These signatures give each operation an
 entry point in the v1 proposal.
 
 ```go
-func NewMemory() FS
-func OpenLocal(root string, opts LocalOptions) (FS, error)
-func OpenLocalFromFile(dir *os.File, opts LocalOptions) (FS, error)
+// Package mem
+func NewMemory() gofs.FS
+
+// Package native
+func OpenLocal(root string, opts LocalOptions) (gofs.FS, error)
+func OpenLocalFromFile(dir *os.File, opts LocalOptions) (gofs.FS, error)
+
+// Package gofs
 func ReadOnly(ctx context.Context, base FS) (FS, error)
 
 type Mount struct {
@@ -97,9 +102,9 @@ func NewMountFS(ctx context.Context, base FS, mounts []Mount) (FS, error)
 
 | Entry point | What the caller owns on success |
 | --- | --- |
-| `NewMemory()` | An empty, writable, volatile tree. Each call has its own root and storage. |
-| `OpenLocal(hostDir, LocalOptions{})` | A view of the selected host directory. Pass `""` or `"/"` for the filesystem root, including the [virtual drive tree on Windows](#windows-virtual-root). See [native construction](#native-construction-and-traversal). |
-| `OpenLocalFromFile(dir, LocalOptions{})` | An independent view of the supplied native directory on supporting platforms. The caller retains `dir`. See [binding an open directory](#binding-an-open-directory). |
+| `mem.NewMemory()` | An empty, writable, volatile tree. Each call has its own root and storage. |
+| `native.OpenLocal(hostDir, native.LocalOptions{})` | A view of the selected host directory. Pass `""` or `"/"` for the filesystem root, including the [virtual drive tree on Windows](#windows-virtual-root). See [native construction](#native-construction-and-traversal). |
+| `native.OpenLocalFromFile(dir, native.LocalOptions{})` | An independent view of the supplied native directory on supporting platforms. The caller retains `dir`. See [binding an open directory](#binding-an-open-directory). |
 | `ReadOnly(ctx, base)` | A read-only view of the same directory. Acquire an independent root reference with `base.Sub(ctx, Root())` and apply the [wrapper policy](#wrapping-optional-operations) to every view and handle issued. |
 | `NewMountFS(ctx, base, mounts)` | A composite that owns its base and child references. It copies the table at construction. The caller can reuse the input slice and close its original views. See [mount construction](#6-mounts-and-composite-namespaces). |
 
@@ -357,7 +362,7 @@ or error implementation behaves correctly.
 | `ParsePath`, `ParseName`, `MustPath`, `MustName`, `Base`, `Parent` | The parsers accept every Go byte string. `MustPath` and `MustName` require input accepted by the corresponding parser. Navigation accepts the zero value. | Success preserves the exact bytes, including invalid UTF-8. Invalid input returns the parser’s documented error. Root and zero navigation have the distinct results specified above. |
 | `InParentView`, `InSubview`, `Translate` | Supply roots in a common enclosing view for a meaningful translation. Zero operands are permitted inputs. | Preserve component bytes. Reject zero operands and unallocatable results with `ErrInvalidPath`. Distinguish a path outside the destination from a match at its root. |
 | `MarshalText`, `UnmarshalText`, `UnmarshalJSON` | Unmarshaling borrows the text and requires exclusive access to the destination. | Return independent bytes on successful encoding. Decode exactly the canonical spelling and retain no input slice. Failure preserves the destination. |
-| `Open`, `Sub`, `OpenDir`, constructors | Borrow the input view or source under its method contract. Invalid path values and flag combinations are inputs the implementation must handle. | Success transfers one usable, independently closable object of the promised kind and rights. Failure transfers none and returns a genuine nil interface. Account for earlier effects and cleanup. `NewMemory` always supplies a live, fresh root. |
+| `Open`, `Sub`, `OpenDir`, constructors | Borrow the input view or source under its method contract. Invalid path values and flag combinations are inputs the implementation must handle. | Success transfers one usable, independently closable object of the promised kind and rights. Failure transfers none and returns a genuine nil interface. Account for earlier effects and cleanup. `mem.NewMemory` always supplies a live, fresh root. |
 | `File.Read(p)`, `ReadAt(file,p,off)` | Exclusive access to the elements of `p` during the call. Nil and empty slices qualify. Honor the handle’s concurrency rules. | Give back access to every element, even on error. Always return `0 <= n && n <= len(p)`. Only `p[:n]` is payload. A stream reader may use the rest of the buffer as scratch. Never retain the slice. |
 | `File.Write(p)`, `WriteAt(file,p,off)` | Read access to every element of `p` for the call. An alias may read those bytes concurrently if the handle’s own concurrency rules allow the operations. | Give back the borrow, preserve all input bytes and retain no slice. Return a bounded count on every exit and a non-nil error on a short write. Buffered implementations copy any data needed later. |
 | `Dir.ReadDir(ctx,n)` | Serial use of the cursor. Any integer is admissible. | For positive limits, success transfers 1 through `n` entries and errors return none. Otherwise collect the remainder, return a non-nil slice on success and return any completed prefix on failure. Preserve the next position across cancellation whenever possible. Returned entries survive later reads and close. |
@@ -2150,7 +2155,7 @@ each proposed alternative.
 
 ### In-memory reference
 
-`gofs.NewMemory()` starts with an empty root directory and a tree of nodes. A
+`mem.NewMemory()` starts with an empty root directory and a tree of nodes. A
 directory owns a map from names to children, a regular file owns its data, and a
 link stores its uninterpreted `LinkTarget`. A subview holds a reference to its
 root directory node. An opened file holds a reference to its file node and owns
@@ -2363,14 +2368,14 @@ Only a lookup of an absent name in an admitted tree yields `ErrNotExist`.
 
 ### Native construction and traversal
 
-Callers use `gofs.OpenLocal` on every supported OS. The root package shares the
-public `LocalOptions` type and selects its platform implementation at build
-time. Files such as `native_linux.go`, `native_windows.go` and
-`native_darwin.go` use Go’s OS filename constraints for Linux, Windows and macOS
-respectively. Additional platforms follow the same layout.
+Callers use `native.OpenLocal` on every supported OS. The `native` package
+shares the public `LocalOptions` type across platforms and selects its
+implementation at build time. Files such as `native_linux.go`,
+`native_windows.go` and the planned `native_darwin.go` use Go’s OS filename
+constraints for Linux, Windows and macOS respectively.
 
-`OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})` select
-the same root. On Linux and macOS this is the process's filesystem root.
+Passing `""` or `"/"` to `native.OpenLocal` selects the same root.
+On Linux and macOS this is the process's filesystem root.
 On Windows it is a [read-only directory of drives](#windows-virtual-root).
 The empty string is special only at construction. A virtual `Path` still
 requires a leading slash.
@@ -2410,13 +2415,13 @@ guarantees cannot be met. [Go package documentation](https://pkg.go.dev/os#Root)
 
 #### Binding an open directory
 
-`OpenLocalFromFile` borrows an open native directory during construction.
+`native.OpenLocalFromFile` borrows an open native directory during construction.
 The caller supplies the authority to that directory, including when its
 original pathname has changed. Never resolve `dir.Name()`, reopen a host
 pathname or change the process working directory. Do not read, seek or
 close the input. Acquire an independently closable reference with the
 platform's inheritance protections. Check the selected object's kind and
-the same scoped lookup facilities required by `OpenLocal`. Each `OpenDir`
+the same scoped lookup facilities required by `native.OpenLocal`. Each `OpenDir`
 must acquire a fresh enumeration position.
 
 Reject nil with `ErrInvalidOptions`. Linux gives the same result for a
@@ -2503,7 +2508,7 @@ and any advertised atomicity or durability guarantees.
 
 ### Linux support at a glance
 
-`OpenLocal("/srv/app", LocalOptions{})` selects an ordinary host directory.
+`native.OpenLocal("/srv/app", native.LocalOptions{})` selects an ordinary host directory.
 Other processes may rename entries, change permissions or hold open handles. The
 baseline makes no assumption that they use this Go package.
 
@@ -2610,7 +2615,7 @@ zero type bits alone cannot establish that Linux reported a regular file.
 | Mechanism | Selection and access |
 | --- | --- |
 | Kernel type check | Prefer scoped `openat2` with `OPENAT2_REGULAR` in the 64-bit `how.flags`. A successful open grants the requested access. On `EFTYPE`, a fresh scoped literal selection can identify an observed directory or special file. If it selects a regular file, retry the type-checked acquisition within the same budget. [openat2(2)](https://man7.org/linux/man-pages/man2/openat2.2.html) |
-| Reopen a pinned regular file | Select the full virtual path once with scoped `O_PATH` and `O_NOFOLLOW`. Check the type on the pinned fd. For a regular file, hold the fd live through a trusted reopen that obtains a fresh description of **that object** with the requested access. Omit create, exclusive and truncate flags. Apply any requested truncation on the resulting description. A rename or unlink after selection leaves the pin valid. [Linux reopen helper](../local_reopen_linux.go) |
+| Reopen a pinned regular file | Select the full virtual path once with scoped `O_PATH` and `O_NOFOLLOW`. Check the type on the pinned fd. For a regular file, hold the fd live through a trusted reopen that obtains a fresh description of **that object** with the requested access. Omit create, exclusive and truncate flags. Apply any requested truncation on the resulting description. A rename or unlink after selection leaves the pin valid. [Linux reopen helper](../native/local_reopen_linux.go) |
 | Check before and after opening | When pinned reopening is unavailable, use the regular-file observation on the pin as the preliminary check. Open the full name again with `O_NONBLOCK`, `O_NOFOLLOW` and `O_NOCTTY`, omitting creation and truncation. Check the type on the resulting fd. Clear only `O_NONBLOCK` on an accepted regular file. [Linux open(2)](https://man7.org/linux/man-pages/man2/open.2.html) |
 
 **Trusted reopen.** Use a hardened reopen routine that verifies the procfs
@@ -2831,9 +2836,10 @@ that option before its first effect. Preserve native permission and I/O errors.
 
 ### macOS support at a glance
 
-`OpenLocal` binds a host directory once. Both direct and nested paths start at
-that descriptor. A component walk can continue inside a directory moved during
-the call. See [nested paths on macOS and Windows](#nested-paths-on-macos-and-windows).
+`native.OpenLocal` binds a host directory once. Direct and nested paths
+start at that descriptor. A component walk can continue inside a directory
+moved during the call. See
+[nested paths on macOS and Windows](#nested-paths-on-macos-and-windows).
 
 | Caller request | Shared-tree v1 result for an authorized caller |
 | --- | --- |
@@ -3087,7 +3093,7 @@ the native error so the caller can distinguish contention from an ACL denial.
 
 ### Windows virtual root
 
-For `OpenLocal("", LocalOptions{})` and `OpenLocal("/", LocalOptions{})`,
+For `native.OpenLocal("", native.LocalOptions{})` and `native.OpenLocal("/", native.LocalOptions{})`,
 build a synthetic directory at `/`. Enumerate the caller's visible drive
 letters, including mapped drives. Each letter contributes one directory
 named `disk` followed by the uppercase ASCII letter. For example, with C
@@ -3841,7 +3847,7 @@ work. [Remote retry rules](#disconnects-cancellation-and-retries) ·
 
 Each supported direct protocol has its own subpackage, with connection setup and
 protocol dependencies local to that adapter. An OS-mounted SSHFS, v9fs or NFS
-export uses `gofs.OpenLocal` and follows the qualification rules for that mount
+export uses `native.OpenLocal` and follows the qualification rules for that mount
 configuration.
 
 A release reader calls `Sub("/releases")`, lists `/` in the child view, then
@@ -4577,7 +4583,7 @@ barriers. A stress loop alone cannot establish which ordering ran.
 
 | Case | Required observation |
 | --- | --- |
-| Initial and nested roots | `OpenLocal` succeeds on an ordinary directory and rejects an intermediate or final constructor symlink. Obtain a nested `Sub`, move it, reuse its old name, and close the parent. `Lstat("/")`, `OpenDir("/")`, `Sub("/")` and an ordinary read select the original child. Direct `Remove("/")` and both root rename positions give `ErrPermission`. |
+| Initial and nested roots | `native.OpenLocal` succeeds on an ordinary directory and rejects an intermediate or final constructor symlink. Obtain a nested `Sub`, move it, reuse its old name, and close the parent. `Lstat("/")`, `OpenDir("/")`, `Sub("/")` and an ordinary read select the original child. Direct `Remove("/")` and both root rename positions give `ErrPermission`. |
 | View-relative inputs | Core parsing rejects `/../sibling`, dot aliases, NUL and duplicate separators. In a child, `/sibling/x` selects a child of that name or returns `ErrNotExist`. With explicit helper following, an absolute target restarts at the child’s root, and a relative target or input expression climbing above it gives `ErrEscape`. Repeat through a restricted view and a mounted subview. |
 | Final and intermediate links | Try live, dangling and directory links with reads, writable/truncating opens, directory opens, subviews and each supported mutation. Only literal-entry operations may accept a final link. Check occupied-slot precedence for exclusive creation. Verify source and destination links separately for rename, and verify that target metadata and bytes survive link removal, replacement and metadata calls. Where procfs is available include a magic link to a fixture fd. |
 | An intermediate directory leaves the view | Pause after parent selection, move an ancestor outside the view and reuse the name. Scoped existing-object lookups must reject escape. For directory creation, link creation, removal and publication, exercise guards and the documented moved-parent case. Check both locations, no symlink traversal, and a fresh call from the original root. |
@@ -4760,8 +4766,8 @@ that an annotated declaration is distinguishable from a checked implementation.
 | Milestone | What to implement | How to tell it is complete |
 | --- | --- | --- |
 | **1. Values and errors** | Implement `Name`, `Path`, their parsers, navigation and display. Add opaque `LinkTarget` values and text and JSON codecs for all three types. Add `Kind`, `Info`, `Entry`, `Mode`, principal and creation-security values, the portable sentinels, `OpError`, `Effect` and `Classify`. | Valid byte strings round-trip, including invalid UTF-8. Invalid names and paths return their specified codes. Root and zero values stay distinct. Test wrapped and joined errors. Check the first parser bounds with Gobra and confirm that removing a bounds guard fails verification. [Paths and names](#paths-and-names) · [Error classification](#classifying-a-returned-error) |
-| **2. Core interfaces and memory** | Start with `Open`, `Lstat`, `OpenDir`, `Sub` and `Close` on `FS`, the `File` stream methods and the `Dir` cursor. Implement `NewMemory`, independent offsets, subviews, directory batches and close. `OpenOptions`, including `Exclusive`, `RegularOnly` and `Coherent`, belongs to the core contract. Honor the flags or return the specified refusal. Milestone 5 completes the core method sets. Seed directories and links using test fixtures. | A client using only the interfaces parses a path, opens and reads a file, consumes `p[:n]` on either read outcome and closes its handle. Run the Gobra client against the memory implementation. Test two independent opens, a child surviving parent close, terminal directory EOF and competing exclusive creates. [Core interfaces](#core-interfaces) · [Memory backend](#in-memory-reference) |
-| **3. Linux core** | Implement `OpenLocal` on Linux for the same interface set. Bind the root, select literal entries, stream file data, enumerate directories and qualify direct and nested file creation. Keep the syscall layer separate from Go validation and reference management. | Run the core workloads on a named Linux filesystem. Check file and subview lifetime across a rename by another actor, regular-file admission, and parent replacement before nested creation. Record the kernel, filesystem and options exercised. [Linux profile](#linux-support-at-a-glance) |
+| **2. Core interfaces and memory** | Start with `Open`, `Lstat`, `OpenDir`, `Sub` and `Close` on `FS`, the `File` stream methods and the `Dir` cursor. Implement `mem.NewMemory`, independent offsets, subviews, directory batches and close. `OpenOptions`, including `Exclusive`, `RegularOnly` and `Coherent`, belongs to the core contract. Honor the flags or return the specified refusal. Milestone 5 completes the core method sets. Seed directories and links using test fixtures. | A client using only the interfaces parses a path, opens and reads a file, consumes `p[:n]` on either read outcome and closes its handle. Run the Gobra client against the memory implementation. Test two independent opens, a child surviving parent close, terminal directory EOF and competing exclusive creates. [Core interfaces](#core-interfaces) · [Memory backend](#in-memory-reference) |
+| **3. Linux core** | Implement `native.OpenLocal` on Linux for the same interface set. Bind the root, select literal entries, stream file data, enumerate directories and qualify direct and nested file creation. Keep the syscall layer separate from Go validation and reference management. | Run the core workloads on a named Linux filesystem. Check file and subview lifetime across a rename by another actor, regular-file admission, and parent replacement before nested creation. Record the kernel, filesystem and options exercised. [Linux profile](#linux-support-at-a-glance) |
 | **4. Reusable conformance suite** | Extract the shared memory and Linux assertions into a runner usable by any `FS` implementer. Provide a fixture adapter for each backend and a minimal implementation exposing the core methods delivered so far. | One suite invocation per backend runs the same core cases in CI on memory and Linux. Confirm the suite catches a deliberately broken fixture, such as two opens sharing a stream offset. A new backend can register its fixtures without copying the assertions. [Maintaining the conformance suite](#maintaining-the-conformance-suite) |
 | **5. Complete the core interfaces** | Add `Mkdir`, `Remove` and `Rename` directly to `FS` on memory and Linux first. Then add `Readlink`, `CreateSymlink`, `Chmod`, `Chown` and `SetModTime` to `FS`, and `Size` and `Truncate` to `File`. Extend the minimal backend and shared suite with each change. | Create a directory and file, rename the file and remove both. Test security at creation, nonempty directories, collisions, literal links, metadata, handle length and resize across name reuse. Check unsupported operations, root refusals and state after failure. [Core methods](#core-interfaces) · [Error precedence](#dispatch-and-error-precedence) · [Linux mutations](#linux-namespace-mutations) |
 | **6. Windows backend** | Implement the [read-only virtual root](#windows-virtual-root), drive routing and explicit directory views. Cover reparse points, share modes, independent cursors and creation security. | Check protected drive entries, cross-drive refusal and view lifetime. Run the shared suite in a writable directory, including `Mkdir`, `Remove`, `Rename` and representable symlink operations. Check operation-specific limitations and source moves. On NTFS, exercise direct and nested paths, concurrent ancestor moves and a handle that remains bound after name reuse. [Windows release cases](#windows-release-cases) |
@@ -4788,7 +4794,7 @@ having a genuinely revision-pinned WebDAV export.
 
 | Milestone | Work and acceptance |
 | --- | --- |
-| 7 | Supply a Darwin actor for the [shared move assertions](../local_race_test.go). Run the [deleted-directory case](securejoin-libpathrs-review.md#a-deleted-directory-is-different-from-a-moved-directory) with cursors opened before and after removal. Verify isolation after name reuse or continued usability if deletion is blocked. Qualify [binding an open directory](#binding-an-open-directory) with both close orders and name reuse, or document the platform refusal. |
+| 7 | Supply a Darwin actor for the [shared move assertions](../native/local_race_test.go). Run the [deleted-directory case](securejoin-libpathrs-review.md#a-deleted-directory-is-different-from-a-moved-directory) with cursors opened before and after removal. Verify isolation after name reuse or continued usability if deletion is blocked. Qualify [binding an open directory](#binding-an-open-directory) with both close orders and name reuse, or document the platform refusal. |
 | 8 and 9 | Include the [valid-prefix NUL cases](#paths-handles-and-resolution) for effective archive names and decoded WebDAV names. Repeat at each later adapter boundary. |
 | 10 | Evaluate optional read-only reopening alongside `ReadAt` and removal by kind alongside namespace mutations. Record adoption or deferral for each in the [extension batches](#extension-batches-and-remaining-work). Keep the required interfaces unchanged. |
 | 10 | Add optional [atomic exchange](#proposed-namespace-extensions) alongside `RenameAtomic`. Swap a populated directory and a dangling link across parents in both orders. Verify markers, literal link text, children, live handles and a retained subview. Define and test the refusal when one operand is an ancestor of the other. Cover missing operands, unsupported dispatch and uncertain completion. Verify that read-only denial leaves both slots intact. |
@@ -5101,7 +5107,7 @@ for each v1 capability and the limits on each substitute.
 
 | Scope | Public API |
 | --- | --- |
-| Constructors | `NewMemory`, `OpenLocal`, `OpenLocalFromFile` on supporting platforms, `ReadOnly` and `NewMountFS`. See [view ownership](#acquiring-the-first-view). |
+| Constructors | `mem.NewMemory`, `native.OpenLocal`, `native.OpenLocalFromFile` on supporting platforms, `ReadOnly` and `NewMountFS`. See [view ownership](#acquiring-the-first-view). |
 | Public helpers | The [complete helper index](#public-helper-index) marks each declaration as baseline or proposed. |
 | Core `FS` | `Open`, `Lstat`, `OpenDir`, `Sub`, `Mkdir`, `Remove`, `Rename`, `Readlink`, `CreateSymlink`, `Chmod`, `Chown`, `SetModTime`, `Close` |
 | Core `File` | `Read`, `Write`, `Size`, `Truncate`, `Close` |
@@ -5474,7 +5480,7 @@ func Move(ctx context.Context, view FS, oldPath, newPath Path, opts MoveOptions)
 ```
 
 Backend constructors have their own contracts for acquiring a root, including
-`gofs.OpenLocal` and `fsarchive.Open`. The
+`native.OpenLocal` and `fsarchive.Open`. The
 [constructor table](#acquiring-the-first-view) gives the ownership of each new
 root. The [core interfaces](#core-interfaces) define the methods used by the
 helpers. The release decision for `TempCreate`, `ConditionalWrite` and `Watch`

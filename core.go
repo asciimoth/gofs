@@ -40,7 +40,7 @@ type FS interface {
 	// @ ensures acc(viewState(), q)
 	// @ ensures err == nil ==> ctx != nil && len(path.value) > 0
 	// @ ensures err == nil ==> validFlags(opts) && validSecurity(opts.Security)
-	// @ ensures err == nil ==> f != nil && f.fileState(opts.readable(), opts.Write)
+	// @ ensures err == nil ==> f != nil && f.fileState(opts.Readable(), opts.Write)
 	// @ ensures err != nil ==> f == nil
 
 	// Open defaults to read-only access. Write alone selects write-only access.
@@ -227,13 +227,6 @@ type File interface {
 	Close( /*@ ghost read bool, ghost write bool @*/ ) error
 }
 
-// Go guarantees that make returns a non-nil slice even at length zero.
-// Gobra's slice model does not distinguish that case from a nil slice.
-//
-// @ ensures entries != nil && len(entries) == 0 && cap(entries) == 0
-// @ trusted
-func emptyEntries() (entries []Entry) { return make([]Entry, 0) }
-
 // Dir is an independently owned directory cursor. Serialize reads and close.
 type Dir interface {
 	// @ pred dirState(closed bool)
@@ -257,8 +250,8 @@ type Dir interface {
 	// A nil context, including a typed nil, gives ErrInvalidOptions without
 	// advancing. Cancellation errors match ctx.Err() through [errors.Is].
 	// Resume with a fresh context after the last entry returned. Cancellation
-	// is terminal only if the backend loses the next position. NewMemory and
-	// OpenLocal on Linux and Windows always preserve it.
+	// is terminal only if the backend loses the next position. The memory backend and
+	// the native backend on Linux and Windows always preserve it.
 	//
 	// Terminal failures repeat until close. Valid reads after close return
 	// ErrClosed. The caller owns returned entries across later reads and close.
