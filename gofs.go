@@ -1,6 +1,7 @@
 // Package gofs provides rooted filesystem views with byte-preserving paths.
 // Use [NewMemory] for an empty in-memory tree or [OpenLocal] to bind a host
-// directory on Linux or Windows. Both return an [FS] whose root is [Root].
+// directory on Linux or Windows. On Linux, [OpenLocalFromFile] also accepts
+// an open directory. Each returns an [FS] whose root is [Root].
 //
 // Parse virtual paths with [ParsePath]. [FromHostPath] and [ToHostPath]
 // convert literal native filenames for the full local root. [ExpandHostPath]

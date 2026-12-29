@@ -214,6 +214,7 @@
                   pkgs.btrfs-progs
                   pkgs.e2fsprogs
                   pkgs.xfsprogs
+                  pkgs.strace
                   pkgs.gopls
                   gobra
                   gomu

@@ -13,7 +13,7 @@ type localFS struct {
 	root *os.File
 }
 
-// @ requires fd != nil && localSentinels()
+// @ requires fd != nil && os.Initialized(fd) && localSentinels()
 // @ ensures view != nil && view.viewState()
 func newLocalView(fd *os.File) (view FS) {
 	v := &localFS{root: fd}
@@ -116,7 +116,7 @@ func (v *localFS) Lstat(ctx context.Context, p Path /*@ , ghost q perm @*/) (res
 //
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-// @ ensures err == nil ==> fd != nil && ctx != nil && len(p.value) > 0 && localSentinels()
+// @ ensures err == nil ==> fd != nil && os.Initialized(fd) && ctx != nil && len(p.value) > 0 && localSentinels()
 func (v *localFS) ref(ctx context.Context, op string, p Path /*@ , ghost q perm @*/) (fd *os.File, err error) {
 	// @ unfold acc(v.viewState(), q)
 	// @ fold acc(v.viewState(), q)
@@ -131,7 +131,7 @@ func (v *localFS) ref(ctx context.Context, op string, p Path /*@ , ghost q perm 
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q) && ctx != nil
 // @ ensures acc(v.viewState(), q)
-// @ ensures err == nil ==> fd != nil && localSentinels()
+// @ ensures err == nil ==> fd != nil && os.Initialized(fd) && localSentinels()
 func (v *localFS) retain(ctx context.Context, op string, p Path /*@ , ghost q perm @*/) (fd *os.File, err error) {
 	done := ctx.Done()
 	// @ unfold acc(v.viewState(), q)
@@ -161,7 +161,7 @@ func (v *localFS) retain(ctx context.Context, op string, p Path /*@ , ghost q pe
 
 // @ requires 0 < q && q <= 1 && acc(v.viewState(), q)
 // @ ensures acc(v.viewState(), q)
-// @ ensures err == nil ==> result != nil && localSentinels() && ctx != nil && len(p.value) > 0
+// @ ensures err == nil ==> result != nil && os.Initialized(result) && localSentinels() && ctx != nil && len(p.value) > 0
 func (v *localFS) selectPathFD(ctx context.Context, op string, p Path, flags uint64 /*@ , ghost q perm @*/) (result *os.File, err error) {
 	// @ share result, err
 	root, err := v.ref(ctx, op, p) // @ with: q
@@ -226,9 +226,10 @@ func (d *localDir) Close( /*@ ghost closed bool @*/ ) (err error) {
 // @ requires temp != nil && acc(result) && acc(err)
 // @ ensures acc(result) && acc(err)
 // @ ensures *err == nil ==> old(*err) == nil && *result == old(*result)
-// @ ensures old(*err) == nil && *err != nil ==> *result == nil
+// @ ensures *err != nil && (old(*err) == nil || old(*result) == nil) ==> *result == nil
 func finishLocal(temp *os.File, result **os.File, err *error, op string, p Path, effect Effect) {
-	if closeErr := temp.Close(); closeErr != nil {
+	closeErr := temp.Close()
+	if closeErr != nil {
 		if *err == syscall.ENOENT || *err == syscall.EAGAIN {
 			// A fallback lookup can return a raw retry signal. Releasing
 			// its pin failed before any insertion or truncation.
@@ -243,4 +244,5 @@ func finishLocal(temp *os.File, result **os.File, err *error, op string, p Path,
 		}
 		*err = &OpError{Op: op, Path: p, Stage: "release", Effect: effect, Err: cause}
 	}
+	// @ assert closeErr == nil || *err != nil
 }

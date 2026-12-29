@@ -2,6 +2,9 @@ package syscall
 
 const PathMax = 4096
 
+// Only passed through to the native Control adapter.
+type RawConn interface {}
+
 type Errno uintptr
 
 pred (e Errno) ErrorMem()

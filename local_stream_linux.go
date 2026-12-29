@@ -116,6 +116,7 @@ func closeLocal(slot **os.File, path Path, writable bool) (err error) {
 
 const localOpenAttempts = 8
 
+// @ requires os.Initialized(root)
 // @ requires ctx != nil && root != nil && localSentinels() && len(p.value) > 0
 // @ requires validFlags(o) && validSecurity(o.Security)
 // @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements linuxReopen
@@ -140,6 +141,7 @@ func finishLocalStream(root *os.File, result **os.File, err *error, p Path, effe
 // Each retry starts from the same live view. Only a missing virtual entry
 // can lead to creation. Truncate is never passed to the opening syscall.
 //
+// @ requires os.Initialized(root)
 // @ requires ctx != nil && root != nil && localSentinels() && len(p.value) > 0
 // @ requires validFlags(o) && validSecurity(o.Security)
 // @ requires open != nil && open implements linuxOpenat2 && reopen != nil && reopen implements linuxReopen
@@ -159,6 +161,7 @@ func selectLocalStream(ctx context.Context, root *os.File, p Path, o OpenOptions
 	flags := streamFlags(o)
 	var last error
 	// @ invariant 0 <= attempt && attempt <= localOpenAttempts
+	// @ invariant os.Initialized(root)
 	// @ invariant attempt > 0 ==> last != nil
 	for attempt := 0; attempt < localOpenAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {

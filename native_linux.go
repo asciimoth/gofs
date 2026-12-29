@@ -7,7 +7,9 @@ import (
 )
 
 // @ requires dir != nil
-func linuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+// @ preserves os.Initialized(dir)
+// @ ensures fd != nil ==> os.Initialized(fd)
+func linuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error) {
 	// openat2 needs room for the terminating NUL. Check before x/sys
 	// allocates a second copy of a caller-sized path for the syscall.
 	if len(name) == 0 {
@@ -20,17 +22,33 @@ func linuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (*os.Fil
 }
 
 // @ requires open != nil && open implements linuxOpenat2
-// @ ensures err == nil ==> result != nil
+// @ ensures err == nil ==> result != nil && os.Initialized(result)
+// @ ensures err != nil ==> result == nil
 func bindLocal(p Path, open localOpenFunc) (result *os.File, err error) {
-	// @ share result, err
 	base, err := os.OpenFile("/", linuxSubFlags, 0)
 	if err != nil {
 		return nil, linuxFailure("OpenLocal", p, "bootstrap", err, EffectNone)
 	}
-	defer finishLocal(base, &result, &err, "OpenLocal", p, EffectNone)
+	return bindLocalBase(base, "OpenLocal", p, open)
+}
+
+// bindLocalBase consumes the bootstrap descriptor. For a supplied file the
+// scoped directory probe itself becomes the root, with a fresh description.
+//
+// @ requires base != nil && open != nil && open implements linuxOpenat2
+// @ requires os.Initialized(base)
+// @ ensures err == nil ==> result != nil
+// @ ensures err == nil ==> os.Initialized(result)
+// @ ensures err != nil ==> result == nil
+func bindLocalBase(base *os.File, op string, p Path, open localOpenFunc) (result *os.File, err error) {
+	// @ share result, err
+	defer finishLocal(base, &result, &err, op, p, EffectNone)
 	probe, err := openLocalFD(open, base, ".", linuxSubFlags, 0)
 	if err != nil {
-		code := linuxFailure("OpenLocal", p, "probe", err, EffectNone)
+		// Both constructors have already established that base is a
+		// directory. An unexpected ENOTDIR here cannot establish that
+		// the caller supplied a non-directory.
+		code := linuxFailure(op, p, "probe", err, EffectNone)
 		if err == syscall.ENOSYS || err == syscall.EINVAL {
 			code.Code = ErrNotSupported
 		}
@@ -40,11 +58,11 @@ func bindLocal(p Path, open localOpenFunc) (result *os.File, err error) {
 		return probe, nil
 	}
 	if err := probe.Close(); err != nil {
-		return nil, linuxFailure("OpenLocal", p, "release probe", err, EffectNone)
+		return nil, linuxFailure(op, p, "release probe", err, EffectNone)
 	}
 	result, err = openLocalFD(open, base, linuxRelative(p), linuxSubFlags, 0)
 	if err != nil {
-		return nil, linuxLookupFailure("OpenLocal", p, "lookup", err)
+		return nil, linuxLookupFailure(op, p, "lookup", err)
 	}
 	return result, nil
 }
@@ -53,6 +71,7 @@ func bindLocal(p Path, open localOpenFunc) (result *os.File, err error) {
 // Confirm traversal errors using a metadata-only lookup from the same root.
 //
 // @ requires root != nil && open != nil && open implements linuxOpenat2
+// @ requires os.Initialized(root)
 // @ ensures err == nil ==> result != nil
 func openLocalDirectory(root *os.File, p Path, open localOpenFunc) (result *os.File, err error) {
 	// @ share result, err
@@ -93,9 +112,12 @@ type localOpenFunc = func(*os.File, string, uint64, uint32) (*os.File, error)
 // openLocalFD prevents a missing descriptor from becoming a successful acquisition.
 //
 // @ requires dir != nil && open != nil && open implements linuxOpenat2
-// @ ensures err == nil ==> fd != nil
+// @ preserves os.Initialized(dir)
+// @ ensures err == nil ==> fd != nil && os.Initialized(fd)
 func openLocalFD(open localOpenFunc, dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error) {
 	/*@ requires dir != nil && open != nil && open implements linuxOpenat2
+	  preserves os.Initialized(dir)
+	  ensures fd != nil ==> os.Initialized(fd)
 	  outline ( @*/
 	fd, err = open(dir, name, flags, mode) /*@ as linuxOpenat2 @*/
 	/*@ ) @*/

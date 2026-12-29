@@ -203,6 +203,19 @@ func TestLocalProcFDMountIdentity(t *testing.T) {
 		return st.Mnt_id
 	}
 	original, current := mountID(root), mountID(dir)
+	switch os.Getenv("GOFS_PROC_MODE") {
+	case "ordinary":
+		if current != original {
+			t.Fatal("ordinary profile unexpectedly cloned the procfs mount")
+		}
+	case "detached":
+		if current == original {
+			t.Fatal("detached profile reused the original procfs mount")
+		}
+	}
+	if os.Getenv("GOFS_MISSING") == "open_tree" && dir != source {
+		t.Fatal("expected reopening on the original mount")
+	}
 	if (original == current) != (dir == source) {
 		t.Fatalf("procfs mount %d, fd directory mount %d, reused source %t", original, current, dir == source)
 	}
@@ -378,11 +391,20 @@ func TestLocalReopenDescriptorExhaustion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
+	dir, err := os.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	// F_DUPFD_CLOEXEC picks the lowest free descriptor. Cap the table
 	// just above the second duplicate so even inherited fds are accounted for.
+	// Free stdin in this child so the first slot tests descriptor zero.
+	if err := os.Stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
 	first, err := linuxDup(pin)
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +428,25 @@ func TestLocalReopenDescriptorExhaustion(t *testing.T) {
 		}
 	}()
 
+	checkBind := func(stage string) {
+		t.Helper()
+		view, err := OpenLocalFromFile(dir, LocalOptions{})
+		var op *OpError
+		if view != nil || !errors.As(err, &op) || op.Op != "OpenLocalFromFile" || op.Path != Root() || op.Stage != stage {
+			t.Fatalf("exhausted bind = %v, %v", view, err)
+		}
+		expectLinuxFailure(t, err, nil, unix.EMFILE, EffectNone)
+		if _, err := dir.Stat(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkBind("duplicate")
+	view, err := OpenLocal("/selected", LocalOptions{})
+	var op *OpError
+	if view != nil || !errors.As(err, &op) || op.Op != "OpenLocal" || op.Path != MustPath("/selected") || op.Stage != "bootstrap" {
+		t.Fatalf("exhausted bootstrap = %v, %v", view, err)
+	}
+	expectLinuxFailure(t, err, nil, unix.EMFILE, EffectNone)
 	file, err := linuxReopen(pin, unix.O_RDONLY)
 	var pe *os.PathError
 	if file != nil || !errors.As(err, &pe) || pe.Op != "open" || pe.Path != "/proc" || !errors.Is(err, unix.EMFILE) {
@@ -416,12 +457,27 @@ func TestLocalReopenDescriptorExhaustion(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
+	checkBind("probe")
+	checkBind("probe") // The failed probe must release the only free slot.
 	file, err = linuxReopen(pin, unix.O_RDONLY)
 	var se *os.SyscallError
 	if file != nil || !errors.As(err, &se) || se.Syscall != "open procfs fd directory" || !errors.Is(err, unix.EMFILE) {
 		t.Fatalf("exhausted procfs directory open = %v, %v", file, err)
 	}
 	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// With two slots the duplicate and probe fit. While the view is
+	// live the released duplicate must leave room for a root reference.
+	view, err = OpenLocalFromFile(dir, LocalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := view.Sub(context.Background(), Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(view.Close(), sub.Close()); err != nil {
 		t.Fatal(err)
 	}
 	// Force the final open to refuse the magic link, even as root.

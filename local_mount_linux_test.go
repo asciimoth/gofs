@@ -73,6 +73,13 @@ func TestOpenLocalMounts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(root, tc.name)
 			requireMountType(t, dir, tc.magic)
+			t.Run("borrowed-directory", func(t *testing.T) {
+				host := filepath.Join(dir, "borrowed")
+				if err := os.Mkdir(host, 0700); err != nil {
+					t.Fatal(err)
+				}
+				checkBorrowedListing(t, host, []string{"a", "b"}, 1, false)
+			})
 			checkLocalConformance(t, dir)
 			checkLocalDirectoryModes(t, dir)
 			checkLocalNestedCreate(t, dir)

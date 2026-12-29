@@ -176,6 +176,50 @@ length refusal maps to `ErrNameTooLong` and retains `ENAMETOOLONG`.
 Native descriptors use a fixed label so that an `os.PathError` cannot repeat
 raw filename bytes after the quoted virtual path in `OpError`.
 
+[`OpenLocalFromFile`](local_constructor_linux.go) borrows a Linux directory
+only during construction. `SyscallConn.Control` holds the caller's file
+live through `fstat` and `F_DUPFD_CLOEXEC`, so concurrent close cannot
+redirect the duplicate to a recycled descriptor number. Checking the kind
+before duplication avoids releasing POSIX record locks on a rejected file.
+For an ordinary directory, releasing the duplicate can still drop
+process-owned locks on the directory itself.
+
+Both constructors pass an owned bootstrap descriptor to
+[the binding helper](native_linux.go), which closes it on every return.
+For a supplied file, the scoped `O_PATH | O_DIRECTORY` probe of `.` becomes
+the root. It requires search permission and gives the view an independent
+file description. Both constructors establish the directory type before
+the probe. A contradictory `ENOTDIR` at this stage keeps its native cause
+and has no portable code. Cleanup failure retires any pending view descriptor.
+The caller keeps the original file and its directory position.
+
+The [constructor tests](local_from_file_linux_test.go) exercise ordinary
+and `O_PATH` inputs, moves and name reuse before and after binding, both
+close orders, a close race, and refusal of closed files, regular files and
+literal symlink descriptors. Rejecting a pipe preserves its status flags.
+Binding a nonblocking directory partway through a listing preserves the
+caller's flags, kernel offset and remaining entries. The tests inspect
+the offset through `SyscallConn.Control` because `File.Seek` would discard
+buffered entries. A view cursor opened at that point reads the whole
+directory even after the view closes. The same check runs on all six
+[mount fixtures](local_mount_linux_test.go).
+An `F_OFD_GETLK` query confirms that a rejected regular file keeps its
+process-owned lock. After a search denial, restoring search permission
+through the same file permits binding and lookup. A fresh cursor still
+needs read permission. A subprocess exhausts the descriptor table
+at duplication and again at the probe. With two free slots, binding succeeds
+and releases the temporary duplicate in time for a root subview.
+
+The shared Linux conformance suite also runs on a view bound to an
+`O_PATH` directory that the caller opened through a symlink. The caller
+closes the file before each case. Only the caller resolves the link.
+The view still applies literal lookup to every virtual path.
+
+Nil gives `ErrInvalidOptions` on all platforms. Linux also rejects
+a zero-value `os.File` with `ErrInvalidOptions` before entering
+`RawConn.Control`. Other platforms reject non-nil inputs with
+`ErrNotSupported`.
+
 #### Directories and metadata
 
 Files, subviews and directory cursors own independent descriptors.
@@ -395,9 +439,9 @@ also ran as an unprivileged user on tmpfs with procfs in x86-64 VMs running Linu
 test binary. A syscall trace on Linux 7.3.7 confirmed that
 `OPENAT2_REGULAR` opened a regular file and refused a FIFO. Controlled tests
 check that procfs reopen keeps independent offsets and truncates only the
-pinned file after name reuse. Moving a parent after the parent lookup leaves
-the moved directory untouched. Creation succeeds in a replacement directory
-and fails for a replacement symlink.
+pinned file after name reuse. For regular-file creation, moving a parent
+after the parent lookup leaves the moved directory untouched. Creation
+succeeds in a replacement directory and fails for a replacement symlink.
 
 The [procfs tests](local_procfs_linux_test.go) check that an invalid
 root or a failed clone with `EIO` releases the pin and leaves the file
@@ -430,6 +474,120 @@ Another case writes through a bind mount and observes the change through
 a hard link outside the view. With either rename policy, a mount point
 refuses an identical-path rename. A cross-mount rename preserves the source
 and leaves the destination vacant.
+
+#### Linux profiles and directory races
+
+The [syscall runner](scripts/test-syscalls.sh) builds one binary per
+architecture. Each profile runs in two fresh processes, first as a control
+and then with `strace` injecting `ENOSYS`. The counts below come from one run
+on x86-64 Linux 7.3.7 with Go 1.27.5, Btrfs and `strace` 7.3. All selected
+tests passed without skips. The syscall profiles also passed with
+`strace` 6.18, 6.19 and 7.0 through 7.2.
+
+| Missing call | amd64 | 386 | Observed result |
+| --- | --- | --- | --- |
+| `openat2` | 3 | 3 | Paths and the supplied directory gave `ENOSYS`. |
+| `statx` | 2 | 2 | Both kept kind and size. Only amd64 kept the timestamp. |
+| `open_tree` | 5 | — | The verified fd directory kept its mount ID. |
+| `fchmodat2` | 1 | — | Mode stayed at 0600. |
+| `faccessat2` | 2 | — | Both rename refusals preserved both files. |
+| `renameat2` | 1 | — | The source survived and the destination stayed vacant. |
+
+The runner requires a minimum injection count and a passing result for
+each named test. It also checks the operands and flags in the trace.
+
+- For `openat2`, only the two bootstrap opens of `/` may use an unscoped
+  lookup. The supplied file uses a close-on-exec duplicate. Each scoped
+  probe must use the descriptor just acquired.
+- For `statx`, the parent stored and verified `2040-01-02T03:04:05.123456789Z`
+  before tracing either ABI. The runner matches the empty-path request
+  to the file pin and the named request to the directory cursor. Both
+  must request literal metadata with `AT_SYMLINK_NOFOLLOW`.
+- For mutations, the mode change must target the pinned descriptor.
+  The two parent checks must request effective write and search access.
+  The no-replace rename must use the expected names and `RENAME_NOREPLACE`.
+
+Both constructors and all three mutation profiles returned
+`ErrNotSupported` with `EffectNone` when the required syscall was absent.
+Trial runs rejected missing tests, skipped subtests, an extra unscoped open
+and altered traces with the wrong descriptor, rights or rename flags.
+
+The [stream table](local_stream_cases_linux_test.go) ran all four routes.
+Automatic selection used kernel admission here. The table checks that
+selection matches the observed probe and reopen results. It also checks
+temporary descriptor cleanup and close-on-exec on every returned stream.
+After name reuse, the pinned stream kept the original file and the
+checked nonblocking open selected the replacement.
+
+The [public `open_tree` case](local_profiles_linux_test.go) pins its thread.
+To force two `FS.Open` calls through procfs, the runner also returns
+`EINVAL` for the regular-file probes at `openat2` calls 2 and 6. Changes
+to the lookup sequence may require updating those call numbers.
+For each open, the trace must show a close-on-exec clone request and the
+same procfs directory descriptor at the failed clone, entry check and
+stream open. The numbered entry must match the metadata pin.
+Both handles read the original file after name reuse with independent
+offsets. A separate process accounts for three more injections during the
+[reopens after unlink](local_reopen_linux_test.go) and
+[mount ID check](local_procfs_linux_test.go).
+
+All six mount fixtures ran. The [procfs cases](local_mount_reopen_linux_test.go)
+ran on the original mount, a detached clone in a user namespace, read-only
+procfs, `subset=pid` and procfs with `/proc/sys` hidden. The mount ID
+changed only for the detached clone in the two identity checks. The runner
+rejects skipped tests and subtests except for the identity check on
+kernels without mount IDs. Each procfs process reopened the marker
+and retained the same descriptor count after 32 failed setups.
+Both restricted layouts left principals unknown. Restoring
+`/proc/sys` restored principals on the same view. Detached cloning and
+`subset=pid` depend on host support. The runner reports unavailable cases.
+
+The [shared assertions](local_race_test.go) check entry types, contents
+and live handles in both trees after each exchange. A refusal must identify
+the public method and full virtual path, even if selecting a parent failed.
+The [Linux fixture](local_race_linux_test.go) supplies the
+`RENAME_EXCHANGE` actor and the allowed outcomes for each operation.
+The caller yields to the scheduler on alternate iterations
+after requesting an exchange. The short race suite runs eight concurrent
+exchanges per operation and replacement type. `just test-moves` runs
+1,000 per combination with a two-minute deadline. Each run also checks
+26 coordinated orderings.
+
+After parent selection, `Mkdir` changed the moved directory. Ordinary and
+exclusive file creation used the replacement directory or refused the
+link. A link encountered at submission yielded `ELOOP` with unknown effect
+and both trees intact. Ten long runs on tmpfs exercised 100,000 concurrent
+exchanges. A scoped stream open could fail with `EXDEV` before a second
+lookup found a regular file or a symlink. A vacant entry could also give
+way to a link before confirmation. Those disagreements kept the native
+causes with a nil portable code, `EffectNone` and unchanged trees.
+Logs give frequencies for each ordering and operation.
+
+`just test-min`, `just check`, `just check-nix`, `just test-mounts`,
+`just test-syscalls` and `just test-moves` passed locally.
+Gobra verified both integer widths and rejected all 73 negative controls
+at each width. The hosted CI job still needs a run on its own runner.
+
+`just coverage-linux` retains independent Go counters and verbose logs
+beside a merged report. It requires counters and a readable report for
+each active profile. Go 1.22.12 and 1.27.5 each collected 25 profiles
+including ordinary tests, both syscall modes and the mount processes.
+The three ordinary skips were 32-bit-only cases, exercised in the full
+386 run. Both merged reports showed 97.8% statement coverage, with no
+numeric gate.
+
+The portable refusal test passed on Go's js/wasm target. Windows amd64
+and Darwin arm64 test binaries were cross-compiled only. Under QEMU
+11.1.2, the Linux arm64 binary passed the directory-handle constructor
+tests, conformance suite for that constructor and short move cases.
+The stream table skipped the unavailable kernel admission route there.
+Automatic selection used pinned reopening for regular files.
+
+These local runs cover one Linux kernel and a limited set of filesystems.
+Injection cannot qualify older kernels, other architectures or
+production mount layouts. See
+[milestone 13](docs/filesystem-abstraction-design.md#work-carried-into-later-milestones)
+for outstanding configurations.
 
 ### Windows core
 
@@ -686,6 +844,9 @@ overlaps stale bytes in spare capacity.
 [Linux fuzz tests](core_mutation_linux_test.go) also run
 core cases on moved subviews and compare mutation sequences against
 memory after each step.
+[`FuzzOpenLocalFromFile`](local_from_file_linux_test.go) varies the names,
+entry count, starting position and directory open flags. It checks that
+the caller and the view each see every name exactly once.
 
 [`just mutate`](README.md#mutation-testing) uses gomu to run the package
 tests against one source change at a time through Go build overlays.
@@ -702,8 +863,9 @@ fresh lookup begins at the bound root.
 
 ## Verification
 
-`just verify` runs Gobra with Silicon and overflow checking for 64-bit and
-32-bit integers. It also checks injectivity when acquiring quantified
+The [CI workflow](.github/workflows/ci.yml) runs `just verify` on Linux.
+It runs Gobra with Silicon and overflow checking for 64-bit and 32-bit
+integers. It also checks injectivity when acquiring quantified
 permissions, so distinct indices must identify distinct locations.
 [verification/check.sh](verification/check.sh) lists the source files
 for each run. The classifier runs separately so its proof can
@@ -752,6 +914,10 @@ access direction, lifetime, buffer permissions and result bounds. The
 write loop preserves the input bytes and advances by a bounded count.
 The [native interface assumptions](verification/windows_stream.gobra)
 give synchronous calls a temporary borrow of the requested bytes.
+The same run checks the [non-Linux implementation](local_from_file_unsupported.go)
+of `OpenLocalFromFile`. It returns a nil view with `ErrInvalidOptions` for
+a nil input and `ErrNotSupported` for every other input.
+
 The Windows proofs do not cover the complete view implementation. In
 particular, handle acquisition, path routing, locking, mutation callbacks,
 ACL behavior and unsafe native layouts rely on review and platform tests.
@@ -762,11 +928,29 @@ Gobra checks the Go source for path handling, policy validation, and selected
 memory backend operations. For Linux it checks the constructor and public handle
 handoffs, root retention and retirement under the mutex, root binding, scoped
 metadata and directory selection, and error handling during intermediate
-descriptor cleanup. The `os.File` stub requires a non-nil receiver for
-`Close`. Descriptor lifetime and exactly-once native release remain outside
-the model. Gobra checks the bounded stream-open retry loop, creation policy,
+descriptor cleanup. The [file model](verification/stubs/os/os.gobra)
+distinguishes a nil pointer, a zero wrapper and an initialized wrapper.
+Initialization survives close. The root mutex protects the guarantee
+that any stored root is initialized. Binding, retaining a root, scoped
+opens and handing off a subview preserve this guarantee.
+
+The [Linux constructor](local_constructor_linux.go) checks nil and zero
+inputs before borrowing the file. Gobra checks the `SyscallConn` error
+path, the descriptor conversion in both directions, and the directory
+kind check before duplication. The [Control adapter](local_sys_linux.go)
+is trusted to invoke `duplicateLocalDir` with a live descriptor that fits
+a Go `int` and forward its results, or report a failed acquisition.
+The native calls and synchronization with the caller's close remain
+assumptions. The constructor needs only read access to the outer wrapper.
+
+Gobra checks that a failed intermediate `Close` in `finishLocal` leaves an
+error and that failed binding returns no pending root. Descriptor lifetime
+and exactly-once native release remain outside the model. The Go tests
+also check that a release failure retains a preceding probe failure.
+Gobra checks the bounded stream-open retry loop, creation policy,
 existing-file selection, reopen and truncation paths. The native callback
-may return any combination of descriptor and error. Gobra checks that
+may return any combination of descriptor and error. Each non-nil descriptor
+from the scoped open callback must be initialized. Gobra checks that
 `checkedLocalFD` succeeds exactly when it receives a non-nil descriptor and
 no error, returns that descriptor on success and returns nil on failure.
 
@@ -1097,7 +1281,8 @@ The controls cover several kinds of mistakes.
   capture to request a file it already holds. Other controls silently
   accept a refused resize or an unsupported metadata update.
 - **Native directories** — overflowing the combined entry count before
-  checking it or writing one slot past a Windows batch.
+  checking it, writing one slot past a Windows batch or returning the
+  wrong error for a non-nil file on an unsupported platform.
 - **Windows** — letting a record point into its own name, accepting a
   truncated directory or link header, reading past an unmatched surrogate,
   overrunning a link buffer, treating spare capacity as returned bytes,
@@ -1106,7 +1291,10 @@ The controls cover several kinds of mistakes.
   operand for virtual root, admitting a full `PATH_MAX` operand, overrunning
   a directory batch, dropping a `MaxInt64` size, or returning an impossible
   native read count. Link controls admit a NUL or slice with a negative
-  count. A lookup control returns sampled metadata after a close error.
+  count. Constructor controls pass a zero file to `linuxBorrow`, ignore
+  a failed `SyscallConn`, duplicate a non-directory or substitute an
+  uninitialized root. Cleanup controls ignore a close error, return
+  sampled metadata or retain a pending descriptor after a close error.
 - **Errors** — comparing unchecked errors, following the first child of an
   empty join, dereferencing a typed-nil operation error or nil `errors.As`
   match, replacing a boundary's effect, undersizing the field array, or
@@ -1114,11 +1302,9 @@ The controls cover several kinds of mistakes.
 
 ## Planned v1 interfaces
 
-The [temporary plan before macOS](docs/pre-macos-plan.md) covers Linux
-fallback and procfs tests, shared filesystem race cases, combined coverage
-and `OpenLocalFromFile` for binding a view to a supplied directory.
 The [roadmap](docs/filesystem-abstraction-design.md#implementation-sequence)
-then continues with the native macOS backend. Extensions cover
+is at milestone 7, the native macOS backend. Its fixture will supply the
+Darwin actor for the shared move assertions. Extensions cover
 atomic publication, stable identity, durability, locking and Go's optional
 seeking and positioned I/O interfaces. Append handles omit `io.WriterAt`.
 

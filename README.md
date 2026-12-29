@@ -363,6 +363,38 @@ select the same directory.
 Linux 5.6 or newer with scoped `openat2` is required. Platforms other than
 Linux and Windows currently return `gofs.ErrNotSupported`.
 
+### Binding an open directory
+
+If you already have a directory open as an `*os.File`, use
+`gofs.OpenLocalFromFile(dir, gofs.LocalOptions{})`. Linux accepts both
+ordinary and `O_PATH` directory handles. The constructor never looks up
+`dir.Name()`, so renaming the directory and reusing its old name cannot
+redirect the view. If you followed a symlink to open `dir`, the view
+starts at the directory you reached. Lookups inside the view still
+refuse to follow symlinks.
+
+You keep ownership of `dir` on success and failure. Close the file and
+the view in either order. The [runnable example](local_from_file_linux_test.go)
+closes `dir` before using the view. If a concurrent `dir.Close()` runs
+before the constructor acquires the descriptor, construction returns
+`gofs.ErrClosed`.
+
+Binding requires search permission. You can then look up a known name
+without read permission on the directory. Each `OpenDir` checks read
+access again and starts a fresh cursor at the beginning. The caller's
+directory position stays unchanged.
+
+A nil file gives `gofs.ErrInvalidOptions` on all platforms. On Linux, a
+zero-value file gives the same error, a closed file gives `gofs.ErrClosed`,
+and a non-directory gives `gofs.ErrNotDir`. Other platforms currently
+return `gofs.ErrNotSupported` for this constructor with a non-nil file.
+
+When the constructor closes its temporary duplicate of an ordinary
+directory, it can release your process's POSIX record locks on that
+directory, even if binding fails. Open file description locks are unaffected.
+
+### Directory access and metadata
+
 On Linux, `OpenDir` can succeed on a readable directory even when you lack
 search permission. `ReadDir` needs that permission to inspect each child.
 If inspection fails, `OpError.Path` identifies the directory and
@@ -390,9 +422,9 @@ expose another directory. Writing through a hard link can change a file
 also named outside the view. A faulty or malicious filesystem can defeat
 these boundaries. Use a trusted host and mount layout for isolation.
 
-`OpenLocal` accepts any filesystem type. Each operation relies on the
-underlying mount to honor the Linux semantics it uses. gofs does not probe
-the mount for correctness.
+Both Linux constructors accept any filesystem type. Each operation relies
+on the underlying mount to honor the Linux semantics it uses. gofs does
+not probe the mount for correctness.
 
 - Ordinary streams need regular files and independent offsets.
 - `Size` needs an authoritative file length. It refuses known generated
@@ -689,7 +721,11 @@ sequence. Storage durability scenarios are planned for
 | --- | --- |
 | `just test` | Run the Go tests |
 | `just test-min` | Run the tests with Go 1.22 |
-| `just test-mounts` | Test `OpenLocal` on fresh mounts using sudo |
+| `just test-mounts` | Test Linux filesystems and procfs layouts using sudo |
+| `just test-syscalls` | Inject missing Linux syscalls on amd64 and 386 |
+| `just test-moves` | Run longer Linux directory races with a deadline |
+| `just coverage` | Report ordinary test coverage by function |
+| `just coverage-linux` | Merge ordinary, syscall and mount coverage |
 | `just fuzz` | Fuzz each Go target for 5 seconds. Try `just fuzz 30s` |
 | `just mutate memory_dir.go` | Run mutation tests for one file |
 | `just check` | Run hooks, race tests, fuzzing, Gobra, and `govulncheck` |
@@ -703,7 +739,12 @@ sequence. Storage durability scenarios are planned for
 
 The mount tests require Linux loop devices, OverlayFS, ramfs, tmpfs and the
 ext4, XFS and Btrfs formatting tools. The Nix development shell supplies
-the formatters.
+the formatters and `strace`. The syscall tests need an amd64 Linux host
+that can run 386 binaries, trace child processes and store a fractional
+2040 timestamp. The control runs need working versions of the operations
+under test. The combined recipe uses both sets of prerequisites. It prints
+a fresh `coverage.linux.*` directory containing the test logs, profile
+results and skips, merged `coverage.out` and per-function report.
 
 ### Mutation testing
 

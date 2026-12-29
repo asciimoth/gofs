@@ -28,6 +28,8 @@ var linuxProbeFlags uint64
 var linuxReadDirFlags uint64
 var linuxLstatFlags uint64
 requires dir != nil && 0 < len(name) && len(name) < syscall.PathMax
+preserves os.Initialized(dir)
+ensures fd != nil ==> os.Initialized(fd)
 func rawLinuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error)
 
 ghost
@@ -42,7 +44,7 @@ pure func localSentinels() bool {
         isComparable(ErrConflict) && ErrNotSupported != nil && isComparable(ErrNotSupported)
 }
 
-pred rootSlot(v *localFS) { acc(&v.root) }
+pred rootSlot(v *localFS) { acc(&v.root) && (v.root != nil ==> os.Initialized(v.root)) }
 pred (v *localFS) viewState() { v != nil && v.mu.LockP(rootSlot{v}) && localSentinels() }
 pred (d *localDir) dirState(closed bool) {
     acc(d) && acc(d.pending) && len(d.pending) <= localDirBatchLimit &&
@@ -65,7 +67,15 @@ ensures err == nil ==> forall i int :: { &entries[i] } len(prefix) <= i && i < l
 ensures err != nil ==> entryBuffer(entries) && len(entries) == len(prefix)
 func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) (entries []Entry, err error)
 
+// os.File's Control either fails before invocation or passes its live,
+// int-sized descriptor to duplicateLocalDir and forwards both results.
+requires conn != nil
+ensures err == nil ==> 0 <= fd && fd <= math.MaxInt
+func controlLocalDir(conn syscall.RawConn) (fd int, err error)
+
 requires dir != nil
+preserves os.Initialized(dir)
+ensures fd != nil ==> os.Initialized(fd)
 func linuxDup(dir *os.File) (fd *os.File, err error)
 
 requires pin != nil

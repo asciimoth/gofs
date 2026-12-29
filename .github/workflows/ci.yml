@@ -68,6 +68,23 @@ jobs:
           CGO_ENABLED: '0'
         run: go test -count=1 ./...
 
+  linux-syscalls:
+    name: Missing Linux syscalls (amd64 and 386)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Run controls and inject ENOSYS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y strace
+          sh scripts/test-syscalls.sh
+
   repository-checks:
     name: Repository checks on Linux
     runs-on: ubuntu-latest
@@ -78,3 +95,5 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Run hooks, race tests, and vulnerability scan
         run: nix develop --command just hooks test-race govulncheck
+      - name: Verify Gobra proofs and negative controls on both integer widths
+        run: nix develop --command just verify

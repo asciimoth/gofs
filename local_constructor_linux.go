@@ -1,5 +1,13 @@
 package gofs
 
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+/*@ import "math" @*/
+
 // @ requires len(root) <= maxPathLen
 // @ ensures err == nil ==> root == "" || canonicalPath(root) || (len(root) > 2 && byteIs(root, len(root)-1, '/') && canonicalPath(root[:len(root)-1]))
 // @ ensures err != nil ==> view == nil
@@ -62,4 +70,83 @@ func OpenLocal(root string, opts LocalOptions) (view FS, err error) {
 		return nil, err
 	}
 	return openLocalPath(p)
+}
+
+// @ preserves dir != nil ==> acc(dir, _)
+// @ ensures err != nil ==> view == nil
+// @ ensures err == nil ==> dir != nil && *dir != os.File{} && view != nil && view.viewState()
+
+// OpenLocalFromFile binds a view to the directory held by dir, including
+// an O_PATH directory. Binding requires search permission on the directory.
+// It never resolves dir.Name() or advances dir's position. Each OpenDir
+// has its own position.
+//
+// The caller retains dir on success and failure and may close it independently
+// of the view. If a concurrent Close wins the race to acquire the descriptor,
+// construction fails with ErrClosed.
+//
+// Closing the temporary duplicate of an ordinary directory can release
+// process-owned POSIX record locks on that directory, even on failure.
+// This does not affect open file description locks.
+//
+// The same Linux requirements and confinement limits as [OpenLocal] apply.
+// A nil or zero-value file gives ErrInvalidOptions, a closed file gives
+// ErrClosed, and a non-directory gives ErrNotDir.
+func OpenLocalFromFile(dir *os.File, opts LocalOptions) (view FS, err error) {
+	// @ establishLocalSentinels()
+	// SyscallConn accepts a zero File, but Control would dereference
+	// its uninitialized descriptor state.
+	if dir == nil || *dir == (os.File{}) {
+		return nil, ErrInvalidOptions
+	}
+	base, err := checkedLocalFD(linuxBorrow(dir))
+	if err != nil {
+		return nil, linuxFailure("OpenLocalFromFile", Root(), "duplicate", err, EffectNone)
+	}
+	fd, err := bindLocalBase(base, "OpenLocalFromFile", Root(), linuxOpenat2)
+	if err != nil {
+		return nil, err
+	}
+	return newLocalView(fd), nil
+}
+
+// @ preserves dir != nil && acc(dir, _) && *dir != os.File{}
+// @ ensures file != nil ==> os.Initialized(file)
+func linuxBorrow(dir *os.File) (file *os.File, err error) {
+	conn, err := dir.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	fd, err := controlLocalDir(conn)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "."), nil
+}
+
+// Control exposes Go's int descriptor as a uintptr. A typed return lets
+// Gobra check the conversion at the configured int width.
+//
+// @ requires 0 <= raw && raw <= math.MaxInt
+// @ ensures 0 <= fd && fd <= math.MaxInt && uintptr(fd) == raw
+func localFDNumber(raw uintptr) (fd int) {
+	return int(raw)
+}
+
+// Check the kind before duplicating. Closing a temporary duplicate of a
+// rejected regular file would release this process's POSIX record locks.
+//
+// @ requires 0 <= raw && raw <= math.MaxInt
+// @ ensures err == nil ==> 0 <= fd && fd <= math.MaxInt
+func duplicateLocalDir(raw uintptr) (fd int, err error) {
+	var st unix.Stat_t // @ addressable: st
+	if err := unix.Fstat(localFDNumber(raw), &st); err != nil {
+		return 0, os.NewSyscallError("fstat", err)
+	}
+	// @ uint32BitBounds()
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return 0, ErrNotDir
+	}
+	// @ assert st.Mode&unix.S_IFMT == unix.S_IFDIR
+	return unix.FcntlInt(raw, unix.F_DUPFD_CLOEXEC, 0)
 }

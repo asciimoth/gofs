@@ -1,5 +1,19 @@
 package unix
 
+import "math"
+
+// The descriptor passed to Control fits a Go int. Only the kind bits
+// of the stat record are consumed before duplication.
+type Stat_t struct { Mode uint32 }
+requires fd >= 0
+preserves acc(st)
+func Fstat(fd int, st *Stat_t) error
+
+const F_DUPFD_CLOEXEC = 1030
+requires cmd == F_DUPFD_CLOEXEC && arg == 0
+ensures err == nil ==> 0 <= result && result <= math.MaxInt
+func FcntlInt(fd uintptr, cmd, arg int) (result int, err error)
+
 // Fields consumed by the native metadata converter.
 type StatxTimestamp struct { Sec int64; Nsec uint32 }
 type Statx_t struct {

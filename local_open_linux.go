@@ -20,6 +20,7 @@ type localReopenFunc = func(*os.File, int) (*os.File, error)
 //
 // @ requires ctx != nil && root != nil && localSentinels() && open != nil && open implements linuxOpenat2
 // @ requires reopen != nil && reopen implements linuxReopen
+// @ preserves os.Initialized(root)
 // @ ensures err == nil ==> result != nil
 func openExistingLocal(ctx context.Context, root *os.File, p Path, flags localStreamFlags, open localOpenFunc, reopen localReopenFunc) (result *os.File, err error) {
 	// @ share result, err
@@ -66,6 +67,7 @@ func openExistingLocal(ctx context.Context, root *os.File, p Path, flags localSt
 // actual descriptor before clearing O_NONBLOCK or allowing any stream I/O.
 //
 // @ requires root != nil && localSentinels() && open != nil && open implements linuxOpenat2
+// @ preserves os.Initialized(root)
 // @ ensures err == nil ==> result != nil
 func openLocalByName(root *os.File, p Path, flags localStreamFlags, kernelCheck bool, open localOpenFunc) (result *os.File, err error) {
 	name := linuxRelative(p)
@@ -166,6 +168,7 @@ func checkLocalKind(f *os.File, p Path, streamErr error) (err error) {
 // pinned-file admission, which checks access on the selected file.
 //
 // @ requires root != nil && open != nil && open implements linuxOpenat2
+// @ preserves os.Initialized(root)
 func supportsLocalRegular(root *os.File, p Path, open localOpenFunc) (bool, error) {
 	probe, err := openLocalFD(open, root, ".", linuxProbeFlags, 0)
 	if err == nil {
@@ -187,6 +190,7 @@ func supportsLocalRegular(root *os.File, p Path, open localOpenFunc) (bool, erro
 }
 
 // @ requires ctx != nil && root != nil && localSentinels() && validSecurity(o.Security)
+// @ preserves os.Initialized(root)
 // @ requires open != nil && open implements linuxOpenat2
 // @ ensures err == nil ==> result != nil
 func createLocal(ctx context.Context, root *os.File, p Path, o OpenOptions, flags localStreamFlags, open localOpenFunc) (result *os.File, err error) {

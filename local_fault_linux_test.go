@@ -124,23 +124,39 @@ func TestLinuxStreamDiagnosticQuotesOperand(t *testing.T) {
 }
 
 func TestLinuxProbeFailures(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
 	for _, tc := range []struct {
 		errno syscall.Errno
 		code  error
 	}{
 		{syscall.ENOSYS, ErrNotSupported}, {syscall.EINVAL, ErrNotSupported}, {syscall.EACCES, ErrPermission},
-		{syscall.EIO, nil}, {syscall.ENOENT, nil}, {syscall.EXDEV, nil},
+		{syscall.EIO, nil}, {syscall.ENOENT, nil}, {syscall.EXDEV, nil}, {syscall.ENOTDIR, nil},
 	} {
 		count := 0
-		fd, err := bindLocal(Root(), func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+		probe := func(dir *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
 			count++
 			if name != "." || flags != linuxPath|syscall.O_DIRECTORY || mode != 0 {
 				t.Fatal(name, flags, mode)
 			}
 			return nil, tc.errno
-		})
+		}
+		fd, err := bindLocal(Root(), probe)
 		if fd != nil || count != 1 {
 			t.Fatal(fd, count)
+		}
+		expectLinuxFailure(t, err, tc.code, tc.errno, EffectNone)
+
+		base, err := linuxBorrow(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd, err = bindLocalBase(base, "OpenLocalFromFile", Root(), probe)
+		if fd != nil || count != 2 || base.Fd() != ^uintptr(0) {
+			t.Fatal(fd, count, base)
 		}
 		expectLinuxFailure(t, err, tc.code, tc.errno, EffectNone)
 	}
@@ -207,6 +223,10 @@ func checkRetiredSelection(t *testing.T, stage string, cause error) {
 	var result *os.File
 	if stage == "bind" {
 		result, err = bindLocal(p, open)
+		var op *OpError
+		if !errors.As(err, &op) || op.Op != "OpenLocal" || op.Path != p || op.Stage != "release probe" {
+			t.Fatalf("failed probe release = %v", err)
+		}
 	} else {
 		root, openErr := os.Open(host)
 		if openErr != nil {
@@ -310,6 +330,14 @@ func FuzzLinuxBind(f *testing.F) {
 			}[cause]
 		}
 		expectLinuxFailure(t, err, code, cause, EffectNone)
+		stage := "lookup"
+		if probe {
+			stage = "probe"
+		}
+		var op *OpError
+		if !errors.As(err, &op) || op.Op != "OpenLocal" || op.Path != p || op.Stage != stage {
+			t.Fatalf("binding %v at %s = %v", p, stage, err)
+		}
 	})
 }
 
@@ -1682,5 +1710,79 @@ func TestLinuxDirectoryReadAllResumes(t *testing.T) {
 	last, err := d.ReadDir(context.Background(), -1)
 	if len(last) != 1 || err != nil || last[0].Name == first[0].Name {
 		t.Fatal(last, err)
+	}
+}
+
+func TestLinuxBorrowStatFailure(t *testing.T) {
+	// Control can acquire a live Go file whose native descriptor is
+	// invalid. Use an out-of-range fd so no real descriptor can be reused.
+	dir := os.NewFile(math.MaxInt32, "invalid")
+	defer dir.Close()
+	view, err := OpenLocalFromFile(dir, LocalOptions{})
+	expectLinuxFailure(t, err, nil, unix.EBADF, EffectNone)
+	var op *OpError
+	var se *os.SyscallError
+	if view != nil || !errors.As(err, &op) || op.Op != "OpenLocalFromFile" ||
+		op.Path != Root() || op.Stage != "duplicate" || !errors.As(err, &se) || se.Syscall != "fstat" {
+		t.Fatalf("failed descriptor stat = %v, %v", view, err)
+	}
+}
+
+func TestLinuxBorrowedDirectoryHandoff(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	checkCloexec := func(file *os.File) {
+		t.Helper()
+		if flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+			t.Fatal(flags, err)
+		}
+	}
+	for _, probeErr := range []error{nil, unix.ENOSYS, unix.ENOTDIR} {
+		base, err := linuxBorrow(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkCloexec(base)
+		var probe *os.File
+		fd, err := bindLocalBase(base, "OpenLocalFromFile", Root(), func(d *os.File, name string, flags uint64, mode uint32) (*os.File, error) {
+			if d != base || d.Fd() == dir.Fd() || name != "." || flags != linuxSubFlags || mode != 0 {
+				t.Fatal("unexpected directory probe")
+			}
+			// Simulate a late failure releasing the duplicate, with and
+			// without a separate error from the scoped probe.
+			if probeErr == nil {
+				probe, err = linuxOpenat2(d, name, flags, mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkCloexec(probe)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return probe, probeErr
+		})
+		expectLinuxFailure(t, err, nil, os.ErrClosed, EffectNone)
+		// A cleanup error must identify the duplicate without exposing
+		// the caller's host pathname.
+		var pe *os.PathError
+		if !errors.As(err, &pe) || pe.Op != "close" || pe.Path != "." {
+			t.Fatalf("duplicate close error = %v", err)
+		}
+		if fd != nil || (probe != nil && probe.Fd() != ^uintptr(0)) {
+			t.Fatalf("failed handoff: result=%v probe=%v error=%v", fd, probe, err)
+		}
+		if probeErr != nil && !errors.Is(err, probeErr) {
+			t.Fatalf("cleanup lost probe failure %v: %v", probeErr, err)
+		}
+		if errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("cleanup attempted to close a missing result: %v", err)
+		}
+		if _, err := dir.Stat(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

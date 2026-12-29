@@ -61,6 +61,7 @@ func changeFailure(op string, p Path, stage string, cause error) (failure error)
 // take this parent outside the view, but cannot redirect the descriptor.
 //
 // @ requires root != nil
+// @ preserves os.Initialized(root)
 // @ ensures err == nil ==> parent != nil && len(name) < syscall.PathMax
 func changeParent(root *os.File, op string, p Path) (parent *os.File, name string, err error) {
 	// @ goStringLength(p.value)

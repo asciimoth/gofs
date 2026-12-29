@@ -87,3 +87,19 @@ func growLocalEntries(prefix []Entry, chunk int, path Path, terminal error) ([]E
 	}
 	return entries, nil
 }
+
+// Unlike the mutex-protected root in linuxDup, a caller's file can close
+// concurrently. Control holds a reference through both syscalls without
+// changing the original file's blocking mode.
+func controlLocalDir(conn syscall.RawConn) (int, error) {
+	var fd int
+	var dupErr error
+	if err := conn.Control(func(raw uintptr) {
+		fd, dupErr = duplicateLocalDir(raw)
+	}); err != nil {
+		// os.File's RawControl fails before entering the callback if
+		// Close won the race. Its internal error differs from os.ErrClosed.
+		return 0, ErrClosed
+	}
+	return fd, dupErr
+}

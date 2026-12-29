@@ -10,6 +10,11 @@ test *args:
 test-min:
     nix develop path:.#go122 --command just test
 
+# Run control and ENOSYS processes on Linux amd64 and 386.
+[linux]
+test-syscalls:
+    sh scripts/test-syscalls.sh
+
 # Exercise OpenLocal on fresh Linux mounts in a private mount namespace.
 [linux]
 test-mounts:
@@ -17,6 +22,11 @@ test-mounts:
 
 test-race:
     go test -race -count=1 ./...
+
+# Exercise longer directory exchanges with a hard process deadline.
+[linux]
+test-moves:
+    GOFS_LONG_MOVES=1 go test -race -count=1 -timeout=2m -v -run '^TestLocalMoves$' .
 
 # Fuzz every target for 5 seconds by default.
 fuzz $fuzz_time="5s":
@@ -33,6 +43,11 @@ fuzz $fuzz_time="5s":
 coverage:
     go test -coverprofile=coverage.out ./...
     go tool cover -func=coverage.out
+
+# Merge ordinary, syscall and private mount profiles. Requires sudo for mounts.
+[linux]
+coverage-linux:
+    sh scripts/coverage-linux.sh
 
 # Test mutations in a Go file or directory. Pass --dry-run to preview.
 [positional-arguments]

@@ -17,6 +17,13 @@ ensures ErrInvalidPath != nil && ErrNotSupported != nil
 decreases
 func establishWindowsSentinels()
 
+// The shared !linux constructor uses the same initialized package errors.
+ghost
+ensures ErrInvalidOptions != nil && isComparable(ErrInvalidOptions)
+ensures ErrNotSupported != nil && isComparable(ErrNotSupported)
+decreases
+func establishUnsupportedSentinels()
+
 // Go's string-to-rune conversion and utf16.Encode. The input is bounded
 // before either allocation, even when the target cannot fit twice.
 requires len(s) <= winReparseMax
