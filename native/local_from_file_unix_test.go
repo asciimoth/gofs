@@ -384,6 +384,7 @@ func TestOpenLocalFromFileResumesListing(t *testing.T) {
 func FuzzOpenLocalFromFile(f *testing.F) {
 	f.Add("file", byte(2), byte(1), false)
 	f.Add("é", byte(5), byte(3), true)
+	f.Add("\u05fa", byte(3), byte(1), false)
 	f.Add("\xff\n", byte(3), byte(0), true)
 	f.Add(strings.Repeat("x", 250), byte(40), byte(31), false)
 	f.Add("", byte(0), byte(0), false)
@@ -406,8 +407,15 @@ func FuzzOpenLocalFromFile(f *testing.F) {
 
 func checkBorrowedListing(t *testing.T, host string, want []string, position int, alternate bool) {
 	t.Helper()
-	for _, name := range want {
-		if err := os.WriteFile(host+"/"+name, nil, 0600); err != nil {
+	for i, name := range want {
+		err := os.WriteFile(host+"/"+name, nil, 0600)
+		// APFS can reject valid UTF-8, including U+05FA. Keep the
+		// numbered entries and cursor position even without the suffix.
+		if runtime.GOOS == "darwin" && errors.Is(err, unix.EILSEQ) {
+			want[i] = fmt.Sprintf("%02d-", i)
+			err = os.WriteFile(host+"/"+want[i], nil, 0600)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}

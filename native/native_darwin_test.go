@@ -405,6 +405,7 @@ func TestDarwinInsertionCollision(t *testing.T) {
 func FuzzDarwinNested(f *testing.F) {
 	f.Add("test", []byte("file"), "../text", byte(2), uint16(0600))
 	f.Add("é", []byte{}, strings.Repeat("x", 512), byte(1), uint16(0))
+	f.Add("\u05fa", []byte("data"), "target", byte(2), uint16(0600))
 	f.Add("\xff", []byte("x"), ".", byte(0), uint16(0777))
 	f.Fuzz(func(t *testing.T, suffix string, payload []byte, text string, depth byte, perm uint16) {
 		if len(suffix) > 96 || len(payload) > 65536 || len(text) > 800 || strings.ContainsAny(suffix, "/\x00") {

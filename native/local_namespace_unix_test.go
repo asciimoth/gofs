@@ -172,6 +172,7 @@ func FuzzLocalMovedSubview(f *testing.F) {
 	for i, name := range cases {
 		f.Add(byte(i), name+"\xff")
 	}
+	f.Add(byte(0), "\u05fa")
 	f.Fuzz(func(t *testing.T, index byte, suffix string) {
 		suffix = suffix[:min(120, len(suffix))]
 		if !profile.ByteNames {
@@ -180,7 +181,15 @@ func FuzzLocalMovedSubview(f *testing.F) {
 		name := "view-" + strings.NewReplacer("/", "_", "\x00", "_").Replace(suffix)
 		host := localTempDir(t)
 		dir := host + "/" + name
-		if err := os.Mkdir(dir, 0700); err != nil {
+		// A valid UTF-8 suffix can still be unrepresentable on APFS.
+		// Use the same accepted name for the move and subsequent reuse.
+		err := os.Mkdir(dir, 0700)
+		if runtime.GOOS == "darwin" && errors.Is(err, syscall.EILSEQ) {
+			name = "view-"
+			dir = host + "/" + name
+			err = os.Mkdir(dir, 0700)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		seedLocalFixture(t, dir)
