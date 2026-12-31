@@ -348,12 +348,7 @@ func TestDarwinDirectoryFallback(t *testing.T) {
 
 func TestDarwinDirectoryFallbackRequiresSearch(t *testing.T) {
 	host := t.TempDir()
-	if err := os.Mkdir(host+"/slot", 0400); err != nil {
-		t.Fatal(err)
-	}
-	if err := unix.Access(host+"/slot", unix.X_OK); err == nil {
-		t.Skip("credentials can search a read-only directory")
-	} else if err != unix.EACCES {
+	if err := os.Mkdir(host+"/slot", 0700); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.Open(host)
@@ -371,10 +366,25 @@ func TestDarwinDirectoryFallbackRequiresSearch(t *testing.T) {
 			t.Fatal(err)
 		}
 		selected = fd
-		// A second lookup by name would now grant access.
+		t.Cleanup(func() {
+			if fd.Fd() != ^uintptr(0) {
+				fd.Close()
+			}
+		})
+		// macOS can deny renaming a read-only directory. Revoke search
+		// after the move, before the fallback checks the selected directory.
 		if err := os.Rename(host+"/slot", host+"/old"); err != nil {
 			t.Fatal(err)
 		}
+		if err := fd.Chmod(0400); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Access(host+"/old", unix.X_OK); err == nil {
+			t.Skip("credentials can search a read-only directory")
+		} else if err != unix.EACCES {
+			t.Fatal(err)
+		}
+		// A second lookup by name would now grant access.
 		if err := os.Mkdir(host+"/slot", 0700); err != nil {
 			t.Fatal(err)
 		}

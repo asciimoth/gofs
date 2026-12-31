@@ -258,22 +258,28 @@ func TestOpenLocalFromFileSearchPermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer localClose(t, dir)
-	if err := dir.Chmod(0400); err != nil {
-		t.Fatal(err)
-	}
+	testfs.CheckMutation(t, dir.Chmod(0400), nil)
 	defer os.Chmod(host, 0700)
 	if _, err := os.Lstat(host + "/file"); err == nil {
 		t.Skip("current credentials can still search the directory")
 	} else if !errors.Is(err, unix.EACCES) {
 		t.Fatal(err)
 	}
-	v, err := native.OpenLocalFromFile(dir, native.LocalOptions{})
-	requireLocalError(t, err, gofs.ErrPermission)
-	var op *gofs.OpError
-	if v != nil || !errors.As(err, &op) || op.Op != "OpenLocalFromFile" ||
-		op.Path != gofs.Root() || op.Stage != borrowSearchStage || !errors.Is(err, unix.EACCES) {
-		t.Fatalf("denied binding = %v, %v", v, err)
+	checkDenied := func() {
+		t.Helper()
+		v, err := native.OpenLocalFromFile(dir, native.LocalOptions{})
+		if v != nil {
+			localClose(t, v)
+			t.Fatal("denied binding returned a view")
+		}
+		requireLocalError(t, err, gofs.ErrPermission)
+		var op *gofs.OpError
+		if !errors.As(err, &op) || op.Op != "OpenLocalFromFile" ||
+			op.Path != gofs.Root() || op.Stage != borrowSearchStage || !errors.Is(err, unix.EACCES) {
+			t.Fatalf("denied binding = %v", err)
+		}
 	}
+	checkDenied()
 
 	// The failed probe must leave the caller's file open and at the
 	// beginning of the directory.
@@ -281,16 +287,23 @@ func TestOpenLocalFromFileSearchPermission(t *testing.T) {
 		t.Fatal(names, err)
 	}
 
-	// Restore only search permission. The view can look up a known name
-	// but must acquire its own read access for a directory cursor.
-	if err := dir.Chmod(0100); err != nil {
-		t.Fatal(err)
+	testfs.CheckMutation(t, dir.Chmod(0100), nil)
+	needsRead := borrowNeedsRead(t, dir)
+	if needsRead {
+		checkDenied()
+		testfs.CheckMutation(t, dir.Chmod(0500), nil)
 	}
-	v, err = native.OpenLocalFromFile(dir, native.LocalOptions{})
+	v, err := native.OpenLocalFromFile(dir, native.LocalOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer localClose(t, v)
+	if needsRead {
+		testfs.CheckMutation(t, dir.Chmod(0100), nil)
+	}
+
+	// With only search permission the view can look up a known name
+	// but must acquire its own read access for a directory cursor.
 	checkOriginalFile(t, v)
 	d, err := v.OpenDir(ctx, gofs.Root())
 	if d != nil {
@@ -298,9 +311,7 @@ func TestOpenLocalFromFileSearchPermission(t *testing.T) {
 		t.Fatal("view inherited the caller's read access")
 	}
 	requireLocalError(t, err, gofs.ErrPermission)
-	if err := dir.Chmod(0700); err != nil {
-		t.Fatal(err)
-	}
+	testfs.CheckMutation(t, dir.Chmod(0700), nil)
 	d, err = v.OpenDir(ctx, gofs.Root())
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +320,23 @@ func TestOpenLocalFromFileSearchPermission(t *testing.T) {
 	if entries, err := d.ReadDir(ctx, 1); err != nil || len(entries) != 1 || entries[0].Name.String() != "file" {
 		t.Fatal(entries, err)
 	}
+}
+
+// Probe independently of OpenLocalFromFile. Only EINVAL permits the
+// Darwin backend to retry with a readable directory descriptor.
+func borrowNeedsRead(t *testing.T, dir *os.File) bool {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	const search = 0x40000000 | unix.O_DIRECTORY // Darwin O_SEARCH
+	fd, err := unix.Openat(int(dir.Fd()), ".", search|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == unix.EINVAL {
+		return true
+	}
+	testfs.CheckMutation(t, err, nil)
+	testfs.CheckMutation(t, unix.Close(fd), nil)
+	return false
 }
 
 type borrowedState struct {
