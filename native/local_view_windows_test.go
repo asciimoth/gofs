@@ -881,6 +881,30 @@ func TestWindowsInvalidHandle(t *testing.T) {
 	}
 }
 
+func TestWindowsObjectName(t *testing.T) {
+	// An empty name reopens a directory. Each supplementary rune needs
+	// two UTF-16 code units, so byte and rune counts are insufficient.
+	full := strings.Repeat("😀", 16383)
+	for _, tc := range []struct {
+		name string
+		size uint16
+	}{{"", 0}, {"a😀", 6}, {full, 65532}} {
+		text, err := winObjectName(tc.name)
+		if err != nil || text == nil || text.Length != tc.size || text.MaximumLength != tc.size+2 {
+			t.Fatalf("wrong NT string lengths for %d UTF-8 bytes, error %v", len(tc.name), err)
+		}
+		wide := unsafe.Slice(text.Buffer, text.MaximumLength/2)
+		if wide[len(wide)-1] != 0 || windows.UTF16ToString(wide) != tc.name {
+			t.Fatalf("lost name or terminator for %d UTF-8 bytes", len(tc.name))
+		}
+	}
+	for _, name := range []string{full + "x", strings.Repeat("a", 32768)} {
+		if text, err := winObjectName(name); text != nil || err != windows.STATUS_NAME_TOO_LONG {
+			t.Fatalf("oversized name returned %p, %v", text, err)
+		}
+	}
+}
+
 func TestWindowsNativeNames(t *testing.T) {
 	b := winBinding{limit: 2}
 	for _, s := range []string{"NUL", "abc", "😀x"} {

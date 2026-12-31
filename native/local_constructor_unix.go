@@ -1,3 +1,5 @@
+//go:build linux || (darwin && !ios)
+
 package native
 
 import (
@@ -16,46 +18,48 @@ import (
 // @ ensures err == nil ==> view != nil && view.viewState()
 
 // OpenLocal binds a view to a host directory. An empty root selects the
-// filesystem root, equivalent to "/" on Linux. A nonempty root must be a
+// filesystem root, equivalent to "/". A nonempty root must be a
 // canonical absolute path with at most one trailing slash. OpenLocal rejects
 // symlinks in the host path. The view owns a directory descriptor.
-// Linux 5.6 or newer with scoped openat2 is required.
 //
-// The view restricts path traversal and trusts the host filesystem. A
-// mount beneath root is reachable, and a hard link can name a file that
-// also has names outside root. A faulty filesystem can defeat confinement.
+// The view trusts the host filesystem. Mounts and hard links can expose
+// objects elsewhere on the host. Concurrent moves can carry a selected
+// parent outside the view before a change. Prevent competing moves when
+// confinement through completion matters. Use [gofs.FS.Sub] to retain a
+// directory binding or [OpenLocalFromFile] to borrow a directory.
 //
-// The filesystem must honor the Linux operations used by each call.
-// Streams require regular files and independent open descriptions. Linux
-// prefers OPENAT2_REGULAR, then reopening a pinned file through procfs.
-// If gofs cannot clone the descriptor directory into a private mount, the
-// host must keep mounts under /proc/thread-self/fd stable during the reopen.
-// If reopening is also unavailable, gofs checks the type before and after
-// a scoped nonblocking open. It can select a replacement regular file. A
-// substituted FIFO or device can briefly open and cause side effects.
-// Prevent such substitutions if even opening a special file is unacceptable.
+// Streams require regular files and independent open descriptions.
+// Creation relies on atomic O_CREAT|O_EXCL and requested restrictions at
+// insertion. Append needs O_APPEND placement at EOF. Coherent needs live
+// visibility of completed writes and truncations across participating
+// handles. Size needs an authoritative length. OpenLocal does not test
+// these guarantees. Chown accepts canonical UID and GID principals from
+// the current authority. SetModTime uses host precision.
 //
-// Creating a file requires atomic O_CREAT|O_EXCL and any requested access
-// restrictions at insertion. Append needs O_APPEND placement at EOF.
-// Coherent needs live visibility of completed writes and truncations across
-// participating handles. Size needs an authoritative length and declines
-// known pseudo-filesystems such as procfs. OpenLocal does not test the
-// storage guarantees of a mount.
+// On macOS, each lookup walks single UTF-8 components with O_NOFOLLOW.
+// Moves can carry all remaining steps outside the view. Binding needs
+// search permission and may also require read permission without O_SEARCH.
+// Append and Coherent require local storage. Creation refuses OwnerOnly
+// because an inherited ACL can grant additional access. Explicit modes
+// require a volume that honors ownership. Distinct no-replace renames
+// require volume support for RENAME_EXCL. Within a directory the backend
+// can refuse moves involving non-ASCII or case-equivalent names to avoid
+// changing an alias's spelling.
 //
-// Mkdir, Remove, CreateSymlink and Rename act on pinned parents. Concurrent
-// moves can carry these parents outside the view before the change. Default
-// rename between distinct paths requires RENAME_NOREPLACE. Rename with
-// identical paths or replacement enabled needs faccessat2 for parent access.
-// An identical-path rename refuses an active mount point.
-// Chmod requires fchmodat2 with empty-path support. Chown accepts canonical
-// UID and GID principals from the current authority. SetModTime uses host
-// precision.
+// Linux requires version 5.6 or newer with scoped openat2. Creation uses
+// the full path from the view root. Other namespace changes pin the
+// parents. Distinct no-replace renames require RENAME_NOREPLACE. Identical
+// paths and replacement require faccessat2. Chmod requires fchmodat2 with
+// empty-path support. Size declines known pseudo-filesystems such as procfs.
 //
-// Create accepts nested paths under existing directories. It resolves the
-// full path from the view root at creation. A concurrent rename during the
-// syscall can move a parent outside the view before the file is created.
-// Prevent such moves when confinement at creation is required. Use [gofs.FS.Sub]
-// to target a particular directory even if it moves.
+// Linux prefers OPENAT2_REGULAR, then reopening a pinned file through
+// procfs. If gofs cannot clone the descriptor directory into a private
+// mount, the host must keep mounts under /proc/thread-self/fd stable
+// during the reopen. When reopening is unavailable, Linux checks the type
+// before and after a nonblocking open. macOS always uses these two checks.
+// A replacement regular file can be selected. A substituted FIFO or device
+// can briefly open and cause side effects. Prevent such substitutions if
+// even opening a special file is unacceptable.
 func OpenLocal(root string, opts LocalOptions) (view gofs.FS, err error) {
 	name := root
 	if root == "" {
@@ -79,7 +83,7 @@ func OpenLocal(root string, opts LocalOptions) (view gofs.FS, err error) {
 // @ ensures err == nil ==> dir != nil && *dir != os.File{} && view != nil && view.viewState()
 
 // OpenLocalFromFile binds a view to the directory held by dir, including
-// an O_PATH directory. Binding requires search permission on the directory.
+// an O_PATH directory on Linux. Binding requires search permission.
 // It never resolves dir.Name() or advances dir's position. Each OpenDir
 // has its own position.
 //
@@ -91,7 +95,7 @@ func OpenLocal(root string, opts LocalOptions) (view gofs.FS, err error) {
 // process-owned POSIX record locks on that directory, even on failure.
 // This does not affect open file description locks.
 //
-// The same Linux requirements and confinement limits as [OpenLocal] apply.
+// The same platform requirements and confinement limits as [OpenLocal] apply.
 // A nil or zero-value file gives ErrInvalidOptions, a closed file gives
 // ErrClosed, and a non-directory gives ErrNotDir.
 func OpenLocalFromFile(dir *os.File, opts LocalOptions) (view gofs.FS, err error) {
@@ -101,11 +105,11 @@ func OpenLocalFromFile(dir *os.File, opts LocalOptions) (view gofs.FS, err error
 	if dir == nil || *dir == (os.File{}) {
 		return nil, gofs.ErrInvalidOptions
 	}
-	base, err := checkedLocalFD(linuxBorrow(dir))
+	base, err := checkedLocalFD(localBorrow(dir))
 	if err != nil {
-		return nil, linuxFailure("OpenLocalFromFile", gofs.Root(), "duplicate", err, gofs.EffectNone)
+		return nil, localFailure("OpenLocalFromFile", gofs.Root(), "duplicate", err, gofs.EffectNone)
 	}
-	fd, err := bindLocalBase(base, "OpenLocalFromFile", gofs.Root(), linuxOpenat2)
+	fd, err := bindLocalFile(base)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +118,7 @@ func OpenLocalFromFile(dir *os.File, opts LocalOptions) (view gofs.FS, err error
 
 // @ preserves dir != nil && acc(dir, _) && *dir != os.File{}
 // @ ensures file != nil ==> os.Initialized(file)
-func linuxBorrow(dir *os.File) (file *os.File, err error) {
+func localBorrow(dir *os.File) (file *os.File, err error) {
 	conn, err := dir.SyscallConn()
 	if err != nil {
 		return nil, err

@@ -7,7 +7,6 @@ import "io"
 import "math"
 import "time"
 import "syscall"
-import "golang.org/x/sys/unix"
 
 pred (f *localFile) fileState(read, write bool) {
     acc(f) && read == (f.file != nil && f.read) && write == (f.file != nil && f.write) &&
@@ -22,20 +21,11 @@ ensures effect <= EffectApplied
 func Classify(err error) (code error, effect Effect)
 func SingleCause(err error) error
 
-// Lookup flags are opaque. Each Go build checks the constant fits the syscall argument.
-var linuxSubFlags uint64
-var linuxProbeFlags uint64
-var linuxReadDirFlags uint64
-var linuxLstatFlags uint64
-requires dir != nil && 0 < len(name) && len(name) < syscall.PathMax
-preserves os.Initialized(dir)
-ensures fd != nil ==> os.Initialized(fd)
-func rawLinuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error)
-
 ghost
 decreases
 pure func localSentinels() bool {
     return isComparable(os.ErrPermission) && isComparable(os.ErrNotExist) &&
+        ErrInvalidName != nil && ErrNameTooLong != nil && ErrSymlink != nil &&
         ErrInvalidPath != nil && ErrInvalidLink != nil &&
         ErrClosed != nil && ErrPermission != nil &&
         ErrInvalidOptions != nil && isComparable(ErrInvalidOptions) &&
@@ -76,29 +66,16 @@ func controlLocalDir(conn syscall.RawConn) (fd int, err error)
 requires dir != nil
 preserves os.Initialized(dir)
 ensures fd != nil ==> os.Initialized(fd)
-func linuxDup(dir *os.File) (fd *os.File, err error)
-
-requires pin != nil
-func linuxReopen(pin *os.File, flags int) (*os.File, error)
-
-func streamFlags(o OpenOptions) localStreamFlags
+func localDup(dir *os.File) (fd *os.File, err error)
 
 requires f != nil
-func linuxSetBlocking(f *os.File) error
-
-func linuxWrongType() syscall.Errno
+func localSetBlocking(f *os.File) error
 
 // fs.FileMode is a defined uint32 type.
 ghost
 ensures 0 <= mode && mode <= 0xffffffff
 decreases
 func goFileModeBounds(mode Mode)
-
-// The raw statx/fstat adapters return the kernel record, including an
-// unsigned size. An empty operand selects the descriptor.
-requires fd != nil && len(name) < syscall.PathMax
-ensures 0 <= st.Size
-func localStat(fd *os.File, name string) (st unix.Statx_t, err error)
 
 func localAuthority() string
 
@@ -111,27 +88,16 @@ ensures forall a, b Mode :: { a | b } 0 <= a && a <= 0xffffffff && 0 <= b && b <
 decreases
 func uint32BitBounds()
 
-// Syscall adapters borrow pinned descriptors. The checked layer bounds
-// all caller-sized operands before the native string conversion.
-requires dir != nil && len(name) < syscall.PathMax
-func rawLinuxOpenSameMount(dir *os.File, name string) (*os.File, error)
-
 requires fd != nil
-func linuxSizeSupport(fd *os.File) error
+func localSizeSupport(fd *os.File) error
 
-requires dir != nil && len(name) < syscall.PathMax
-func linuxMkdir(dir *os.File, name string, mode Mode) error
+requires dir != nil && len(name) < localPathMax
+func localMkdir(dir *os.File, name string, mode Mode) error
 
-requires dir != nil && len(name) < syscall.PathMax
-func linuxUnlink(dir *os.File, name string, directory bool) error
+requires dir != nil && len(name) < localPathMax
+func localUnlink(dir *os.File, name string, directory bool) error
 
-requires dir != nil
-func linuxCheckRenameParent(dir *os.File) error
-
-func linuxRenameDetails(src, dst Path, err error) (string, error)
-
-requires from != nil && to != nil && len(oldName) < syscall.PathMax && len(newName) < syscall.PathMax
-func linuxRename(from *os.File, oldName string, to *os.File, newName string, replace bool) error
+func localRenameDetails(src, dst Path, err error) (string, error)
 
 ghost
 decreases
@@ -139,18 +105,18 @@ pure func noNUL(raw string) bool {
     return !strings.ContainsByte(raw, 0, len(raw))
 }
 
-requires dir != nil && len(name) < syscall.PathMax && len(text) > 0 && len(text) < syscall.PathMax && noNUL(text)
-func linuxSymlink(dir *os.File, name, text string) error
+requires dir != nil && len(name) < localPathMax && len(text) > 0 && len(text) < localPathMax && noNUL(text)
+func localSymlink(dir *os.File, name, text string) error
 
-requires fd != nil && len(buf) > 0
+requires fd != nil && len(name) < localPathMax && len(buf) > 0
 preserves acc(buf)
-func linuxReadlink(fd *os.File, buf []byte) (int, error)
+func localReadlink(fd *os.File, name string, buf []byte) (int, error)
 
-requires fd != nil
-func linuxChmod(fd *os.File, mode uint32) error
+requires fd != nil && len(name) < localPathMax
+func localChmod(fd *os.File, name string, mode uint32) error
 
-requires fd != nil && (owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group)
-func linuxChown(fd *os.File, owner, group OptionalPrincipal) error
+requires fd != nil && len(name) < localPathMax && (owner.Set || group.Set) && validPrincipal(owner) && validPrincipal(group)
+func localChown(fd *os.File, name string, owner, group OptionalPrincipal) error
 
-requires fd != nil
-func linuxSetTime(fd *os.File, t time.Time) error
+requires fd != nil && len(name) < localPathMax
+func localSetTime(fd *os.File, name string, t time.Time) error

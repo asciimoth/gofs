@@ -19,20 +19,3 @@ func linuxRelative(p gofs.Path) (name string) {
 	}
 	return p.String()[1:]
 }
-
-// linuxCreateMode is the mode supplied at insertion, before ACL or umask filtering.
-//
-// @ requires validSecurity(s)
-// @ ensures 0 <= mode && mode <= 0xffffffff
-// @ ensures s.Perm.Set ==> mode == s.Perm.Value
-// @ ensures !s.Perm.Set ==> mode == (s.Access == OwnerOnly ? 0600 : 0666)
-func linuxCreateMode(s gofs.CreateSecurity) (mode gofs.Mode) {
-	if s.Perm.Set {
-		// @ goFileModeBounds(s.Perm.Value)
-		return s.Perm.Value
-	}
-	if s.Access == gofs.OwnerOnly {
-		return 0600
-	}
-	return 0666
-}

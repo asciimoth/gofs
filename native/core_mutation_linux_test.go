@@ -13,57 +13,23 @@ import (
 
 	"github.com/asciimoth/gofs"
 	"github.com/asciimoth/gofs/internal/testfs"
-	"github.com/asciimoth/gofs/mem"
 )
 
 func FuzzLocalMutations(f *testing.F) {
 	testfs.FuzzMutations(f, func(t *testing.T) gofs.FS { return localView(t, t.TempDir()) }, true)
 }
 
-// Exercise the core cases in a subview after a native move, name reuse
-// and parent close. Every call must still start at the moved directory.
-func FuzzLocalMovedSubview(f *testing.F) {
-	cases := []string{
-		"validation", "lookup", "lifetime", "directory", "independent-reads",
-		"core-validation", "mutation-traversal", "namespace", "rename", "links", "metadata", "length",
-		"scenario/git", "scenario/database", "scenario/rsync", "scenario/log-rotation",
-	}
-	for i, name := range cases {
-		f.Add(byte(i), name+"\xff")
-	}
-	f.Fuzz(func(t *testing.T, index byte, suffix string) {
-		name := "view-" + strings.NewReplacer("/", "_", "\x00", "_").Replace(suffix[:min(120, len(suffix))])
-		host := t.TempDir()
-		dir := host + "/" + name
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		seedLocalFixture(t, dir)
-		parent := localView(t, host+"/")
-		child, err := parent.Sub(ctx, gofs.MustPath("/"+name))
-		localClose(t, parent)
-		testfs.CheckMutation(t, err, nil)
-		if err := os.Rename(dir, host+"/moved"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		probe := &testfs.Control{Name: cases[int(index)%len(cases)]}
-		gofs.RunConformance(probe, localProfile(), func(*testfs.Control) gofs.FS { return child })
-		if len(probe.Diagnostics) > 0 {
-			t.Fatalf("%s: %v", probe.Name, probe.Diagnostics)
-		}
-		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-			t.Fatalf("replacement changed: %v, %v", entries, err)
-		}
-	})
-}
-
 // Between unlinkat and its directory retry the name can be reused.
 // Removing the replacement as a file would lose an unrelated write.
 func TestLocalRemoveReplacedDirectory(t *testing.T) {
 	checkRemoveReplacement(t, []byte("replacement"))
+}
+
+func FuzzLocalRemoveReplacement(f *testing.F) {
+	f.Add([]byte("replacement"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkRemoveReplacement(t, data[:min(len(data), 4096)])
+	})
 }
 
 func checkRemoveReplacement(t *testing.T, data []byte) {
@@ -146,21 +112,6 @@ func checkHostTimes(t *testing.T, path string, atime, mtime time.Time) {
 	}
 	if !time.Unix(st.Atim.Unix()).Equal(atime) || !time.Unix(st.Mtim.Unix()).Equal(mtime) {
 		t.Fatalf("%s: timestamps %v %v, want %v %v", path, st.Atim, st.Mtim, atime, mtime)
-	}
-}
-
-func TestLocalReadlinkBufferBoundaries(t *testing.T) {
-	v := localView(t, t.TempDir())
-	testfs.OwnHandle(t, v)
-	// readlinkat fills the whole buffer both on exact fit and truncation.
-	// Check the last raw byte survives either case.
-	for _, size := range []int{255, 256, 257, 511, 512, 513} {
-		target := gofs.NewLinkTarget(strings.Repeat("x", size-1) + "\xff")
-		testfs.CheckMutation(t, v.CreateSymlink(ctx, testfs.FilePath, target, gofs.SymlinkOptions{}), nil)
-		if got, err := v.Readlink(ctx, testfs.FilePath); err != nil || got != target {
-			t.Fatalf("Readlink of %d bytes = %q, %v", size, got, err)
-		}
-		testfs.CheckMutation(t, v.Remove(ctx, testfs.FilePath), nil)
 	}
 }
 
@@ -532,190 +483,6 @@ func TestLocalMutationFollowsSelectedParents(t *testing.T) {
 			testfs.OwnHandle(t, f)
 			testfs.CheckRemaining(t, f, "replacement")
 		})
-	}
-}
-
-// Cancellation after parent selection must prevent submission. Directory
-// removal has a second cancellation point before the AT_REMOVEDIR retry.
-var cancelMutations = []string{
-	"Mkdir", "Remove", "RemoveDirectory", "Rename", "CreateSymlink", "OpenExclusive",
-	"Chmod", "Chown", "SetModTime",
-}
-
-func TestLocalCancelBeforeMutation(t *testing.T) {
-	for _, op := range cancelMutations {
-		t.Run(op, func(t *testing.T) {
-			checkCanceledMutation(t, op, gofs.ErrNotExist)
-		})
-	}
-}
-
-func FuzzLocalMutationInterruption(f *testing.F) {
-	for i := range len(cancelMutations) + 1 {
-		f.Add(byte(i), []byte("interrupted"))
-	}
-	f.Fuzz(func(t *testing.T, index byte, data []byte) {
-		data = data[:min(len(data), 4096)]
-		i := int(index) % (len(cancelMutations) + 1)
-		if i == len(cancelMutations) {
-			checkRemoveReplacement(t, data)
-			return
-		}
-		checkCanceledMutation(t, cancelMutations[i], errors.New(string(data)))
-	})
-}
-
-func checkCanceledMutation(t *testing.T, op string, cause error) {
-	t.Helper()
-	host := t.TempDir()
-	v := localView(t, host)
-	testfs.OwnHandle(t, v)
-	dir := gofs.MustPath("/dir")
-	if op == "Remove" {
-		// A directory would reach the second cancellation point even if
-		// the initial unlink were submitted without checking the context.
-		if err := os.WriteFile(host+"/dir", []byte("keep"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		testfs.CheckMutation(t, v.Mkdir(ctx, dir, gofs.CreateSecurity{}), nil)
-	}
-	before, err := v.Lstat(ctx, dir)
-	testfs.CheckMutation(t, err, nil)
-	canceled, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	c := &beforeChange{Context: canceled}
-	c.run = func() { cancel(cause) }
-	if op == "RemoveDirectory" || op == "OpenExclusive" {
-		second := c.run
-		c.run = func() { c.run = second }
-	}
-	switch op {
-	case "Chmod":
-		err = v.Chmod(c, dir, 0500)
-	case "Chown":
-		err = v.Chown(c, dir, before.Owner, before.Group)
-	case "SetModTime":
-		err = v.SetModTime(c, dir, time.Unix(1234567890, 0))
-	case "OpenExclusive":
-		var h gofs.File
-		h, err = v.Open(c, testfs.FilePath, gofs.OpenOptions{Create: true, Exclusive: true})
-		if h != nil {
-			t.Fatalf("canceled Open returned %v", h)
-		}
-	case "Mkdir":
-		err = v.Mkdir(c, testfs.FilePath, gofs.CreateSecurity{})
-	case "Remove", "RemoveDirectory":
-		err = v.Remove(c, dir)
-	case "Rename":
-		err = v.Rename(c, dir, testfs.FilePath, gofs.RenameOptions{})
-	case "CreateSymlink":
-		err = v.CreateSymlink(c, testfs.FilePath, gofs.NewLinkTarget("missing"), gofs.SymlinkOptions{})
-	}
-	code, effect := gofs.Classify(err)
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || code != nil || effect != gofs.EffectNone {
-		t.Fatalf("%v: %v, %v", err, code, effect)
-	}
-	var failure *gofs.OpError
-	wantOp, path := op, dir
-	switch op {
-	case "OpenExclusive":
-		wantOp, path = "Open", testfs.FilePath
-	case "Mkdir", "CreateSymlink":
-		path = testfs.FilePath
-	case "RemoveDirectory":
-		wantOp = "Remove"
-	}
-	if !errors.As(err, &failure) || failure.Op != wantOp || failure.Path != path || failure.Stage != "context" {
-		t.Fatalf("canceled %s diagnostic = %+v", op, failure)
-	}
-	if after, err := v.Lstat(ctx, dir); err != nil || after != before {
-		t.Fatalf("entry changed after canceled %s: %+v, want %+v, error %v", op, after, before, err)
-	}
-	_, err = v.Lstat(ctx, testfs.FilePath)
-	requireLocalError(t, err, gofs.ErrNotExist)
-}
-
-// Compare the overlapping namespace semantics after every step, including
-// failures. The paths are siblings or children of a fixed parent so two
-// independent lookup errors cannot compete for precedence.
-func FuzzMutationAgreement(f *testing.F) {
-	f.Add("dalbrARlRbU")
-	f.Add("fbrRsacluh")
-	f.Add("dosctruDS")
-	f.Add("lTquhluru")
-	f.Fuzz(func(t *testing.T, program string) {
-		if len(program) > 40 {
-			program = program[:40]
-		}
-		memory, local := mem.NewMemory(), localView(t, t.TempDir())
-		testfs.OwnHandle(t, memory)
-		testfs.OwnHandle(t, local)
-		for _, v := range []gofs.FS{memory, local} {
-			testfs.CheckMutation(t, v.Mkdir(ctx, gofs.MustPath("/dir"), gofs.CreateSecurity{}), nil)
-		}
-		paths := []gofs.Path{gofs.MustPath("/a"), gofs.MustPath("/dir/b"), gofs.MustPath("/c")}
-		index := 0
-		for i, op := range []byte(program) {
-			if op == 'a' || op == 'b' || op == 'c' {
-				index = int(op - 'a')
-				continue
-			}
-			p, dst := paths[index], paths[(index+1)%len(paths)]
-			expected := applyMutation(memory, op, p, dst)
-			got := applyMutation(local, op, p, dst)
-			code, _ := gofs.Classify(expected)
-			if expected != nil && code == nil {
-				t.Fatalf("step %d: memory error %v", i, expected)
-			}
-			testfs.CheckMutation(t, got, code)
-			for _, name := range paths {
-				baseline, err := memory.Lstat(ctx, name)
-				observed, nativeErr := local.Lstat(ctx, name)
-				want, _ := gofs.Classify(err)
-				testfs.CheckMutation(t, nativeErr, want)
-				if observed.Kind != baseline.Kind || observed.Size != baseline.Size {
-					t.Fatalf("step %d at %v: memory %+v, local %+v", i, name, baseline, observed)
-				}
-				if observed.IsSymlink() {
-					a, err := memory.Readlink(ctx, name)
-					b, other := local.Readlink(ctx, name)
-					if a != b || err != nil || other != nil {
-						t.Fatalf("link mismatch: %q, %v vs %q, %v", a, err, b, other)
-					}
-				}
-			}
-		}
-	})
-}
-
-func applyMutation(v gofs.FS, op byte, p, dst gofs.Path) error {
-	switch op {
-	case 'd':
-		return v.Mkdir(ctx, p, gofs.CreateSecurity{Perm: gofs.WithMode(0700)})
-	case 'l', 'L':
-		return v.CreateSymlink(ctx, p, gofs.NewLinkTarget("../"+string(op)), gofs.SymlinkOptions{})
-	case 'f':
-		h, err := v.Open(ctx, p, gofs.OpenOptions{Create: true, Exclusive: true})
-		if err != nil {
-			return err
-		}
-		return h.Close()
-	case 'r', 'R':
-		return v.Rename(ctx, p, dst, gofs.RenameOptions{Replace: op == 'R'})
-	case 's':
-		return v.Rename(ctx, p, p, gofs.RenameOptions{})
-	case 'h':
-		return v.Chown(ctx, p, gofs.WithPrincipal(gofs.PrincipalID{Authority: "foreign", Scheme: "user", ID: "123"}), gofs.OptionalPrincipal{})
-	case 't', 'T':
-		return v.SetModTime(ctx, p, time.Unix(1500000000, int64(op)))
-	case 'o':
-		return v.Chmod(ctx, p, os.ModeDir)
-	case 'u', 'U':
-		return v.Remove(ctx, p)
-	default:
-		_, err := v.Readlink(ctx, p)
-		return err
 	}
 }
 

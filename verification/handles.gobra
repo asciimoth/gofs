@@ -1,0 +1,32 @@
+package gofs
+
+import "context"
+
+// Permissions and call boundaries shared by memory and native handles.
+pred buffer(p []byte) {
+    forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
+}
+
+ensures !isNil ==> ctx != nil
+func NilContext(ctx context.Context) (isNil bool)
+
+// Keep each record folded while slicing. The cursor transfers whole entries
+// and does not need permission to inspect their individual metadata fields.
+pred ownedEntry(e *Entry) { acc(e) }
+
+requires ownedEntry(e)
+decreases
+pure func entryValue(e *Entry) Entry {
+    return unfolding ownedEntry(e) in *e
+}
+
+pred entryBuffer(entries []Entry) {
+    forall i int :: { &entries[i] } 0 <= i && i < len(entries) ==> ownedEntry(&entries[i])
+}
+
+func DoneReady(done context.Signal) bool
+
+ghost
+ensures len(s) <= maxPathLen
+decreases
+func goStringLength(s string)

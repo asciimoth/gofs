@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && (!darwin || ios) && !windows
 
 package native_test
 

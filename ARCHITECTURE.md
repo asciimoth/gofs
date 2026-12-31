@@ -2,14 +2,14 @@
 
 `gofs` defines a filesystem as a view rooted at a directory. The same
 [core interfaces](core.go) serve an in-memory tree and native directories
-on Linux and Windows. A view binds to a directory object. Renaming it or
+on Linux, macOS and Windows. A view binds to a directory object. Renaming it or
 reusing its old name leaves the view attached to the original object.
 
 | Package | Responsibilities and entry points |
 | --- | --- |
 | [`gofs`](core.go) | Values, policies, errors, `FS`, `File`, `Dir` and [`RunConformance`](conformance.go) |
 | [`mem`](mem/memory_tree.go) | `NewMemory` creates an independent, empty, volatile tree |
-| [`native`](native/) | `OpenLocal` binds a host directory. Linux also accepts an open directory via `OpenLocalFromFile` |
+| [`native`](native/) | `OpenLocal` binds a host directory. Linux and macOS also accept an open directory via `OpenLocalFromFile` |
 | [`internal/*`](internal/) | Shared allocation, diagnostics, snapshot cursors and test helpers |
 
 The backends implement the public interfaces independently. See the
@@ -50,8 +50,8 @@ acquisition context leaves acquired handles usable. Serialize calls on each
 file or cursor and check every close error.
 
 - [`Open`](open_options.go) defaults to reading, even with `Create`. With
-  `Write`, request `Read` explicitly for both directions. All three backends
-  open only regular files as streams. Each open starts at zero with one
+  `Write`, request `Read` explicitly for both directions. The built-in
+  backends open only regular files as streams. Each open starts at zero with one
   cursor for reads and writes. `Append` places each nonempty write at the
   current end and advances the cursor past it. Open-time `Truncate` runs
   once, even with `Append`.
@@ -64,8 +64,8 @@ file or cursor and check every close error.
 - `ReadDir(ctx, n)` with positive `n` returns a nonempty batch or an error,
   with exact `io.EOF` at exhaustion. For `n <= 0` it returns all remaining
   entries, a non-nil empty slice at exhaustion, or the completed prefix with
-  an error. Callers own returned entries. All three backends resume after
-  cancellation with a fresh context. Terminal failures repeat until close.
+  an error. Callers own returned entries. Resume after cancellation with
+  a fresh context. Terminal failures repeat until close.
 - Creation needs an existing parent. Exclusive creation reserves a vacant
   name atomically. Security applies at insertion and the creating handle
   keeps its requested access. `Remove` refuses nonempty directories.
@@ -128,7 +128,6 @@ a leading `~` component and environment variables once before cleaning.
 [User directory helpers](native/host_dirs.go) use Windows Known Folders,
 macOS home-relative conventions or XDG settings. XDG lookup can follow
 host symlinks outside the view and limits `user-dirs.dirs` to 1 MiB.
-These helpers work on macOS while `OpenLocal` returns `ErrNotSupported`.
 
 ### Native confinement
 
@@ -141,18 +140,37 @@ can carry a selected parent or source outside the view during a call.
 Mounts and hard links can expose objects elsewhere on the host. The
 [confinement guarantees][scope] depend on the kernel and filesystem.
 
+### Unix constructors and handles
+
+On Linux and macOS the [constructors](native/local_constructor_unix.go)
+accept canonical absolute paths without symlinks. One trailing slash is
+allowed. An empty root selects `/`. `OpenLocalFromFile` borrows a searchable
+directory under `SyscallConn.Control` and binds an independent descriptor.
+The caller keeps the file and its position. Closing the temporary duplicate
+can release process-owned POSIX locks on that directory. Other platforms
+return `ErrNotSupported` for non-nil files. Nil always gives `ErrInvalidOptions`.
+
+Each call retains a close-on-exec root reference under the [view
+lock](native/local_view_unix.go). The backends share [cursor
+batching](native/local_handles_unix.go), [stream access and
+truncation](native/local_stream_unix.go), metadata conversion and mutation
+cleanup. [Truncation errors](native/local_length_unix.go) have the same
+effect classification during `Open` and `File.Truncate`. If closing a
+rejected stream also fails, the diagnostic retains both causes and
+drops the portable code.
+
+The [Unix adapters](native/local_sys_unix.go) share access and append
+flags for new and existing files. Each platform adds its own lookup flags.
+The [stream tests](native/local_stream_unix_test.go) read the descriptor
+flags directly to check access, append, blocking and close-on-exec.
+Both backends cache a successful boot ID lookup and retry after a failed
+lookup. Linux still checks the calling thread's user namespace when
+reporting principals or applying ownership changes.
+
 ### Linux core
 
-[Linux constructors](native/local_constructor_linux.go) require Linux 5.6+
-with scoped `openat2`. `OpenLocal` accepts a canonical absolute path without
-symlinks and allows one trailing slash. An empty root selects `/`.
-`OpenLocalFromFile` borrows a searchable directory, including `O_PATH`,
-under `SyscallConn.Control` and binds an independent descriptor. The caller
-keeps the file and its position. Closing the temporary duplicate can release
-process-owned POSIX locks on that directory. Other platforms return
-`ErrNotSupported` for non-nil files. Nil always gives `ErrInvalidOptions`.
-
-Each call retains a close-on-exec root reference under the view lock.
+Linux requires version 5.6+ with scoped `openat2` and accepts an `O_PATH`
+directory for `OpenLocalFromFile`.
 [Scoped lookup](native/local_sys_linux.go) uses `RESOLVE_BENEATH` and
 `RESOLVE_NO_SYMLINKS`. Metadata uses `statx` with legacy fallbacks. Unreliable
 timestamps remain unknown on 32-bit legacy ABIs. Numeric principals depend
@@ -193,11 +211,68 @@ object. `CreateSymlink` supports only default creation security.
 The adapter relies on each mount to honor literal lookup, handle lifetime,
 independent offsets, atomic vacancy checks, permissions at insertion and
 atomic `O_APPEND` placement. Explicit owner or group assignment at creation
-is unsupported. [`File.Size`](native/local_length_linux.go) refuses known
+is unsupported. [`File.Size`](native/local_length_unix.go) refuses known
 pseudo-filesystems such as procfs and sysfs. Other mounts must supply an
 authoritative length. `Coherent` needs live visibility across handles.
 OverlayFS copy-up can leave earlier readers attached to a lower file.
 The adapter does not probe these guarantees or promise durability.
+
+### macOS core
+
+The [Darwin walk](native/local_view_darwin.go) starts at `/` or a retained
+directory. It passes one UTF-8 basename at a time to `openat`, requiring
+`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. Search anchors use `O_SEARCH`.
+If the kernel rejects that mode with `EINVAL`, binding also requires read
+permission. The walk checks cancellation between components after releasing
+the previous directory. Every cursor opens a fresh readable directory.
+A file followed by `/..namedfork/rsrc` fails at the file, while an actual
+directory named `..namedfork` works normally.
+If a directory open returns `ENOTDIR`, a literal stat distinguishes a link
+from another non-directory. A conflicting or failed stat leaves the
+portable code unset and preserves the native errors.
+
+A move can carry **the rest of a lookup** outside the original tree.
+[Mutations](native/local_mutation_darwin.go) keep the chosen parent, or both
+parents for rename. A new call starts again from the receiving view.
+[Metadata](native/local_metadata_darwin.go) uses the bound root or a literal
+child. Principals use the boot session UUID and decimal UID or GID.
+The [syscall adapters](native/local_sys_darwin.go) check volume capabilities
+on the selected descriptors before submitting changes. A failed check has
+`EffectNone`, even if the provider returns an I/O error. `SetModTime` requests
+only the modification time, preserving concurrent updates to the access time.
+
+[Open](native/local_open_darwin.go) admits regular files only. It checks
+the literal entry, opens it nonblocking without truncating, rechecks the
+descriptor and clears nonblocking mode before any truncation or stream I/O.
+A racing replacement can select another regular file or briefly open a
+special file. Only confirmed absence permits exclusive insertion. A collision
+can restart a nonexclusive open. A release failure stops retries and retains
+the effect of any completed change.
+
+#### macOS storage assumptions
+
+- Use local storage with authoritative regular file sizes, atomic append
+  and live visibility across independent opens. Append and coherent opens
+  require `MNT_LOCAL`. The flag alone cannot establish those guarantees.
+- Explicit permissions request POSIX mode bits subject to umask. Volumes
+  ignoring ownership cannot enforce them. Private creation (`OwnerOnly`)
+  and explicit creation principals are refused before insertion. Inherited
+  ACLs can grant additional access.
+- Distinct no-replace moves require valid and supported
+  `VOL_CAP_INT_RENAME_EXCL` on both sides and use `RENAME_EXCL`. An alias
+  or hard link occupies its slot. With replacement enabled, a confirmed
+  alias or hard link to the source keeps both names unchanged. A release
+  failure after this no-op reports `EffectNone`.
+- To detect a move into a subtree through an alias, the longer walk
+  records the device and inode of the selected directory at the shorter
+  path's depth. This uses at most one extra descriptor stat and never
+  resolves an ancestor again.
+- The [name policy](native/mac_policy.go) assumes ordinary Unicode
+  normalization and optional case folding. Within one directory it declines
+  native moves involving non-ASCII or case-equivalent spellings when it
+  cannot exclude aliasing. Directory listings preserve the returned UTF-8
+  bytes. An invalid name ends the scan with `ErrInvalidName` after any
+  completed entries.
 
 ### Windows core
 
@@ -209,7 +284,9 @@ the view immediately and the last active call releases its anchors.
 
 [Native opens](native/native_windows.go) use one validated component per
 handle with `FILE_OPEN_REPARSE_POINT`. [Codecs](native/win_codec.go) reject
-lossy UTF-16 conversion. Native case and alias rules apply. Symlinks and
+lossy UTF-16 conversion. The open adapter checks that the encoded name
+and terminating NUL fit the 16-bit NT byte count before calling the kernel.
+Native case and alias rules apply. Symlinks and
 junctions have `KindSymlink`. Other reparse points have `KindOther`.
 Only ordinary directories permit descent. [Stream opens][win-open] recheck
 the handle before truncation. `FILE_CREATE` enforces vacancy.
@@ -237,13 +314,13 @@ It checks validation, lifetime, literal traversal, open flags, offsets,
 directory batches, namespace changes, metadata, size, resize and observable
 state after refusal. The minimal backend exercises absent capabilities.
 [Application scenarios](conformance_scenarios.go) cover Git ref updates,
-database rollback and commit, mirroring and log rotation. Memory and Linux
-run all four. Windows omits log rotation because it requires coherence.
+database rollback and commit, mirroring and log rotation. Memory, Linux
+and macOS run all four. Windows omits log rotation because it requires coherence.
 
 ### Directory lifetime after removal
 
 The [shared test](native/directory_lifetime_test.go) reuses a removed
-directory's name. The old subview and cursors opened before and after
+directory's name. The old subview and any cursors opened before or after
 removal never see the replacement's marker. All failures below have
 `EffectNone`. On NTFS, `STATUS_DELETE_PENDING` has a nil portable code.
 Windows sharing rules can also prevent removal entirely.
@@ -252,6 +329,7 @@ Windows sharing rules can also prevent removal entirely.
 | --- | --- | --- | --- |
 | Memory | `ErrNotExist` | Empty | Succeeds in detached tree |
 | Linux | `ErrNotExist` | `ENOENT`, nil code | `ErrNotExist` |
+| macOS | `ErrNotExist` | [Native scan result](#macos-profiles-and-directory-races), reopening may give `ErrNotExist` | `ErrNotExist` |
 | NTFS with POSIX removal | Delete pending | Empty | Delete pending |
 
 ### Linux profiles and directory races
@@ -274,6 +352,36 @@ additional kernels, architectures and mount layouts.
   refused a substituted link. Conflicting lookup evidence retained native
   causes with a nil portable code.
 
+### macOS profiles and directory races
+
+[macOS CI](.github/workflows/ci.yml) records the toolchain, OS and test
+volume alongside the writable suite for both constructors. The [directory
+lifetime test](native/directory_lifetime_darwin_test.go) compares scans
+and reopening after deletion with native calls on a second directory on
+the same volume. A denied removal must leave the original view usable.
+
+The [shared Unix fuzz tests](native/local_namespace_unix_test.go) compare
+entry kinds, sizes, file bytes and link targets with memory after each
+mutation or refusal. They interrupt calls before submission and repeat
+conformance cases through a moved subview. The [constructor
+tests](native/local_from_file_unix_test.go) resume a partially read
+directory after the view finishes its own scan.
+A [rename test](native/local_race_unix_test.go) inserts a file or dangling
+link just before submission and checks that both names survive the collision.
+
+Darwin fuzz tests vary the depth of an aliased rename and the cancellation
+point during a create or overwrite. They also check the contents of a reused
+name after cleanup fails. CI reports ordinary test and fuzz seed coverage
+separately.
+
+The [exchange actor](native/local_race_darwin_test.go) swaps a directory
+or a link into the path from another process. The tests inspect both
+trees after reads, metadata changes and mutations, including moves during
+either rename operand's walk. A concurrent lookup can see either directory
+or reject a substituted link. After selection the operation stays with
+the chosen directory. Release qualification requires native results for
+each claimed volume and case policy.
+
 ### Windows profiles
 
 [Windows CI](.github/workflows/ci.yml) requires native NTFS and junction
@@ -292,17 +400,22 @@ that the conformance suite detects violations such as shared offsets,
 incorrect sizes and silent data corruption.
 
 Gobra with Silicon checks partial correctness and overflow on 32-bit and
-64-bit integers. The runner stages selected annotated sources in one
-package. Negative controls must fail at the expected line for the expected
-reason. The [models and proof clients](verification/) cover these areas.
+64-bit integers. The runner checks memory and native implementations in
+separate groups against the same public interfaces and [handle
+predicates](verification/handles.gobra). Negative controls must fail at
+the expected line for the expected reason.
+The [models and proof clients](verification/) cover these areas.
 
 - **Shared code** covers path grammar, translation, codecs, allocation
   bounds, policy validation, diagnostics and classification on stable
   error chains.
 - **Memory** covers lock and map access, lookup and creation, snapshot
   bounds, file contents, offsets, zero-filled growth and refused resizes.
-- **Linux** covers root binding and retention, descriptor handoff, cleanup
-  errors, scoped operands, open retries, metadata and I/O bounds.
+- **Linux and macOS** cover root binding and retention, descriptor handoff,
+  cleanup errors, open retries, metadata and I/O bounds. The Darwin proofs
+  also check component bounds and UTF-8 validation, regular-file admission,
+  the effect of successful exclusive creation and truncation, the rename
+  ancestor depth counter and both required no-replace capability bits.
 - **Windows** covers constructor dispatch, drive and reparse policy,
   UTF-16 and record bounds, directory batches and file methods.
 
@@ -324,9 +437,8 @@ Termination and scheduler fairness remain outside the proof.
 
 ## Planned v1 interfaces
 
-The [roadmap][roadmap] is at milestone 7. The next backend is macOS, with
-bound directories, literal nested lookup and a Darwin actor for the shared
-move tests. Later milestones cover the following work.
+The next [roadmap][roadmap] milestone is 8, covering tar and ZIP.
+The remaining work includes these backends and extensions.
 
 - Read-only tar and ZIP images and an immutable WebDAV export. Each
   [remote deployment][remote] needs independent binding and failure tests.

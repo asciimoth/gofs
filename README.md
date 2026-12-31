@@ -3,7 +3,7 @@
 The last file system abstraction for Go.
 
 Use the same [`gofs.FS`](core.go) interface for an in-memory tree or local
-files on Linux and Windows. Each view has its own root. Virtual paths
+files on Linux, macOS and Windows. Each view has its own root. Virtual paths
 preserve filename bytes, and lookups never follow symlinks. Requires
 **Go 1.22 or newer**.
 
@@ -79,7 +79,7 @@ zero bytes and still yield data. Read through EOF.
 | `{Write: true, Create: true, Exclusive: true}` | Create a new file only |
 
 Exclusive creation returns `ErrExist` and leaves an occupied name untouched.
-All three backends open only regular files as streams. Each cursor starts
+The built-in backends open only regular files as streams. Each cursor starts
 at byte zero. [`Append` and `Truncate`](open_options.go) require `Write`.
 Together they empty the file once at open and place every write at the
 current end. Set `Coherent` on each handle to see completed writes and
@@ -126,12 +126,19 @@ Keep the original error for classification and use
   directory in raw byte order, regardless of batch size.
 - **[Linux](ARCHITECTURE.md#linux-core)** requires Linux 5.6+ with scoped
   `openat2`. Pass a canonical absolute path without symlinks or bind an
-  [open directory](native/local_from_file_linux_test.go) with
+  [open directory](native/local_from_file_unix_test.go) with
   `native.OpenLocalFromFile`. You retain ownership of the original file.
   [Storage guarantees](ARCHITECTURE.md#linux-storage-assumptions) depend on
   the mount. If another process swaps in a device or FIFO, the
   [fallback open](ARCHITECTURE.md#opening-a-stream) can briefly open it
   and cause side effects.
+- **[macOS](ARCHITECTURE.md#macos-core)** accepts a canonical absolute
+  directory without symlinks. If a trusted path includes a symlink such as
+  `/var`, you can open the directory yourself and pass the handle to
+  `native.OpenLocalFromFile`. Use UTF-8 names. A move can carry the rest of
+  a lookup outside the view. A racing substitution can briefly open a
+  special file. See the [storage requirements](ARCHITECTURE.md#macos-storage-assumptions)
+  for restrictions on `OwnerOnly`, append and rename.
 - **[Windows](ARCHITECTURE.md#windows-core)** targets local NTFS. Pass a
   drive-qualified directory or use the read-only virtual root to list
   drives. Use UTF-8 names, slash separators and relative link targets.
@@ -151,15 +158,13 @@ and `native.ToHostPath` for the reverse conversion. Relative input starts
 at the working directory. Conversion cleans separators, `.` and `..`
 without checking existence. Use the result with
 `native.OpenLocal("", native.LocalOptions{})` or translate it into a subview.
-The full view starts at `/` on Linux and above the drives on Windows,
+The full view starts at `/` on Linux and macOS and above the drives on Windows,
 where `C:\work` maps to `/diskC/work`.
 
 Use `native.ExpandHostPath` only for trusted input. It expands a leading
 `~` component and environment variables once before cleaning. The
 [user directory helpers](native/host_dirs.go) locate folders without
 creating them. On Linux they may read host configuration outside the view.
-On macOS these [path helpers](ARCHITECTURE.md#host-paths) work, but
-`OpenLocal` returns `gofs.ErrNotSupported`.
 
 ## Testing a backend
 
@@ -207,8 +212,10 @@ development tools.
 | `just test` / `just test-min` | Test with the current Go version or Go 1.22 |
 | `just test -run Conformance` | Run the built-in backend suites |
 | `just fmt` / `just lint` / `just typos` | Format, lint and check spelling |
+| `just test-moves` | Stress directory exchanges on Linux or macOS |
 | `just coverage` | Report coverage by function |
 | `just coverage-linux` | Include syscall and mount tests (requires sudo) |
+| `just govulncheck` | Scan the host build and all native backends |
 | `just check` | Run hooks, race tests, fuzzing, Gobra and `govulncheck` |
 | `just check-nix` | Run checks with both Go versions in the Nix sandbox |
 

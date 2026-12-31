@@ -12,4 +12,6 @@ decreases
 func DecodeRuneInString(s string) (r rune, w int)
 
 const RuneError = 0xfffd
-func ValidString(s string) bool
+
+decreases
+pure func ValidString(s string) bool

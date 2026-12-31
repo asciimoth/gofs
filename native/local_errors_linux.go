@@ -9,50 +9,13 @@ import (
 	"github.com/asciimoth/gofs/internal/fssupport"
 )
 
-// linuxMutationEffect preserves uncertain writeback errors (including on
-// remote mounts). A definite access refusal applies only to the unwritten
-// suffix when earlier kernel writes in the same Go call already succeeded.
-//
-// @ requires err != nil && transferred >= 0
-func linuxMutationEffect(err error, transferred int) gofs.Effect {
-	switch fssupport.SingleCause[*gofs.OpError](err) {
-	case syscall.EACCES, syscall.EPERM, syscall.EROFS:
-		if transferred > 0 {
-			return gofs.EffectPartial
-		}
-		return gofs.EffectNone
-	}
-	return gofs.EffectUnknown
-}
-
-// linuxFailure assigns a portable code only for an established outcome.
-//
-// @ requires cause != nil
-// @ ensures failure != nil && acc(failure)
-func linuxFailure(op string, p gofs.Path, stage string, cause error, effect gofs.Effect) (failure *gofs.OpError) {
-	var code error
-	if effect == gofs.EffectNone || effect == gofs.EffectPartial {
-		// A native operation can be wrapped by os.PathError. Only map its
-		// single cause. A cleanup error joined to it changes the diagnosis.
-		leaf := fssupport.SingleCause[*gofs.OpError](cause)
-		if effect == gofs.EffectNone {
-			code, _ = gofs.Classify(leaf)
-		}
-		switch leaf {
-		case syscall.EACCES, syscall.EPERM, syscall.EROFS:
-			code = gofs.ErrPermission
-		}
-	}
-	return &gofs.OpError{Op: op, Path: p, Stage: stage, Code: code, Effect: effect, Err: cause}
-}
-
 // Scoped selection can establish a traversal failure. An occupied slot
 // requires a vacancy check, and a final directory requires a type check.
 //
 // @ requires cause != nil
 // @ ensures result != nil
 func linuxLookupFailure(op string, p gofs.Path, stage string, cause error) (result *gofs.OpError) {
-	failure := linuxFailure(op, p, stage, cause, gofs.EffectNone)
+	failure := localFailure(op, p, stage, cause, gofs.EffectNone)
 	switch cause {
 	case syscall.ENAMETOOLONG:
 		failure.Code = gofs.ErrNameTooLong

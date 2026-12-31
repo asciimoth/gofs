@@ -247,19 +247,17 @@ sed '/n = copy(p, remaining)/a\
 read_payload_line=$(line_of "$scratch/payload/memory_range.go" 'assert forall i int :: 0 <= i && i < n ==> p[i] == data[off+i]')
 write_payload_line=$(line_of "$scratch/payload/memory_range.go" 'dest[i] == p[i]')
 
-# A short memory read leaves the unfilled part of the destination alone.
-mkdir "$scratch/tail"
+# A short read leaves its unused tail alone. A write past EOF must clear
+# every byte exposed by reslicing. Mutate the two functions independently.
+mkdir "$scratch/gap"
 sed '/n = copy(p, remaining)/a\
     if n < len(p) { p[n] = 0 }
-' memory_range.go > "$scratch/tail/memory_range.go"
-tail_line=$(line_of "$scratch/tail/memory_range.go" 'p[n] = 0')
+s/gap\[i\] = 0/gap[i] = 1/
+' memory_range.go > "$scratch/gap/memory_range.go"
+tail_line=$(line_of "$scratch/gap/memory_range.go" 'p[n] = 0')
 tail_bound=$(line_of memory_range.go 'ensures unfolding buffer(p) in forall')
-
-# A write past EOF must clear every byte exposed by reslicing.
-mkdir "$scratch/gap"
-sed 's/gap\[i\] = 0/gap[i] = 1/' memory_range.go > "$scratch/gap/memory_range.go"
 gap_line=$(line_of "$scratch/gap/memory_range.go" 'gap[i] = 1')
-gap_bound=$(line_of memory_range.go 'j < cleared ==> gap[j] == 0')
+gap_bound=$(line_of "$scratch/gap/memory_range.go" 'j < cleared ==> gap[j] == 0')
 
 # Refusing an extension cannot reset a nonzero cursor left past EOF by truncation.
 sed '/^func (f \*memoryFile) writeAt(/,/^}/ { /if !ok {/a\
@@ -336,10 +334,19 @@ sed 's@return "\."@return "/"@' local_policy_linux.go > "$scratch/local_policy_l
 local_root_bound_line=$(line_of local_policy_linux.go '// @ ensures p.value ==')
 local_root_line=$(line_of local_policy_linux.go 'return "."')
 
+# Skipping UTF-8 validation or trusting an unqualified volume capability
+# must break the corresponding Darwin policy contract.
+sed 's/ || !utf8.ValidString(name)//
+     s/return valid.* && supported/return supported/' mac_policy.go > "$scratch/mac_policy.go"
+mac_name_line=$(line_of mac_policy.go 'func darwinName(')
+mac_name_bound=$(line_of mac_policy.go 'ensures (err == nil) == (0 < len(name)')
+mac_excl_line=$(line_of mac_policy.go 'func darwinCanExclude(')
+mac_excl_bound=$(line_of mac_policy.go 'ensures ok == (valid & darwinRenameExcl')
+
 # An accepted chunk can fill the entire entries slice. Writing one slot
 # beyond it must fail even when the caller supplies a large directory limit.
-sed 's/entries\[n\] = entry/entries[len(entries)] = entry/' local_handles_linux.go > "$scratch/local_handles_linux.go"
-local_index_line=$(line_of local_handles_linux.go 'entries[n] = entry')
+sed 's/entries\[n\] = entry/entries[len(entries)] = entry/' local_handles_unix.go > "$scratch/local_handles_unix.go"
+local_index_line=$(line_of local_handles_unix.go 'entries[n] = entry')
 
 # Interface equality can panic for two errors of the same uncomparable type.
 sed 's/return ComparableError(a) \&\& ComparableError(b) \&\& a == b/return a == b/' error_identity.go > "$scratch/error_identity.go"
@@ -361,10 +368,10 @@ join_line=$(line_of op_error.go 'assert diagnosticBytes(parts, len(parts))')
 
 # A callback can return a missing descriptor. A non-nil but uninitialized
 # wrapper must never replace the probe on the way to the view's root.
-sed 's/cause == nil \&\& fd == nil/false/
-     s/return probe, nil/return \&os.File{}, nil/' native_linux.go > "$scratch/native_linux.go"
-missing_fd_line=$(line_of native_linux.go 'if cause == nil && fd == nil')
-missing_fd_contract=$(line_of native_linux.go 'ensures (err == nil) == (result != nil)')
+sed 's/cause == nil \&\& fd == nil/false/' local_fd_unix.go > "$scratch/local_fd_unix.go"
+sed 's/return probe, nil/return \&os.File{}, nil/' native_linux.go > "$scratch/native_linux.go"
+missing_fd_line=$(line_of local_fd_unix.go 'if cause == nil && fd == nil')
+missing_fd_contract=$(line_of local_fd_unix.go 'ensures (err == nil) == (result != nil)')
 bind_line=$(line_of native_linux.go 'func bindLocalBase(')
 bind_bound=$(line_of native_linux.go 'ensures err == nil ==> os.Initialized(result)')
 
@@ -373,10 +380,10 @@ bind_bound=$(line_of native_linux.go 'ensures err == nil ==> os.Initialized(resu
 sed 's/dir == nil || \*dir == (os.File{})/dir == nil/
      /conn, err := dir.SyscallConn()/ { n; s/if err != nil {/if false {/; }
      s/if st.Mode\&unix.S_IFMT != unix.S_IFDIR {/if false {/' \
-    local_constructor_linux.go > "$scratch/local_constructor_linux.go"
-borrow_line=$(line_of local_constructor_linux.go 'checkedLocalFD(linuxBorrow(dir))')
-control_line=$(line_of local_constructor_linux.go 'controlLocalDir(conn)')
-kind_line=$(line_of local_constructor_linux.go 'assert st.Mode&unix.S_IFMT == unix.S_IFDIR')
+    local_constructor_unix.go > "$scratch/local_constructor_unix.go"
+borrow_line=$(line_of local_constructor_unix.go 'checkedLocalFD(localBorrow(dir))')
+control_line=$(line_of local_constructor_unix.go 'controlLocalDir(conn)')
+kind_line=$(line_of local_constructor_unix.go 'assert st.Mode&unix.S_IFMT == unix.S_IFDIR')
 
 sed 's/return nil, ErrNotSupported/return nil, ErrInvalidOptions/' \
     local_from_file_unsupported.go > "$scratch/local_from_file_unsupported.go"
@@ -389,9 +396,9 @@ sed 's/len(name) >= syscall.PathMax/len(name) > syscall.PathMax/' native_linux.g
 operand_line=$(line_of native_linux.go 'return rawLinuxOpenat2')
 
 # A failed Read must also supply a count the caller can safely slice with.
-sed '/^func (f \*localFile) Read(/,/^}/s/return 0, failure/return n, failure/' local_stream_linux.go > "$scratch/local_stream_linux.go"
-read_count_line=$(line_of local_stream_linux.go 'func (f *localFile) Read(')
-read_count_bound=$(line_of local_stream_linux.go '// @ ensures 0 <= n && n <= len(p)' exact)
+sed '/^func (f \*localFile) Read(/,/^}/s/return 0, failure/return n, failure/' local_stream_unix.go > "$scratch/local_stream_unix.go"
+read_count_line=$(line_of local_stream_unix.go 'func (f *localFile) Read(')
+read_count_bound=$(line_of local_stream_unix.go '// @ ensures 0 <= n && n <= len(p)' exact)
 
 # A failed exact rendering must reach the caller even for a valid Name.
 sed '/^func (n Name) Display(/,/^}/ { /if !ok {/ { n; s/return "", ErrInvalidName/return "", nil/; }; }' \
@@ -426,22 +433,22 @@ target_bound=$(line_of link_target_text.go 'ensures (err == nil) == (t != nil &&
 
 # Link text passed to the kernel cannot contain NUL. A negative native
 # readlink count cannot be used as a slice bound.
-sed 's/ && strings.IndexByte(raw, 0) < 0//' local_mutation_linux.go > "$scratch/local_mutation_linux.go"
-link_line=$(line_of local_mutation_linux.go 'return 0 < len(raw)')
-link_bound=$(line_of local_mutation_linux.go 'ensures ok == (0 < len(raw)')
-sed 's/n < 0 || n > size/n > size/' local_entry_linux.go > "$scratch/local_entry_linux.go"
-link_count_line=$(line_of local_entry_linux.go 'CopyText(buf[:n])')
+sed 's/ && strings.IndexByte(raw, 0) < 0//' local_mutation_unix.go > "$scratch/local_mutation_unix.go"
+link_line=$(line_of local_mutation_unix.go 'return 0 < len(raw)')
+link_bound=$(line_of local_mutation_unix.go 'ensures ok == (0 < len(raw)')
+sed 's/n < 0 || n > size/n > size/' local_readlink_unix.go > "$scratch/local_readlink_unix.go"
+link_count_line=$(line_of local_readlink_unix.go 'CopyText(buf[:n])')
 
 # A late descriptor close error must discard sampled metadata and pending handles.
-sed 's/return Info{}, linuxFailure("Lstat"/return info, linuxFailure("Lstat"/
-     s/\*result = nil$/*result = *result/' \
-    local_view_linux.go > "$scratch/local_view_linux.go"
-release_line=$(line_of local_view_linux.go 'func finishLocal(')
-release_bound=$(line_of local_view_linux.go 'ensures *err != nil && (old(*err)')
+sed 's/return Info{}, localFailure("Lstat"/return info, localFailure("Lstat"/' local_view_linux.go > "$scratch/local_view_linux.go"
+sed 's/\*result = nil$/*result = *result/' \
+    local_view_unix.go > "$scratch/local_view_unix.go"
+release_line=$(line_of local_view_unix.go 'func finishLocal(')
+release_bound=$(line_of local_view_unix.go 'ensures *err != nil && (old(*err)')
 mkdir "$scratch/release"
-sed 's/if closeErr != nil {/if false {/' local_view_linux.go > "$scratch/release/local_view_linux.go"
-close_bound=$(line_of local_view_linux.go 'assert closeErr == nil || *err != nil')
-stat_result_line=$(line_of "$scratch/local_view_linux.go" 'return info, linuxFailure("Lstat"')
+sed 's/if closeErr != nil {/if false {/' local_view_unix.go > "$scratch/release/local_view_unix.go"
+close_bound=$(line_of local_view_unix.go 'assert closeErr == nil || *err != nil')
+stat_result_line=$(line_of "$scratch/local_view_linux.go" 'return info, localFailure("Lstat"')
 stat_result_bound=$(line_of local_view_linux.go 'ensures err != nil ==> result == Info{}')
 
 # Metadata selection also needs one byte for the syscall's terminating NUL.
@@ -494,31 +501,25 @@ EOF
 }
 
 verify_sources() {
-    set -- "$@" --include verification/stubs -i memory_tree.go link_target.go file_length.go \
+    set -- "$@" --include verification/stubs -i verification/handles.gobra link_target.go file_length.go \
         open_options.go metadata.go security.go verification/security_types.gobra \
         grammar.go path_length.go verification/diagnostics.gobra \
         verification/components.gobra verification/client.gobra \
         quote.go context_error.go entries.go ownership.go
-    printf 'Checking source proofs (%s-bit)\n' "$width"
+    # Keep the independent backends out of one another's proof inputs.
+    # The combined syntax tree can exhaust Gobra's name resolution stack.
+    verify_memory "$@" memory_tree.go
+    verify_native "$@" path_join.go path_encoding.go path.go op_error.go error_identity.go core.go
+    printf 'PASS [%s-bit] Source proofs verified\n' "$width"
+}
+
+verify_memory() {
+    printf 'Checking memory and value proofs (%s-bit)\n' "$width"
     check_proofs "$@" verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
         path_join.go path_view.go path_encoding.go path.go op_error.go error_identity.go \
         path_text.go link_target_text.go verification/text.gobra \
-        core.go open_dir.go snapshot_dir.go memory_range.go memory_stream.go verification/memory.gobra \
-        local.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
-        native_linux.go local_constructor_linux.go local_view_linux.go local_length_linux.go \
-        local_mutation_linux.go local_entry_linux.go local_handles_linux.go \
-        local_policy_linux.go local_stream_linux.go verification/local.gobra
-    # The two constructors have the same exported name. Check the Windows
-    # bodies and the permission lemma against the same public contracts.
-    check_proofs "$@" local.go "$(go_bodies local_from_file_unsupported.go)" "$(go_bodies local_dir.go)" verification/local_dir.gobra \
-        "$(go_bodies win_bounds.go)" "$(go_bodies win_policy.go)" "$(go_bodies win_codec.go)" "$(go_bodies local_constructor_windows.go)" \
-        "verification/windows.gobra@$(line_of verification/windows.gobra 'func winSuffixes(')" \
-        "$(go_bodies local_stream_windows.go)" verification/windows_stream.gobra \
-        "$(go_bodies local_cursor_windows.go)" "$(go_bodies local_query_windows.go)" verification/windows_dir.gobra \
-        verification/memory_locks.gobra memory_mutation.go memory_length.go memory_namespace.go memory_snapshot.go memory_data.go \
-        path_join.go path_encoding.go path.go op_error.go error_identity.go core.go open_dir.go snapshot_dir.go memory_range.go memory_stream.go verification/memory.gobra
-    printf 'PASS [%s-bit] Source proofs verified\n' "$width"
-    printf 'Checking deliberately broken variants (%s-bit)\n' "$width"
+        core.go open_dir.go snapshot_dir.go memory_range.go memory_stream.go verification/memory.gobra
+    printf 'Checking memory, value and Windows negative controls (%s-bit)\n' "$width"
 
     # Group body-only changes by file. Each function still relies on the
     # original contracts of the other functions, even in a shared run.
@@ -587,7 +588,7 @@ EOF
     check_variants "$@" core.go open_dir.go verification/memory.gobra \
         "$scratch/link_target_text.go@$target_line" \
         "$scratch/leaf/path.go@$leaf_line" verification/text.gobra "$scratch/path_text.go@$text_write_line,$json_slice_line,$nil_name_line,$reset_line" \
-        "$scratch/gap/memory_range.go@$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
+        "$scratch/gap/memory_range.go@$tail_line,$gap_line" "$scratch/spelling/path_join.go@$spelling_line" \
         "$scratch/fields/op_error.go@$field_line" "$scratch/entry/snapshot_dir.go@$entry_line" <<EOF
 path_text.go:$text_write_line:Assignment might fail
 path_text.go:$json_slice_line:Precondition of call might not hold
@@ -595,6 +596,7 @@ path_text.go:$nil_name_line:Assignment might fail
 path_text.go:$reset_bound:Postcondition might not hold
 link_target_text.go:$target_bound:Postcondition might not hold
 path.go:$leaf_bound:Postcondition might not hold
+memory_range.go:$tail_bound:Postcondition might not hold
 memory_range.go:$gap_bound:Loop invariant might not be preserved
 path_join.go:$spelling_bound:Loop invariant might not be preserved
 op_error.go:$field_line:Assignment might fail
@@ -606,38 +608,68 @@ EOF
     check_variants "$@" memory_range.go "$scratch/core.go" "verification/memory.gobra@$payload_line" <<EOF
 memory.gobra:$payload_line:Assert might fail
 EOF
+}
 
-    set -- "$@" core.go verification/memory.gobra local.go local_open_linux.go \
-        local_length_linux.go verification/text.gobra verification/local.gobra
-    check_variants "$@" "$scratch/tail/memory_range.go@$tail_line" "$scratch/local_metadata_linux.go@$stat_line" \
-        "$scratch/local_constructor_linux.go@$borrow_line,$control_line,$kind_line" \
-        "$scratch/local_view_linux.go@$stat_result_line,$release_line" "$scratch/local_mutation_linux.go@$link_line" \
-        "$scratch/local_entry_linux.go@$link_count_line" \
-        "$scratch/local_errors_linux.go@$as_line" "$scratch/native_linux.go@$missing_fd_line,$bind_line" \
-        "$scratch/local_stream_linux.go@$read_count_line" "$scratch/local_policy_linux.go@$local_root_line" \
-        "$scratch/local_handles_linux.go@$local_index_line" <<EOF
-memory_range.go:$tail_bound:Postcondition might not hold
-local_constructor_linux.go:$borrow_line:Precondition of call linuxBorrow(dir)
-local_constructor_linux.go:$control_line:Precondition of call controlLocalDir(conn)
-local_constructor_linux.go:$kind_line:Assert might fail
+verify_native() {
+    printf 'Checking Linux source proofs (%s-bit)\n' "$width"
+    check_proofs "$@" verification/text.gobra \
+        local.go local_entry_unix.go local_errors_unix.go local_view_unix.go local_metadata_unix.go local_fd_unix.go \
+        local_readlink_unix.go local_stream_linux.go local_mutation_linux.go local_metadata_linux.go local_errors_linux.go local_open_linux.go \
+        native_linux.go local_constructor_unix.go local_view_linux.go local_length_unix.go \
+        local_mutation_unix.go local_entry_linux.go local_handles_unix.go \
+        local_policy_linux.go local_stream_unix.go verification/local.gobra verification/linux.gobra
+    # Darwin supplies separate selection, admission, metadata and mutation
+    # bodies. Recheck Unix callers against these platform contracts.
+    printf 'Checking Darwin source proofs (%s-bit)\n' "$width"
+    check_proofs "$@" local.go verification/local.gobra verification/darwin.gobra verification/text.gobra \
+        "$(go_bodies mac_policy.go)" "$(go_bodies local_view_darwin.go)" "$(go_bodies local_open_darwin.go)" \
+        "$(go_bodies local_mutation_darwin.go)" "$(go_bodies local_metadata_darwin.go)" \
+        "$(go_bodies local_constructor_unix.go)" "$(go_bodies local_view_unix.go)" "$(go_bodies local_entry_unix.go)" \
+        "$(go_bodies local_mutation_unix.go)" "$(go_bodies local_metadata_unix.go)" \
+        "$(go_bodies local_handles_unix.go)" "$(go_bodies local_length_unix.go)" \
+        local_fd_unix.go local_readlink_unix.go local_errors_unix.go local_stream_unix.go
+    # The Windows constructors have the same exported names. Check their
+    # bodies and the permission lemma against the same public contracts.
+    printf 'Checking Windows source proofs (%s-bit)\n' "$width"
+    check_proofs "$@" local.go "$(go_bodies local_from_file_unsupported.go)" "$(go_bodies local_dir.go)" verification/local_dir.gobra \
+        "$(go_bodies win_bounds.go)" "$(go_bodies win_policy.go)" "$(go_bodies win_codec.go)" "$(go_bodies local_constructor_windows.go)" \
+        "verification/windows.gobra@$(line_of verification/windows.gobra 'func winSuffixes(')" \
+        "$(go_bodies local_stream_windows.go)" verification/windows_stream.gobra \
+        "$(go_bodies local_cursor_windows.go)" "$(go_bodies local_query_windows.go)" verification/windows_dir.gobra
+    printf 'Checking Unix negative controls (%s-bit)\n' "$width"
+    set -- "$@" local.go local_entry_unix.go local_open_linux.go local_metadata_unix.go local_errors_unix.go \
+        local_stream_linux.go local_mutation_linux.go \
+        local_length_unix.go verification/text.gobra verification/local.gobra verification/linux.gobra
+    check_variants "$@" "$scratch/local_metadata_linux.go@$stat_line" \
+        "$scratch/local_constructor_unix.go@$borrow_line,$control_line,$kind_line" \
+        "$scratch/local_view_linux.go@$stat_result_line" "$scratch/local_view_unix.go@$release_line" "$scratch/local_mutation_unix.go@$link_line" \
+        "$scratch/local_readlink_unix.go@$link_count_line" local_entry_linux.go "$scratch/mac_policy.go@$mac_name_line,$mac_excl_line" \
+        "$scratch/local_errors_linux.go@$as_line" "$scratch/local_fd_unix.go@$missing_fd_line" "$scratch/native_linux.go@$bind_line" \
+        "$scratch/local_stream_unix.go@$read_count_line" "$scratch/local_policy_linux.go@$local_root_line" \
+        "$scratch/local_handles_unix.go@$local_index_line" <<EOF
+local_constructor_unix.go:$borrow_line:Precondition of call localBorrow(dir)
+local_constructor_unix.go:$control_line:Precondition of call controlLocalDir(conn)
+local_constructor_unix.go:$kind_line:Assert might fail
 local_view_linux.go:$stat_result_bound:Postcondition might not hold
-local_view_linux.go:$release_bound:Postcondition might not hold
-local_mutation_linux.go:$link_bound:Postcondition might not hold
-local_entry_linux.go:$link_count_line:Precondition of call might not hold
+local_view_unix.go:$release_bound:Postcondition might not hold
+local_mutation_unix.go:$link_bound:Postcondition might not hold
+mac_policy.go:$mac_name_bound:Postcondition might not hold
+mac_policy.go:$mac_excl_bound:Postcondition might not hold
+local_readlink_unix.go:$link_count_line:Precondition of call might not hold
 local_metadata_linux.go:$stat_line:Precondition of call localStat
 local_errors_linux.go:$as_line:Assignment might fail
-native_linux.go:$missing_fd_contract:Postcondition might not hold
+local_fd_unix.go:$missing_fd_contract:Postcondition might not hold
 native_linux.go:$bind_bound:Postcondition might not hold
-local_stream_linux.go:$read_count_bound:Postcondition might not hold
+local_stream_unix.go:$read_count_bound:Postcondition might not hold
 local_policy_linux.go:$local_root_bound_line:Postcondition might not hold
-local_handles_linux.go:$local_index_line:Assignment might fail.
+local_handles_unix.go:$local_index_line:Assignment might fail.
 EOF
-    check_variants "$@" memory_range.go local_errors_linux.go local_handles_linux.go \
-        local_constructor_linux.go "$scratch/release/local_view_linux.go@$release_line" local_mutation_linux.go local_entry_linux.go \
+    check_variants "$@" local_errors_linux.go local_handles_unix.go local_view_linux.go local_fd_unix.go local_readlink_unix.go \
+        local_constructor_unix.go "$scratch/release/local_view_unix.go@$release_line" local_mutation_unix.go local_entry_linux.go \
         "$scratch/size/local_metadata_linux.go@$size_line" \
-        local_policy_linux.go local_stream_linux.go "$scratch/operand/native_linux.go@$operand_line" <<EOF
+        local_policy_linux.go local_stream_unix.go "$scratch/operand/native_linux.go@$operand_line" <<EOF
 local_metadata_linux.go:$size_bound:Postcondition might not hold
-local_view_linux.go:$close_bound:Assert might fail
+local_view_unix.go:$close_bound:Assert might fail
 native_linux.go:$operand_line:Precondition of call rawLinuxOpenat2
 EOF
 }

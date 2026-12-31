@@ -47,11 +47,41 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
+      - name: Record macOS test environment
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers
+          xcrun --show-sdk-version
+          go version
+          go list -m golang.org/x/sys
+          id
+          volume=$(df -P "${TMPDIR:-/tmp}" | awk 'NR == 2 {print $1}')
+          diskutil info "$volume"
+          mount | grep -F "$volume on "
       - name: Test with race detection
-        # Show the Windows volume, conformance profile and capability skips.
+        # Keep native profiles, move outcomes and capability skips in the log.
         env:
           GOFS_REQUIRE_NTFS: ${{ runner.os == 'Windows' }}
-        run: go test -race -count=1 -v=${{ runner.os == 'Windows' }} ./...
+          GOFS_LONG_MOVES: ${{ runner.os == 'macOS' && matrix.go-version == 'stable' && '1' || '0' }}
+        run: go test -race -count=1 -v=${{ runner.os != 'Linux' }} ./...
+
+      - name: Measure macOS coverage and fuzz Darwin operations
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          go test -run '^Test' -coverprofile="$RUNNER_TEMP/native.out" ./native
+          go tool cover -func="$RUNNER_TEMP/native.out"
+          go test -run '^Fuzz' -coverprofile="$RUNNER_TEMP/fuzz-seeds.out" ./native
+          go tool cover -func="$RUNNER_TEMP/fuzz-seeds.out"
+          targets=$(go test -list '^Fuzz(Darwin|Local|OpenLocalFromFile|MutationAgreement|ReserveLocalEntries)' ./native | sed -n '/^Fuzz/p')
+          # FuzzDarwinPolicy also builds on other platforms. Require both Darwin test packages.
+          grep -Fxq FuzzOpenLocalFromFile <<< "$targets"
+          grep -Fxq FuzzDarwinNested <<< "$targets"
+          grep -Fxq FuzzDarwinPostEffectFailure <<< "$targets"
+          for target in $targets; do
+            echo "Fuzzing $target"
+            go test -run '^$' -fuzz "^${target}$" -fuzztime=5s ./native
+          done
 
       - name: Test OpenLocal on Linux mounts
         if: runner.os == 'Linux'

@@ -85,8 +85,8 @@ func openLocalByName(root *os.File, p gofs.Path, flags localStreamFlags, kernelC
 			if err := checkLocalKind(f, p, nil); err != nil {
 				return nil, rejectLocalStream(f, p, err)
 			}
-			if err := linuxSetBlocking(f); err != nil {
-				return nil, linuxFailure("Open", p, "restore blocking mode", joinLocalClose(err, f), gofs.EffectNone)
+			if err := localSetBlocking(f); err != nil {
+				return nil, localFailure("Open", p, "restore blocking mode", joinLocalClose(err, f), gofs.EffectNone)
 			}
 		}
 		return f, nil
@@ -101,7 +101,7 @@ func openLocalByName(root *os.File, p gofs.Path, flags localStreamFlags, kernelC
 	case linuxWrongType(), syscall.ENOENT, syscall.ENOTDIR, syscall.EISDIR, syscall.ELOOP, syscall.EXDEV, syscall.ENXIO:
 		// Confirm a path or type error through a literal selection.
 	default:
-		return nil, linuxFailure("Open", p, "open existing file", streamErr, gofs.EffectNone)
+		return nil, localFailure("Open", p, "open existing file", streamErr, gofs.EffectNone)
 	}
 	pin, err := openLocalFD(open, root, name, linuxLstatFlags, 0)
 	if err != nil {
@@ -115,7 +115,7 @@ func openLocalByName(root *os.File, p gofs.Path, flags localStreamFlags, kernelC
 			// Record the pre-mutation failure before releasing the pin.
 			return nil, linuxLookupFailure("Open", p, "lookup", err)
 		default:
-			return nil, linuxFailure("Open", p, "confirm lookup", errors.Join(streamErr, err), gofs.EffectNone)
+			return nil, localFailure("Open", p, "confirm lookup", errors.Join(streamErr, err), gofs.EffectNone)
 		}
 	}
 	return nil, rejectLocalStream(pin, p, checkLocalKind(pin, p, streamErr))
@@ -125,7 +125,7 @@ func openLocalByName(root *os.File, p gofs.Path, flags localStreamFlags, kernelC
 // @ ensures failure != nil
 func rejectLocalStream(f *os.File, p gofs.Path, err error) (failure error) {
 	if closeErr := f.Close(); closeErr != nil {
-		return linuxFailure("Open", p, "release", errors.Join(err, closeErr), gofs.EffectNone)
+		return localFailure("Open", p, "release", errors.Join(err, closeErr), gofs.EffectNone)
 	}
 	return err
 }
@@ -143,13 +143,13 @@ func checkLocalKind(f *os.File, p gofs.Path, streamErr error) (err error) {
 		if streamErr != nil {
 			err = errors.Join(streamErr, err)
 		}
-		return linuxFailure("Open", p, "stat selected file", err, gofs.EffectNone)
+		return localFailure("Open", p, "stat selected file", err, gofs.EffectNone)
 	}
 	mismatch := streamErr == linuxWrongType()
 	confirmed := (streamErr == syscall.EISDIR && info.IsDir()) || (streamErr == syscall.ELOOP && info.IsSymlink()) ||
 		(streamErr == syscall.ENXIO && info.Kind == gofs.KindOther)
 	if streamErr != nil && !mismatch && !confirmed {
-		return linuxFailure("Open", p, "open existing file", streamErr, gofs.EffectNone)
+		return localFailure("Open", p, "open existing file", streamErr, gofs.EffectNone)
 	}
 	var code error
 	switch {
@@ -177,7 +177,7 @@ func supportsLocalRegular(root *os.File, p gofs.Path, open localOpenFunc) (bool,
 	probe, err := openLocalFD(open, root, ".", linuxProbeFlags, 0)
 	if err == nil {
 		if err := probe.Close(); err != nil {
-			return false, linuxFailure("Open", p, "release type probe", err, gofs.EffectNone)
+			return false, localFailure("Open", p, "release type probe", err, gofs.EffectNone)
 		}
 		return false, nil
 	}
@@ -189,7 +189,7 @@ func supportsLocalRegular(root *os.File, p gofs.Path, open localOpenFunc) (bool,
 	case syscall.EAGAIN:
 		return false, err
 	default:
-		return false, linuxFailure("Open", p, "type probe", err, gofs.EffectNone)
+		return false, localFailure("Open", p, "type probe", err, gofs.EffectNone)
 	}
 }
 
@@ -212,14 +212,14 @@ func createLocal(ctx context.Context, root *os.File, p gofs.Path, o gofs.OpenOpt
 			return nil, linuxLookupFailure("Open", p, "parent", err)
 		}
 		if err := d.Close(); err != nil {
-			return nil, linuxFailure("Open", p, "release parent", err, gofs.EffectNone)
+			return nil, localFailure("Open", p, "release parent", err, gofs.EffectNone)
 		}
 	}
 	if o.Security.Owner.Set || o.Security.Group.Set {
 		if o.Exclusive {
 			f, err := openLocalFD(open, root, linuxRelative(p), linuxLstatFlags, 0)
 			if err == nil {
-				return nil, linuxFailure("Open", p, "occupied", joinLocalClose(gofs.ErrExist, f), gofs.EffectNone)
+				return nil, localFailure("Open", p, "occupied", joinLocalClose(gofs.ErrExist, f), gofs.EffectNone)
 			}
 			if err == syscall.EAGAIN {
 				return nil, err
@@ -228,12 +228,12 @@ func createLocal(ctx context.Context, root *os.File, p gofs.Path, o gofs.OpenOpt
 				return nil, linuxLookupFailure("Open", p, "lookup", err)
 			}
 		}
-		return nil, linuxFailure("Open", p, "creation policy", gofs.ErrNotSupported, gofs.EffectNone)
+		return nil, localFailure("Open", p, "creation policy", gofs.ErrNotSupported, gofs.EffectNone)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, backend.ContextError(ctx, "Open", p, err)
 	}
-	f, err := openLocalFD(open, root, linuxRelative(p), flags.create, uint32(linuxCreateMode(o.Security)))
+	f, err := openLocalFD(open, root, linuxRelative(p), flags.create, uint32(localCreateMode(o.Security)))
 	if err == nil {
 		return f, nil
 	}
@@ -250,6 +250,6 @@ func createLocal(ctx context.Context, root *os.File, p gofs.Path, o gofs.OpenOpt
 	case syscall.EACCES, syscall.EPERM, syscall.EROFS:
 		return nil, &gofs.OpError{Op: "Open", Path: p, Stage: "insert", Code: gofs.ErrPermission, Effect: gofs.EffectUnknown, Err: err}
 	default:
-		return nil, linuxFailure("Open", p, "insert", err, gofs.EffectUnknown)
+		return nil, localFailure("Open", p, "insert", err, gofs.EffectUnknown)
 	}
 }

@@ -4,10 +4,6 @@ import "context"
 import "io"
 import "sync"
 
-pred buffer(p []byte) {
-    forall i int :: { &p[i] } 0 <= i && i < len(p) ==> acc(&p[i])
-}
-
 pred region(mu *sync.RWMutex)
 pred registered(v *memoryFS, mu *sync.RWMutex)
 pred (v *memoryFS) viewState() {
@@ -184,22 +180,6 @@ func viewClient(v FS, ctx context.Context, p Path, target LinkTarget) {
     assert err != nil
 }
 
-ensures !isNil ==> ctx != nil
-func NilContext(ctx context.Context) (isNil bool)
-
-// Keep each record folded while slicing. The cursor transfers whole entries
-// and does not need permission to inspect their individual metadata fields.
-pred ownedEntry(e *Entry) { acc(e) }
-
-requires ownedEntry(e)
-decreases
-pure func entryValue(e *Entry) Entry {
-    return unfolding ownedEntry(e) in *e
-}
-
-pred entryBuffer(entries []Entry) {
-    forall i int :: { &entries[i] } 0 <= i && i < len(entries) ==> ownedEntry(&entries[i])
-}
 pred (d *SnapshotDir) dirState(closed bool) {
     acc(d) && entryBuffer(d.entries) && len(d.entries) <= maxMemoryLen &&
         closed == d.closed && (d.eof ==> len(d.entries) == 0) && (closed ==> len(d.entries) == 0 && !d.eof) &&
@@ -271,13 +251,6 @@ ensures !ok ==> len(grown) == len(data)
 ensures !ok ==> forall i int :: { &grown[i] } 0 <= i && i < len(data) ==> &grown[i] == &data[i]
 ensures !ok ==> forall i int :: 0 <= i && i < len(grown) ==> grown[i] == old(data[i])
 func appendMemory(data, p []byte, start int, ghost q perm) (grown []byte, ok bool)
-
-func DoneReady(done context.Signal) bool
-
-ghost
-ensures len(s) <= maxPathLen
-decreases
-func goStringLength(s string)
 
 type memorySignal = context.Signal
 

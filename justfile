@@ -25,8 +25,9 @@ test-race:
 
 # Exercise longer directory exchanges with a hard process deadline.
 [linux]
+[macos]
 test-moves:
-    GOFS_LONG_MOVES=1 go test -race -count=1 -timeout=2m -v -run '^TestLocalMoves$' ./native
+    GOFS_LONG_MOVES=1 go test -race -count=1 -timeout=2m -v -run '^Test(LocalMoves|Darwin(MidWalkMove|RenameMovedParents|RemoveReselectsLink))$' ./native
 
 # Fuzz every target for 5 seconds by default.
 fuzz $fuzz_time="5s":
@@ -55,11 +56,20 @@ mutate path *args:
     go test -count=1 ./...
     gomu run --incremental=false --output=text --timeout=15 "$@" -- -count=1 -failfast -timeout=20s
 
-# Scan all packages for known Go vulnerabilities.
+# Scan the host build and each native backend for known Go vulnerabilities.
 govulncheck:
+    #!/bin/sh -eu
+    host=$(go env GOOS)
+    echo "Scanning $host/$(go env GOARCH)"
     govulncheck ./...
+    for target in linux darwin windows; do
+        if [ "$target" != "$host" ]; then
+            echo "Scanning $target/amd64"
+            CGO_ENABLED=0 GOOS="$target" GOARCH=amd64 govulncheck ./...
+        fi
+    done
 
-# Verify value, memory, Linux and Windows contracts and reject the negative controls.
+# Verify value, memory, Linux, macOS and Windows contracts and reject the negative controls.
 verify:
     sh verification/check.sh
 

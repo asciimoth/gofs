@@ -56,3 +56,6 @@ func ReplaceAll(s, from, to string) (result string)
 requires acc(b) && b.remaining == 0 && len(b.text) <= 2147483647 - 4
 ensures acc(b) && b.remaining == 0 && len(b.text) <= old(len(b.text)) + 4
 func (b *Builder) WriteRune(r rune) (int, error)
+func EqualFold(a, b string) bool
+
+func Count(s, sep string) int

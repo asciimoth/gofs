@@ -1,8 +1,10 @@
+//go:build linux || (darwin && !ios)
+
 package native
 
 import (
 	"context"
-	"syscall"
+	"errors"
 
 	"github.com/asciimoth/gofs"
 	"github.com/asciimoth/gofs/internal/backend"
@@ -22,12 +24,12 @@ func (f *localFile) Size(ctx context.Context /*@ , ghost read bool, ghost write 
 	if err := backend.CheckFile(ctx, "Size", p, fd != nil, true); err != nil {
 		return 0, err
 	}
-	if err := linuxSizeSupport(fd); err != nil {
-		return 0, linuxFailure("Size", p, "filesystem", err, gofs.EffectNone)
+	if err := localSizeSupport(fd); err != nil {
+		return 0, localFailure("Size", p, "filesystem", err, gofs.EffectNone)
 	}
 	info, err := statLocalOnThread(fd, "", &localIDs{})
 	if err != nil {
-		return 0, linuxFailure("Size", p, "stat", err, gofs.EffectNone)
+		return 0, localFailure("Size", p, "stat", err, gofs.EffectNone)
 	}
 	if !info.SizeKnown || info.Size < 0 {
 		return 0, gofs.ErrNotSupported
@@ -51,20 +53,27 @@ func (f *localFile) Truncate(ctx context.Context, size int64 /*@ , ghost read bo
 		return err
 	}
 	if err := fd.Truncate(size); err != nil {
-		return truncateFailure(p, err)
+		return truncateFailure("Truncate", p, err, nil)
 	}
 	return nil
 }
 
-// os.File wraps a syscall failure. Only a definite refusal makes a fallback
-// safe. In particular, EINVAL can also mean an unsupported length.
+// Open and Truncate use the same descriptor operation. Classify its effect
+// before adding any separate failure closing a rejected Open handle.
+// EINVAL can also mean an invalid length, so it cannot authorize fallback.
 //
 // @ requires cause != nil
 // @ ensures err != nil
-func truncateFailure(p gofs.Path, cause error) (err error) {
-	switch fssupport.SingleCause[*gofs.OpError](cause) {
-	case syscall.ENOSYS, syscall.EOPNOTSUPP:
-		return &gofs.OpError{Op: "Truncate", Path: p, Stage: "truncate", Code: gofs.ErrNotSupported, Effect: gofs.EffectNone, Err: cause}
+func truncateFailure(op string, p gofs.Path, cause, closeErr error) (err error) {
+	effect := localMutationEffect(cause, 0)
+	if localUnsupported(fssupport.SingleCause[*gofs.OpError](cause)) {
+		effect = gofs.EffectNone
+		if closeErr == nil {
+			return &gofs.OpError{Op: op, Path: p, Stage: "truncate", Code: gofs.ErrNotSupported, Effect: effect, Err: cause}
+		}
 	}
-	return linuxFailure("Truncate", p, "truncate", cause, linuxMutationEffect(cause, 0))
+	if closeErr != nil {
+		cause = errors.Join(cause, closeErr)
+	}
+	return localFailure(op, p, "truncate", cause, effect)
 }

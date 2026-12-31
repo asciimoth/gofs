@@ -457,7 +457,7 @@ snapshot.
 
 Cancellation before progress returns the context error and any custom cause
 without advancing. Preserve pending names/pages for resumption with a fresh
-context and any limit (memory and Linux). Document unrecoverable positions
+context and any limit. Document unrecoverable positions
 such as lost replies. Latch those and backend failures until close. Never skip
 or restart by path. EOF and latched errors precede fresh cancellation. After
 close valid calls give `ErrClosed`.
@@ -480,7 +480,7 @@ deletion. [Directory precedents](#directory-api-precedents)
 - `RegularOnly`, `Truncate` and `Coherent` require the selected object to be
   regular. Prior `Lstat` cannot prove this. Special files give
   `ErrNotSupported` under these flags. Other opens may offer special streams
-  (memory and Linux decline). A [native race](#native-regular-file-opens) may
+  (the built-in backends decline). A [native race](#native-regular-file-opens) may
   briefly acquire a substituted special file. Never return it or read, write
   or truncate through it.
 - `Coherent` requires [live visibility](#cross-handle-visibility) throughout
@@ -1378,15 +1378,17 @@ Coordinate with close against descriptor reuse. Check kind and the same scoped
 facilities as `OpenLocal`. Acquire an independent inheritance-protected
 reference and fresh enumeration positions.
 
-Nil (also Linux zero `os.File`) gives `ErrInvalidOptions`. Supporting
-platforms return `ErrClosed` or `ErrNotDir` as applicable, unsupported modes
-`ErrNotSupported`. Release references on failure, preserving cleanup errors
-with nil view and `EffectNone`.
+Nil gives `ErrInvalidOptions`, as does a zero `os.File` on Linux and macOS.
+A supported backend returns `ErrClosed` for a closed file and `ErrNotDir` for
+a non-directory. Unsupported modes give `ErrNotSupported`. Release references
+on failure, preserving cleanup errors with a nil view and `EffectNone`.
 
-Linux duplicates close-on-exec while live and probes scoped `.`. Test ordinary
-and `O_PATH` directories, regular and literal link descriptors, close races,
-both close orders, independent cursors and original markers across moves and
-name reuse before and after binding on each claiming platform.
+Linux and macOS duplicate the live descriptor with close-on-exec and open
+`.` relative to the duplicate. Linux uses scoped lookup and also supports
+`O_PATH` directories. Test ordinary directories, regular and literal link
+descriptors, close races, both close orders, independent cursors and original
+markers across moves and name reuse before and after binding. Include
+`O_PATH` where supported.
 
 ### Native regular-file opens
 

@@ -3,6 +3,7 @@ package native
 import (
 	"errors"
 	"io"
+	"math"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -24,8 +25,23 @@ type winRequest struct {
 	security                            *windows.SECURITY_DESCRIPTOR
 }
 
+// Count the encoded bytes before narrowing. MaximumLength includes the
+// terminating NUL. The x/sys version used with Go 1.22 can silently
+// truncate oversized names in NewNTUnicodeString (GO-2026-5024).
+func winObjectName(name string) (*windows.NTUnicodeString, error) {
+	wide, err := windows.UTF16FromString(name)
+	if err != nil {
+		return nil, err
+	}
+	if len(wide) > math.MaxUint16/2 {
+		return nil, windows.STATUS_NAME_TOO_LONG
+	}
+	size := uint16(2 * len(wide))
+	return &windows.NTUnicodeString{Length: size - 2, MaximumLength: size, Buffer: &wide[0]}, nil
+}
+
 func winOpenAt(parent windows.Handle, name string, req winRequest) (windows.Handle, error) {
-	text, err := windows.NewNTUnicodeString(name)
+	text, err := winObjectName(name)
 	if err != nil {
 		return 0, err
 	}

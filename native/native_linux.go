@@ -30,7 +30,7 @@ func linuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.
 func bindLocal(p gofs.Path, open localOpenFunc) (result *os.File, err error) {
 	base, err := os.OpenFile("/", linuxSubFlags, 0)
 	if err != nil {
-		return nil, linuxFailure("OpenLocal", p, "bootstrap", err, gofs.EffectNone)
+		return nil, localFailure("OpenLocal", p, "bootstrap", err, gofs.EffectNone)
 	}
 	return bindLocalBase(base, "OpenLocal", p, open)
 }
@@ -51,7 +51,7 @@ func bindLocalBase(base *os.File, op string, p gofs.Path, open localOpenFunc) (r
 		// Both constructors have already established that base is a
 		// directory. An unexpected ENOTDIR here cannot establish that
 		// the caller supplied a non-directory.
-		code := linuxFailure(op, p, "probe", err, gofs.EffectNone)
+		code := localFailure(op, p, "probe", err, gofs.EffectNone)
 		if err == syscall.ENOSYS || err == syscall.EINVAL {
 			code.Code = gofs.ErrNotSupported
 		}
@@ -61,7 +61,7 @@ func bindLocalBase(base *os.File, op string, p gofs.Path, open localOpenFunc) (r
 		return probe, nil
 	}
 	if err := probe.Close(); err != nil {
-		return nil, linuxFailure(op, p, "release probe", err, gofs.EffectNone)
+		return nil, localFailure(op, p, "release probe", err, gofs.EffectNone)
 	}
 	result, err = openLocalFD(open, base, linuxRelative(p), linuxSubFlags, 0)
 	if err != nil {
@@ -98,16 +98,7 @@ func openLocalDirectory(root *os.File, p gofs.Path, open localOpenFunc) (result 
 			err = errors.Join(err, lookupErr)
 		}
 	}
-	return nil, linuxFailure("OpenDir", p, "open directory", err, gofs.EffectNone)
-}
-
-// @ requires f != nil
-// @ ensures err != nil ==> failure != nil
-func joinLocalClose(err error, f *os.File) (failure error) {
-	if closeErr := f.Close(); closeErr != nil {
-		return errors.Join(err, closeErr)
-	}
-	return err
+	return nil, localFailure("OpenDir", p, "open directory", err, gofs.EffectNone)
 }
 
 type localOpenFunc = func(*os.File, string, uint64, uint32) (*os.File, error)
@@ -125,20 +116,4 @@ func openLocalFD(open localOpenFunc, dir *os.File, name string, flags uint64, mo
 	fd, err = open(dir, name, flags, mode) /*@ as linuxOpenat2 @*/
 	/*@ ) @*/
 	return checkedLocalFD(fd, err)
-}
-
-// checkedLocalFD takes ownership of any descriptor supplied by the callback.
-// A mixed result cannot establish a lookup failure that authorizes creation.
-//
-// @ ensures (err == nil) == (result != nil)
-// @ ensures (err == nil) == (cause == nil && fd != nil)
-// @ ensures err == nil ==> result == fd
-func checkedLocalFD(fd *os.File, cause error) (result *os.File, err error) {
-	if cause != nil && fd != nil {
-		return nil, errors.Join(cause, fd.Close())
-	}
-	if cause == nil && fd == nil {
-		return nil, syscall.EBADF
-	}
-	return fd, cause
 }

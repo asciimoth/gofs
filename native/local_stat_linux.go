@@ -4,35 +4,17 @@ import (
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
-	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
 
-// Namespace inode numbers are local to a running kernel. Scope numeric IDs
-// by both boot and user namespace. If procfs is unavailable, omit principals.
-var localBootID bootIDCache
-
-type bootIDCache struct{ id atomic.Pointer[string] }
-
-// Cache only a successful read. A transient procfs error on the first stat
-// must leave later metadata calls able to report their principals.
-func (c *bootIDCache) load(path string) string {
-	if id := c.id.Load(); id != nil {
-		return *id
-	}
+func readBootID(path string) (string, error) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	id := strings.TrimSpace(string(data))
-	if id != "" {
-		c.id.Store(&id)
-	}
-	return id
+	return string(data), err
 }
 
+// Namespace inode numbers are local to a running kernel. Scope numeric IDs
+// by both boot and user namespace. If procfs is unavailable, omit principals.
 // Called on the same OS thread as the associated stat calls.
 func localAuthority() string {
 	ns, err := localNamespace("/proc/thread-self/ns/user")

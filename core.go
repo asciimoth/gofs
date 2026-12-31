@@ -250,8 +250,8 @@ type Dir interface {
 	// A nil context, including a typed nil, gives ErrInvalidOptions without
 	// advancing. Cancellation errors match ctx.Err() through [errors.Is].
 	// Resume with a fresh context after the last entry returned. Cancellation
-	// is terminal only if the backend loses the next position. The memory backend and
-	// the native backend on Linux and Windows always preserve it.
+	// is terminal only if the backend loses the next position. The memory
+	// backend and native Linux, macOS and Windows cursors preserve it.
 	//
 	// Terminal failures repeat until close. Valid reads after close return
 	// ErrClosed. The caller owns returned entries across later reads and close.

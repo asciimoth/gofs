@@ -103,7 +103,7 @@ func TestLocalSpecialModes(t *testing.T) {
 		if err != nil || info.Kind != tc.kind || !info.ModeKnown || info.Mode != mode {
 			t.Fatalf("native mode %#o = %+v, %v, want %v", st.Mode, info, err, mode)
 		}
-		if bits, ok := linuxPermissionBits(info.Mode &^ os.ModeType); !ok || bits != 07751 {
+		if bits, ok := localPermissionBits(info.Mode &^ os.ModeType); !ok || bits != 07751 {
 			t.Fatalf("permissions of %v = %#o, %t", info.Mode, bits, ok)
 		}
 		st.Mask = unix.STATX_MODE

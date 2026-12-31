@@ -199,11 +199,7 @@ func FuzzLocalPinnedReopen(f *testing.F) {
 			t.Fatal(err)
 		}
 		defer file.Close()
-		flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
-		const accessFlags = unix.O_ACCMODE | unix.O_APPEND | unix.O_NONBLOCK
-		if err != nil || flags&accessFlags != mode.flags {
-			t.Fatalf("reopen flags = %#x, %v, want access flags %#x", flags, err, mode.flags)
-		}
+		checkStreamDescriptor(t, file, mode.flags)
 		if mode.opts.Write {
 			if n, err := file.Write(payload); n != len(payload) || err != nil {
 				t.Fatalf("write = %d, %v, want %d bytes", n, err, len(payload))

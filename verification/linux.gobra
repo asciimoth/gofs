@@ -1,0 +1,41 @@
+package gofs
+
+import "os"
+import "syscall"
+import "golang.org/x/sys/unix"
+
+const localPathMax = syscall.PathMax
+
+// Lookup flags are opaque. Each Go build checks the constant fits the syscall argument.
+var linuxSubFlags uint64
+var linuxProbeFlags uint64
+var linuxReadDirFlags uint64
+var linuxLstatFlags uint64
+requires dir != nil && 0 < len(name) && len(name) < syscall.PathMax
+preserves os.Initialized(dir)
+ensures fd != nil ==> os.Initialized(fd)
+func rawLinuxOpenat2(dir *os.File, name string, flags uint64, mode uint32) (fd *os.File, err error)
+
+requires pin != nil
+func linuxReopen(pin *os.File, flags int) (*os.File, error)
+
+func streamFlags(o OpenOptions) localStreamFlags
+
+func linuxWrongType() syscall.Errno
+
+// The raw statx/fstat adapters return the kernel record, including an
+// unsigned size. An empty operand selects the descriptor.
+requires fd != nil && len(name) < syscall.PathMax
+ensures 0 <= st.Size
+func localStat(fd *os.File, name string) (st unix.Statx_t, err error)
+
+// Syscall adapters borrow pinned descriptors. The checked layer bounds
+// all caller-sized operands before the native string conversion.
+requires dir != nil && len(name) < syscall.PathMax
+func rawLinuxOpenSameMount(dir *os.File, name string) (*os.File, error)
+
+requires dir != nil
+func linuxCheckRenameParent(dir *os.File) error
+
+requires from != nil && to != nil && len(oldName) < syscall.PathMax && len(newName) < syscall.PathMax
+func linuxRename(from *os.File, oldName string, to *os.File, newName string, replace bool) error

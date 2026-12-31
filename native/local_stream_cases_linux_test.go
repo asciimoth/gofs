@@ -14,23 +14,6 @@ import (
 	"github.com/asciimoth/gofs"
 )
 
-type localStreamCase struct {
-	name  string
-	opts  gofs.OpenOptions
-	flags int
-	want  error
-}
-
-// Keep the access expectations independent of streamFlags. The pinned
-// reopen fuzzer uses the same modes after unlinking the selected file.
-var localStreamModes = []localStreamCase{
-	{"read-only", gofs.OpenOptions{Read: true}, unix.O_RDONLY, nil},
-	{"write-append", gofs.OpenOptions{Write: true, Append: true}, unix.O_WRONLY | unix.O_APPEND, nil},
-	{"read-write", gofs.OpenOptions{Read: true, Write: true}, unix.O_RDWR, nil},
-	{"write-only", gofs.OpenOptions{Write: true}, unix.O_WRONLY, nil},
-	{"read-write-append", gofs.OpenOptions{Read: true, Write: true, Append: true}, unix.O_RDWR | unix.O_APPEND, nil},
-}
-
 func (tc localStreamCase) fifo() bool {
 	return strings.HasPrefix(tc.name, "fifo")
 }
@@ -374,17 +357,7 @@ func (tc localStreamCase) acquire(t *testing.T, host, route string, replace func
 	if f == nil || f != stream {
 		t.Fatal("wrong stream handed off")
 	}
-	if flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
-		t.Fatalf("returned descriptor flags %#x, %v", flags, err)
-	}
-	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const accessFlags = unix.O_ACCMODE | unix.O_APPEND | unix.O_NONBLOCK
-	if flags&accessFlags != tc.flags {
-		t.Fatalf("returned flags %#x, want access flags %#x", flags, tc.flags)
-	}
+	checkStreamDescriptor(t, f, tc.flags)
 
 	return f, selected
 }

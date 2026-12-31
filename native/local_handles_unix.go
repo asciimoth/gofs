@@ -1,3 +1,5 @@
+//go:build linux || (darwin && !ios)
+
 package native
 
 import (
@@ -74,7 +76,7 @@ func (d *localDir) readDir(ctx context.Context, limit int, stat localStatFunc /*
 			d.pending = names
 			d.terminal = readErr
 			if readErr != nil && readErr != io.EOF {
-				d.terminal = linuxFailure("ReadDir", d.path, "enumerate", readErr, gofs.EffectNone)
+				d.terminal = localFailure("ReadDir", d.path, "enumerate", readErr, gofs.EffectNone)
 			}
 		}
 		entries, err = d.readLocalChunk(ctx, chunk, stat, entries)
@@ -119,7 +121,7 @@ func (d *localDir) readLocalChunk(ctx context.Context, chunk int, stat localStat
 		d.terminal = err
 		return entries, err
 	}
-	// Numeric IDs belong to the calling thread's user namespace. Share
+	// Linux IDs belong to the calling thread's user namespace. Share
 	// the procfs lookup only while inspecting this bounded batch.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -200,7 +202,7 @@ func localDirectoryEntry(file *os.File, path gofs.Path, rawName string, ids *loc
 //
 // @ requires cause != nil && localSentinels()
 func localBatchFailure(path gofs.Path, name gofs.Name, stage string, cause, terminal error) error {
-	failure := linuxFailure("ReadDir", path, stage, cause, gofs.EffectNone)
+	failure := localFailure("ReadDir", path, stage, cause, gofs.EffectNone)
 	// A single literal child can hit a native name limit even though
 	// opening its parent succeeded. No ancestor traversal happens here.
 	if cause == syscall.ENAMETOOLONG {
@@ -215,7 +217,7 @@ func localBatchFailure(path gofs.Path, name gofs.Name, stage string, cause, term
 	if terminal == nil || terminal == io.EOF {
 		return failure
 	}
-	combined := linuxFailure("ReadDir", path, "enumerate", errors.Join(failure, terminal), gofs.EffectNone)
+	combined := localFailure("ReadDir", path, "enumerate", errors.Join(failure, terminal), gofs.EffectNone)
 	combined.Component = failure.Component
 	return combined
 }

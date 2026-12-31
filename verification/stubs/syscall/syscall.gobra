@@ -44,3 +44,6 @@ var ENXIO Errno
 
 var ENOTEMPTY Errno
 var EIO Errno
+var EILSEQ Errno
+var ENOTSUP Errno
+var EBUSY Errno

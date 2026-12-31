@@ -27,9 +27,8 @@ func joinHostParts(parts ...string) (s string, err error) {
 }
 
 // FromHostPath converts a literal native path to a virtual [gofs.Path].
-// On Linux and Windows, use the result with the full local view from
-// [OpenLocal] with an empty root. On macOS conversion works even though
-// [OpenLocal] returns [gofs.ErrNotSupported].
+// On Linux, macOS and Windows, use the result with the full local view
+// from [OpenLocal] with an empty root.
 // A [gofs.Path] carries no information about the view that will interpret it.
 //
 // Relative paths start at the process working directory. On Linux, the

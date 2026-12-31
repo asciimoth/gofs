@@ -407,11 +407,11 @@ func TestLocalReopenDescriptorExhaustion(t *testing.T) {
 	if err := os.Stdin.Close(); err != nil {
 		t.Fatal(err)
 	}
-	first, err := linuxDup(pin)
+	first, err := localDup(pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := linuxDup(pin)
+	second, err := localDup(pin)
 	if err != nil {
 		t.Fatal(err)
 	}

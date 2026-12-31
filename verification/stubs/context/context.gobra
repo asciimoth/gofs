@@ -11,3 +11,6 @@ requires ctx != nil
 func Cause(ctx Context) error
 
 var Canceled error
+
+ensures ctx != nil
+func Background() (ctx Context)

@@ -32,7 +32,7 @@ func (want lifetimeResult) check(t *testing.T, op string, path gofs.Path, err er
 }
 
 type directoryLifetime struct {
-	remove, lookup, read, mkdir lifetimeResult
+	remove, lookup, read, reopen, mkdir lifetimeResult
 }
 
 func TestMemoryDeletedDirectory(t *testing.T) {
@@ -50,14 +50,20 @@ func (want directoryLifetime) check(t *testing.T, parent gofs.FS, bindLate func(
 	old, err := parent.Sub(ctx, slot)
 	testfs.CheckMutation(t, err, nil)
 	testfs.OwnHandle(t, old)
-	openDir := func(v gofs.FS) gofs.Dir {
+	openDir := func(v gofs.FS, expected lifetimeResult) gofs.Dir {
 		t.Helper()
 		d, err := v.OpenDir(ctx, gofs.Root())
-		testfs.CheckMutation(t, err, nil)
+		expected.check(t, "OpenDir", gofs.Root(), err)
+		if err != nil {
+			if d != nil {
+				t.Fatal("failed OpenDir returned a cursor")
+			}
+			return nil
+		}
 		testfs.OwnHandle(t, d)
 		return d
 	}
-	before := openDir(old)
+	before := openDir(old, lifetimeResult{})
 	err = parent.Remove(ctx, slot)
 	t.Logf("Remove with subview and cursor open = %v", err)
 	want.remove.check(t, "Remove", slot, err)
@@ -87,7 +93,9 @@ func (want directoryLifetime) check(t *testing.T, parent gofs.FS, bindLate func(
 	missing := gofs.MustPath("/marker")
 	_, err = old.Lstat(ctx, missing)
 	want.lookup.check(t, "Lstat", missing, err)
-	want.checkCursor(t, openDir(old))
+	if after := openDir(old, want.reopen); after != nil {
+		want.checkCursor(t, after)
+	}
 
 	newDir := gofs.MustPath("/new")
 	err = old.Mkdir(ctx, newDir, gofs.CreateSecurity{})

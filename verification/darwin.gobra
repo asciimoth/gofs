@@ -1,0 +1,38 @@
+package gofs
+
+import "os"
+import "golang.org/x/sys/unix"
+
+const localPathMax = darwinPathMax
+
+// Only the bootstrap call uses a nil directory.
+requires 0 < len(name) && len(name) < localPathMax
+requires dir == nil ==> name == "/"
+ensures (fd != nil) == (err == nil)
+ensures fd != nil ==> os.Initialized(fd)
+func darwinDirectory(dir *os.File, name string, read bool) (fd *os.File, err error)
+
+requires dir != nil && len(name) < localPathMax
+func darwinStat(dir *os.File, name string) (unix.Stat_t, error)
+
+requires dir != nil && len(name) < localPathMax
+ensures (fd != nil) == (err == nil)
+func darwinStream(dir *os.File, name string, o OpenOptions, insert bool, mode uint32) (fd *os.File, err error)
+
+requires fd != nil
+func darwinStorage(fd *os.File, o OpenOptions) error
+
+requires dir != nil
+func localModeSupport(dir *os.File, s CreateSecurity) error
+
+requires dir != nil
+func localOwnershipSupport(dir *os.File) error
+
+requires parent != nil && len(name) < localPathMax
+func darwinRenameAccess(parent *os.File, name string) error
+
+requires dir != nil
+func darwinCheckExclusive(dir *os.File) error
+
+requires from != nil && to != nil && len(oldName) < localPathMax && len(newName) < localPathMax
+func darwinRename(from *os.File, oldName string, to *os.File, newName string, replace bool) error
