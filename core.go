@@ -23,8 +23,9 @@ type SymlinkOptions struct {
 // within that view. An invalid Path gives ErrInvalidPath. Traversal through
 // an intermediate symlink, missing entry or non-directory gives ErrSymlink,
 // ErrNotExist or ErrNotDir, respectively.
-// Each successful Open, OpenDir or Sub returns an independently closable
-// handle. On failure the handle is nil.
+// Read-only views deny valid mutations with ErrPermission before lookup,
+// including Open with Create or Write. Open, OpenDir and Sub return an
+// independently closable handle on success and nil on failure.
 //
 // A nil context, including a typed nil, gives ErrInvalidOptions. When
 // cancellation causes an operation to fail, the error matches ctx.Err()
@@ -169,8 +170,9 @@ type FS interface {
 	Close( /*@ ghost q perm @*/ ) error
 }
 
-// File is a stream bound to an opened object. Callers serialize operations on
-// one handle. Independent opens have independent cursors. I/O in a direction
+// File is a stream bound to an opened object. Independent opens have independent
+// cursors. Serialize calls on one handle unless the backend documents support
+// for concurrent operations, such as parallel ReadAt calls. I/O in a direction
 // excluded at open returns zero and ErrPermission, even for an empty buffer.
 // A denied call leaves the buffer, cursor and file contents unchanged. I/O
 // after close returns zero and ErrClosed. Close once, even after a failed read

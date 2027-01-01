@@ -1,0 +1,29 @@
+package gofs
+
+import (
+    "context"
+    "io"
+)
+
+// Reflection excludes typed nil receivers as well as nil interfaces.
+ensures !absent ==> src != nil
+func nilReader(src io.Reader) (absent bool)
+
+// The capture boundary assumes the parsers publish a complete immutable
+// tree only after admission. Tests exercise decoder, resource and lifetime
+// behavior. The arithmetic guards are verified separately in production Go.
+requires ctx != nil && src != nil && Tar <= format && format <= ZIP && limits.valid()
+ensures (root == nil) == (err != nil)
+ensures err == nil ==> root.viewState()
+func capture(ctx context.Context, src io.Reader, format Format, limits Limits) (root FS, err error)
+
+requires ErrInvalidOptions != nil && isComparable(ErrInvalidOptions)
+func archiveClient(ctx context.Context, src io.Reader, format Format) {
+    v, err := Open(ctx, src, format, Limits{})
+    if err == nil {
+        assert ctx != nil && src != nil && Tar <= format && format <= ZIP
+        _ = v.Close(1/4)
+    } else {
+        assert v == nil
+    }
+}

@@ -5,11 +5,21 @@ set -eu
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+# Z3 exits successfully for sat and unknown too. Require a proof for each
+# of the two integer widths and the tar padding calculation.
+z3 verification/archive.smt2 > "$scratch/archive-results"
+printf 'unsat\nunsat\nunsat\n' > "$scratch/archive-expected"
+if ! diff -u "$scratch/archive-expected" "$scratch/archive-results"; then
+    echo 'FAIL Archive extent and padding proofs' >&2
+    exit 1
+fi
+echo 'PASS Archive extent and padding proofs'
+
 # These proofs share ghost predicates across the public API and backend
 # implementations. Stage their Go sources in one Gobra package. Keep line
 # numbers and specialize the error walk to its only boundary type.
 mkdir "$scratch/source"
-for source in ./*.go mem/*.go native/*.go internal/backend/*.go internal/fssupport/*.go; do
+for source in ./*.go fsarchive/archive.go fsarchive/archive_bounds.go mem/*.go native/*.go internal/backend/*.go internal/fssupport/*.go; do
     case "$source" in *_test.go|*/doc.go) continue ;; esac
     target="$scratch/source/${source##*/}"
     if [ -e "$target" ]; then
@@ -500,6 +510,42 @@ classify.go:$nil_boundary_line:Assignment might fail
 EOF
 }
 
+# Reject off-by-one checks even when the rejected operation would have
+# been safe. In particular, a full final read succeeds without EOF.
+sed 's/if length > uint64(size)-start/if length >= uint64(size)-start/
+     s/if cost > uint64(remaining)/if cost >= uint64(remaining)/
+     s/if delta < -base/if delta <= -base/
+     s/if n < len(p)/if n <= len(p)/
+     s/data\[:length:length\]/data[:length]/
+     s/return int(left + 1)/return int(left)/' archive_bounds.go > "$scratch/archive_bounds.go"
+archive_cap=$(line_of archive_bounds.go 'ensures ok ==> uint64(len(body))')
+archive_request=$(line_of archive_bounds.go 'ensures 0 < request')
+archive_extent=$(line_of archive_bounds.go 'ensures ok == (start')
+archive_cost=$(line_of archive_bounds.go 'ensures ok == (cost')
+archive_pos=$(line_of archive_bounds.go 'ensures ok == (0 <= base')
+archive_read=$(line_of archive_bounds.go 'ensures n == len(p)')
+sed '/^func Open(/,/^}/s/format > ZIP || //
+     s/if deny {/if false {/' archive.go > "$scratch/archive.go"
+archive_policy=$(line_of archive.go 'ensures (err == nil) == (live')
+archive_capture=$(line_of archive.go 'return capture(')
+
+verify_archive() {
+    printf 'Checking archive admission and bounds (%s-bit)\n' "$width"
+    set -- "$@" path_join.go path_encoding.go path.go op_error.go error_identity.go core.go \
+        "verification/archive.gobra@$(line_of verification/archive.gobra 'func archiveClient(')"
+    check_proofs "$@" "$(go_bodies archive.go)" "$(go_bodies archive_bounds.go)"
+    check_variants "$@" "$(go_bodies "$scratch/archive.go")" "$(go_bodies "$scratch/archive_bounds.go")" <<EOF
+archive.go:$archive_policy:Postcondition might not hold
+archive.go:$archive_capture:Precondition of call capture
+archive_bounds.go:$archive_cap:Postcondition might not hold
+archive_bounds.go:$archive_request:Postcondition might not hold
+archive_bounds.go:$archive_extent:Postcondition might not hold
+archive_bounds.go:$archive_cost:Postcondition might not hold
+archive_bounds.go:$archive_pos:Postcondition might not hold
+archive_bounds.go:$archive_read:Postcondition might not hold
+EOF
+}
+
 verify_sources() {
     set -- "$@" --include verification/stubs -i verification/handles.gobra link_target.go file_length.go \
         open_options.go metadata.go security.go verification/security_types.gobra \
@@ -508,6 +554,7 @@ verify_sources() {
         quote.go context_error.go entries.go ownership.go
     # Keep the independent backends out of one another's proof inputs.
     # The combined syntax tree can exhaust Gobra's name resolution stack.
+    verify_archive "$@"
     verify_memory "$@" memory_tree.go
     verify_native "$@" path_join.go path_encoding.go path.go op_error.go error_identity.go core.go
     printf 'PASS [%s-bit] Source proofs verified\n' "$width"

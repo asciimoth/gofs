@@ -2,3 +2,7 @@ package io
 var EOF error
 var ErrShortWrite error
 var ErrUnexpectedEOF error
+
+type Reader interface {
+    Read(p []byte) (int, error)
+}

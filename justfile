@@ -69,7 +69,7 @@ govulncheck:
         fi
     done
 
-# Verify value, memory, Linux, macOS and Windows contracts and reject the negative controls.
+# Verify value, memory, archive and native contracts and reject the negative controls.
 verify:
     sh verification/check.sh
 

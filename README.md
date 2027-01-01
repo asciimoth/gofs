@@ -2,10 +2,10 @@
 
 The last file system abstraction for Go.
 
-Use the same [`gofs.FS`](core.go) interface for an in-memory tree or local
-files on Linux, macOS and Windows. Each view has its own root. Virtual paths
-preserve filename bytes, and lookups never follow symlinks. Requires
-**Go 1.22 or newer**.
+Use the same [`gofs.FS`](core.go) interface for an in-memory tree,
+read-only archives or local files on Linux, macOS and Windows. Each view has
+its own root. Virtual paths preserve filename bytes, and lookups never
+follow symlinks. Requires **Go 1.22 or newer**.
 
 See [Architecture](ARCHITECTURE.md) for current support and verification,
 and the [v1 design](docs/filesystem-abstraction-design.md) for contracts
@@ -18,6 +18,8 @@ of the module's subpackages.
 
 - `github.com/asciimoth/gofs/mem` provides `mem.NewMemory()` for an empty,
   independent tree. See the [write and read example](mem/example_test.go).
+- [`github.com/asciimoth/gofs/fsarchive`](#read-only-archives) opens a
+  tar, tar.gz or ZIP image from an `io.Reader`.
 - `github.com/asciimoth/gofs/native` provides
   `native.OpenLocal(dir, native.LocalOptions{})`. With `/srv/data` on Linux
   or `C:\work` on Windows, the function below reads `message.txt` in that
@@ -48,7 +50,7 @@ func readMessage(ctx context.Context, root gofs.FS) ([]byte, error) {
 The caller closes `root`. Close each file, directory cursor and subview
 separately and check every close error. Closing a parent leaves its handles
 usable. Views support concurrent calls. Serialize operations on each file
-or cursor.
+or cursor, except for supported parallel [archive reads](#read-only-archives).
 
 ## Paths and metadata
 
@@ -78,15 +80,17 @@ zero bytes and still yield data. Read through EOF.
 | `{Read: true, Write: true}` | Read and write with one shared cursor |
 | `{Write: true, Create: true, Exclusive: true}` | Create a new file only |
 
-Exclusive creation returns `ErrExist` and leaves an occupied name untouched.
+On writable views, exclusive creation returns `ErrExist` and leaves an
+occupied name untouched. Archives refuse creation before lookup.
 The built-in backends open only regular files as streams. Each cursor starts
 at byte zero. [`Append` and `Truncate`](open_options.go) require `Write`.
 Together they empty the file once at open and place every write at the
 current end. Set `Coherent` on each handle to see completed writes and
 truncations from other participating handles.
 
-`f.Size(ctx)` reports the exact length of the opened file.
-`f.Truncate(ctx, size)` resizes it, filling any growth with zeros.
+`f.Size(ctx)` reports the exact length when supported. For example, a
+streaming ZIP Deflate file returns `gofs.ErrNotSupported`.
+`f.Truncate(ctx, size)` resizes a writable file, filling any growth with zeros.
 Both preserve offsets and stay bound to the opened object across renames.
 
 ### Changing entries
@@ -124,6 +128,8 @@ Keep the original error for classification and use
   implicit owner. Directories default to `0700`, files to `0600` and links
   to `0777`. Writes are immediately visible. `OpenDir` snapshots the whole
   directory in raw byte order, regardless of batch size.
+- **[Archives](#read-only-archives)** keep a private, read-only image.
+  Each file has its own cursor. Subviews share the image and decoder limit.
 - **[Linux](ARCHITECTURE.md#linux-core)** requires Linux 5.6+ with scoped
   `openat2`. Pass a canonical absolute path without symlinks or bind an
   [open directory](native/local_from_file_unix_test.go) with
@@ -165,6 +171,79 @@ Use `native.ExpandHostPath` only for trusted input. It expands a leading
 `~` component and environment variables once before cleaning. The
 [user directory helpers](native/host_dirs.go) locate folders without
 creating them. On Linux they may read host configuration outside the view.
+
+## Read-only archives
+
+Pass a reader and an explicit format to [`fsarchive.Open`](fsarchive/archive.go).
+It accepts plain tar, tar.gz with one gzip member, and single-disk ZIP
+with Store or Deflate compression. A successful capture validates the
+archive structure, every member name and all link records. Regular ZIP
+files have separate integrity checks.
+
+To read `message.txt` from a ZIP, add `github.com/asciimoth/gofs/fsarchive`
+to the [quick start](#quick-start) imports and reuse `readMessage`.
+The [runnable example](fsarchive/example_test.go) opens a ZIP from disk.
+
+```go
+func readZIPMessage(ctx context.Context, src io.Reader) ([]byte, error) {
+    root, err := fsarchive.Open(ctx, src, fsarchive.ZIP, fsarchive.Limits{})
+    if err != nil {
+        return nil, err
+    }
+    data, err := readMessage(ctx, root)
+    if err := errors.Join(err, root.Close()); err != nil {
+        return nil, err
+    }
+    return data, nil
+}
+```
+
+The caller owns `src` and can reuse or close it immediately after `Open`.
+Successful capture reads through EOF. A ZIP must end at its declared
+comment, without trailing padding. To detect an oversized image, `Open`
+may read one byte past the input limit. Capture checks cancellation between
+chunks, including during decompression. A blocked source read must return
+before cancellation can take effect.
+
+The image lives in private memory. Each zero field in [`Limits`](fsarchive/archive.go)
+selects its default. `MaxInputBytes` defaults to 64 MiB and `MaxSpoolBytes`
+to 256 MiB. For tar.gz, the spool holds the inflated tar and can coexist
+with the compressed input during capture. For tar and ZIP, both limits
+apply to the same bytes. Allow extra memory for the index, directory
+snapshots, decoded ZIP link targets and decoders. Each ZIP link counts
+toward `MaxTotalBytes` and has its own `MaxLinkBytes` limit. All views of
+one image share `MaxDecoders`, which defaults to 64 simultaneous Deflate
+readers.
+
+| Format | Regular file integrity check | File capabilities |
+| --- | --- | --- |
+| `fsarchive.Tar` | Headers and framing only | Size, Seek, ReadAt |
+| `fsarchive.TarGzip` | Gzip trailer, then tar framing | Size, Seek, ReadAt |
+| `fsarchive.ZIP` with Store | CRC on first open | Size, Seek, ReadAt |
+| `fsarchive.ZIP` with Deflate | CRC and lengths at EOF | Sequential reads |
+
+Use type assertions to check for `io.Seeker` and `io.ReaderAt`. Parallel
+`ReadAt` calls on one file leave its stream cursor unchanged. Each regular
+file also implements `Identity(context.Context) (gofs.FileID, error)`.
+Compare IDs only while both handles are open and their domains match.
+
+For Deflate, `Info.SizeKnown` is false. **Read through EOF** to verify the
+contents, even if you already received the expected number of bytes.
+Closing early releases the decoder without checking the unread bytes.
+If an open fails at the decoder limit, finish or close a Deflate reader
+in the same image before retrying.
+
+Archives reject mutations with `gofs.ErrPermission` before lookup, even when
+the stored mode grants write access. The index fills in missing parent
+directories. Duplicate names and non-directory parents reject the whole
+image. Tar hard links share the original file's bytes and
+[identity](ARCHITECTURE.md#archive-images). `Readlink` returns the stored
+symbolic link text, even for dangling links and targets outside the view.
+
+On failure, use `gofs.Classify` to distinguish `fsarchive.ErrFormat`,
+`fsarchive.ErrLimit` and `gofs.ErrNotSupported`. Source errors retain their
+cause and classify with a nil code and `gofs.EffectNone`. See the
+[archive profile](ARCHITECTURE.md#archive-images) for accepted dialects.
 
 ## Testing a backend
 
@@ -216,7 +295,8 @@ development tools.
 | `just coverage` | Report coverage by function |
 | `just coverage-linux` | Include syscall and mount tests (requires sudo) |
 | `just govulncheck` | Scan the host build and all native backends |
-| `just check` | Run hooks, race tests, fuzzing, Gobra and `govulncheck` |
+| `just verify` | Check 32-bit and 64-bit proofs with Z3 and Gobra |
+| `just check` | Run hooks, race tests, fuzzing, proofs and `govulncheck` |
 | `just check-nix` | Run checks with both Go versions in the Nix sandbox |
 
 ### Mutation testing

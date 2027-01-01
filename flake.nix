@@ -217,6 +217,7 @@
                   pkgs.strace
                   pkgs.gopls
                   gobra
+                  pkgs.z3
                   gomu
                   pkgs.govulncheck
                   pkgs.just

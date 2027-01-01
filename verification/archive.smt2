@@ -1,0 +1,35 @@
+; Run with z3 verification/archive.smt2. All three queries must be unsat.
+; Match extent in fsarchive/archive_bounds.go including the narrowing Go
+; int conversion. Compare the subtraction guards against a 65-bit sum.
+(set-logic QF_BV)
+(declare-const start (_ BitVec 64))
+(declare-const length (_ BitVec 64))
+(declare-const size (_ BitVec 64))
+(define-fun fits () Bool
+  (and (bvule start size) (bvule length (bvsub size start))))
+(define-fun exact () (_ BitVec 65)
+  (bvadd ((_ zero_extend 1) start) ((_ zero_extend 1) length)))
+(define-fun end () (_ BitVec 64) (bvadd start length))
+(assert (bvsge size (_ bv0 64)))
+(push)
+(assert (or (distinct fits (bvule exact ((_ zero_extend 1) size)))
+            (and fits (distinct exact ((_ sign_extend 1) end)))))
+(check-sat)
+(pop)
+(push)
+(assert (bvule size (_ bv2147483647 64)))
+(assert fits)
+(assert (distinct exact ((_ sign_extend 33) ((_ extract 31 0) end))))
+(check-sat)
+(pop)
+; splitTar uses length as the unpadded byte count. If the padded extent
+; passes the same guard, the actual end is aligned and cannot wrap.
+(define-fun block () (_ BitVec 64) (_ bv512 64))
+(define-fun pad () (_ BitVec 64)
+  (bvurem (bvsub block (bvurem length block)) block))
+(define-fun padded () (_ BitVec 64) (bvadd length pad))
+(assert (bvule length size))
+(assert (bvule pad (bvsub size length)))
+(assert (or (bvult padded length) (bvugt padded size)
+            (bvuge pad block) (distinct (bvurem padded block) (_ bv0 64))))
+(check-sat)

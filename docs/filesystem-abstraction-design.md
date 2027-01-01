@@ -43,15 +43,18 @@ through the parent for the current deployment.
 ### Project structure
 
 `gofs` owns contracts, dispatch, helpers and the reusable conformance suite.
-`mem` and platform-selected `native` import it, as can optional `fsarchive`,
-protocol packages (`webdav`, `sftp`, `p9`) with their own constructors and
-options, and tracing, fault injection and fixture packages.
+`mem`, `fsarchive` and platform-selected `native` import it. Optional protocol
+packages (`webdav`, `sftp`, `p9`) can do the same, with their own constructors
+and options, as can tracing, fault injection and fixture packages.
 
 ### Acquiring the first view
 
 ```go
 // Package mem
 func NewMemory() gofs.FS
+
+// Package fsarchive
+func Open(ctx context.Context, src io.Reader, format Format, limits Limits) (gofs.FS, error)
 
 // Package native
 func OpenLocal(root string, opts LocalOptions) (gofs.FS, error)
@@ -1238,8 +1241,9 @@ omits persistence. Test backends can model barriers and failures explicitly.
 
 #### Binding the image
 
-The proposed `fsarchive` subpackage accepts three explicit formats, `Tar`,
-`TarGzip` and `ZIP`.
+The [`fsarchive` subpackage](../fsarchive/archive.go) accepts three explicit
+formats, `Tar`, `TarGzip` and `ZIP`. See the [archive profile](../ARCHITECTURE.md#archive-images)
+for supported dialects and default limits.
 
 ```go
 func Open(ctx context.Context, src io.Reader, format Format, limits Limits) (gofs.FS, error)
@@ -1284,9 +1288,9 @@ ZIP](https://pkg.go.dev/archive/zip#NewReader)
   `size` before validation. Reject conflicting extensions. Decline global PAX
   and unsupported name, kind or layout semantics. Hide control records.
 - [ZIP](https://go.dev/src/archive/zip/reader.go) — Use central name bytes
-  directly, independently of host and Go path settings. Require UTF-8 with bit
-  11, otherwise preserve raw bytes. Ignore Unicode path alternatives and avoid
-  `zip.Reader.Open` cleaning.
+  directly, independently of host and Go path settings. With bit 11 set,
+  require UTF-8 in the name and member comment. Otherwise preserve raw name
+  bytes. Ignore Unicode path alternatives and avoid `zip.Reader.Open` cleaning.
 
 | Member records | Image rule |
 | --- | --- |
@@ -1341,8 +1345,8 @@ and reuse resolved bindings.
 
 Share live spool and concurrent decoder budgets across views. Failed
 reservation gives `ErrLimit` without disrupting peers. Release on completion,
-cancellation or close. Check context between chunks. Blocked caller reads may
-have to unblock first.
+cancellation or close. Check context between chunks of both compressed input
+and decoded output. Blocked caller reads may have to unblock first.
 
 Record phase, member, budget and cause (including validation, checksum or
 `io.ErrUnexpectedEOF`). `fsarchive.ErrFormat` covers malformed framing,
@@ -2668,7 +2672,7 @@ weaker operation.
 
 ### Archive image release cases
 
-Run these against the proposed adapter for **each input profile claimed**. Use
+Run these against the adapter for **each input profile claimed**. Use
 independently produced fixtures, including an empty image and a member larger
 than the read buffer. Record the writer, format features, constructor limits,
 stage of failure and actual result. A ZIP fixture should exercise both Store and

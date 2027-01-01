@@ -1,5 +1,5 @@
 // Package gofs defines rooted filesystem views with byte-preserving paths.
-// The mem and native subpackages provide filesystem implementations.
+// The mem, native and fsarchive subpackages provide filesystem implementations.
 //
 // Parse virtual paths with [ParsePath]. Paths are absolute within the view.
 // Use [Path.Translate] to convert between views whose roots are known in a

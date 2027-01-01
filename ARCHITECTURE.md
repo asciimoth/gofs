@@ -1,13 +1,14 @@
 # Architecture
 
 `gofs` defines a filesystem as a view rooted at a directory. The same
-[core interfaces](core.go) serve an in-memory tree and native directories
+[core interfaces](core.go) serve memory, archive images and native directories
 on Linux, macOS and Windows. A view binds to a directory object. Renaming it or
 reusing its old name leaves the view attached to the original object.
 
 | Package | Responsibilities and entry points |
 | --- | --- |
 | [`gofs`](core.go) | Values, policies, errors, `FS`, `File`, `Dir` and [`RunConformance`](conformance.go) |
+| [`fsarchive`](fsarchive/archive.go) | `Open` captures read-only tar, single-member tar.gz and single-disk ZIP images |
 | [`mem`](mem/memory_tree.go) | `NewMemory` creates an independent, empty, volatile tree |
 | [`native`](native/) | `OpenLocal` binds a host directory. Linux and macOS also accept an open directory via `OpenLocalFromFile` |
 | [`internal/*`](internal/) | Shared allocation, diagnostics, snapshot cursors and test helpers |
@@ -47,7 +48,8 @@ explicit `0000`. Copy only known permissions with `WithMode(info.Mode.Perm())`.
 Views support concurrent calls. `Open`, `OpenDir` and `Sub` return independently
 closable handles or nil on failure. Closing the parent or canceling the
 acquisition context leaves acquired handles usable. Serialize calls on each
-file or cursor and check every close error.
+file or cursor and check every close error. Archive files that implement
+`io.ReaderAt` also support concurrent positioned reads.
 
 - [`Open`](open_options.go) defaults to reading, even with `Create`. With
   `Write`, request `Read` explicitly for both directions. The built-in
@@ -114,6 +116,138 @@ metadata, regardless of batch size. It locks the namespace for reading,
 serializes captures per directory and takes read locks on distinct files.
 Sorting by raw name bytes happens after unlocking. Large directories cache
 name order until mutation. Each scan captures fresh metadata.
+
+### Archive images
+
+[`fsarchive.Open`](fsarchive/archive.go) borrows an `io.Reader` for one
+[capture](fsarchive/capture.go). Each image has a private byte slice,
+an identity domain and one decoder budget. Tar.gz capture temporarily
+holds both compressed input and the inflated tar. Zero limit fields select
+these defaults. The byte budgets count data, excluding allocation overhead,
+temporary buffers and decoder workspaces.
+
+| Resource | Default per image |
+| --- | --- |
+| Source and retained image | 64 MiB input, 256 MiB spool |
+| Records | 100,000 including tar controls |
+| Nodes | 200,000 including the root and implicit directories |
+| Names | 16 MiB of effective names |
+| Metadata | 64 MiB of tar headers and control bodies, or ZIP metadata |
+| Paths and link text | 256 components per path, 64 KiB per link |
+| Logical payloads | 256 MiB per member, 1 GiB total, counted once per payload |
+| Live Deflate decoders | 64 across all views |
+
+Capture checks cancellation after source reads and between 32 KiB chunks
+of compressed input and decoded output. Empty Deflate blocks can consume
+many chunks before returning any bytes. A byte reader keeps the decoder
+from reading past a member into a trailer or another stream. For a
+`bytes.Reader`, `bytes.Buffer` or `strings.Reader` within budget, capture
+reads the remaining bytes directly into one private allocation and probes
+for EOF. Other readers receive a separate scratch buffer.
+
+#### Tar and gzip
+
+[Tar admission](fsarchive/tar.go) checks physical records before
+`archive/tar` merges ustar prefixes, GNU long names and links, or per-member
+PAX overrides. Each control body is capped at 1 MiB. The reader checks GNU
+and PAX name and link lengths before decoding. The index copies PAX text
+so that keeping one name or link target doesn't retain unrelated comments
+and extended attributes.
+
+Fixed-width names, prefixes and link targets may fill their fields or end
+in NUL padding. A hidden suffix after a NUL gives `ErrFormat`. This check
+covers control records and fields that a GNU or PAX extension replaces.
+Conflicting overrides and link target extensions on non-links also give
+`ErrFormat`. Global PAX, sparse layouts and unrecognized PAX semantics
+are unsupported.
+
+Tar requires header checksums, zero padding and two end blocks. Extra
+zero bytes are allowed. Tar has no payload checksum. Gzip capture rejects
+reserved header flags and checks the trailer before indexing the inflated
+bytes. A second valid gzip header gives `ErrNotSupported` without decoding
+its payload. A truncated or malformed header gives `ErrFormat`.
+Go's `compress/gzip` reader accepts
+up to 511 bytes each for the optional original filename and comment.
+Longer fields give `ErrFormat`.
+
+Blank mode, time and principal fields stay unknown. A modification time
+also stays unknown if its UTC year cannot fit a signed 32-bit integer.
+This keeps calendar dates consistent across Go architectures. The member
+type flag determines the kind. PAX and GNU principal IDs retain their width
+even on 32-bit hosts. Malformed GNU and STAR timestamps give `ErrFormat`. This
+prevents the Go tar reader from treating malformed GNU timestamps as a
+path prefix under its compatibility rule for archives written before Go 1.8.
+
+#### ZIP
+
+[ZIP admission](fsarchive/zip_directory.go) checks single-disk central
+directory and ZIP64 bounds. A validated ZIP64 end record can supply any
+omitted disk numbers and counts. Each explicit legacy value must agree.
+The end record and its declared comment must reach EOF. A binary comment
+can itself contain an end signature. The reader checks each candidate's
+extent, record count and first header signature before rejecting ambiguous
+directory locations.
+
+Each [local record](fsarchive/zip.go) must match the central name, method,
+flags and payload declarations. All local ranges must be disjoint and
+precede the directory. Headers, extras, comments and data descriptors
+count toward the metadata limit. Only unencrypted Store and Deflate are
+supported.
+
+ZIP64 replaces both sizes together in a local header. The central directory
+can replace each size independently. With bit 3 set, a data descriptor must
+follow the payload and match the central CRC and sizes. Its signature is
+optional. The reader accepts exactly one matching interpretation, even if
+the CRC equals the signature. A ZIP64 size field selects 64-bit descriptor
+sizes. With a ZIP64 end record, a version 4.5 local header with two zero
+sizes also selects 64-bit sizes, as in bsdtar's forced ZIP64 mode.
+
+Names use the central directory's bytes. When bit 11 is set, the name and
+member comment must both be valid UTF-8. The archive comment can contain
+arbitrary bytes. A recognized Unix or macOS type supplies the mode. Without
+one, a trailing slash identifies a directory and mode stays unknown.
+Only regular files and symbolic links may carry nonempty payloads.
+
+The index reads Unix, Info-ZIP Unix, extended UTC and NTFS timestamps from
+either header. It prefers NTFS precision and uses the central directory to
+break ties between headers. DOS local timestamps alone leave the time unknown.
+For extended timestamps with the high bit set, the reader accepts unsigned
+Unix seconds through 2106 when the DOS date agrees within one calendar day.
+Otherwise it interprets the value as signed seconds before 1970.
+
+#### Namespace and handle lifetime
+
+The [shared tree](fsarchive/tree.go) validates components without cleaning.
+Tar accepts one leading `./` and an explicit root directory named `.` or
+`./`. ZIP rejects backslashes and initial ASCII drive-letter prefixes.
+Duplicate explicit entries, non-directory prefixes and bad hard links
+reject the entire image. Tar hard links resolve iteratively from the archive
+root. Aliases share the regular payload and its [`gofs.FileID`](file_id.go).
+Each regular file implements `Identity(context.Context) (gofs.FileID, error)`.
+Compare IDs only in one capture while both handles are open. Symbolic link
+text stays literal. Synthetic directories have only a known kind. Stored
+permissions and image-local tar principals confer no authority.
+
+Once all ZIP names and ranges pass validation, the builder verifies every
+non-regular payload through EOF. It reuses one Deflate decoder and scratch
+buffer for this pass, resetting the compressed input, length and CRC for
+each member. The decoder is private to capture. Each regular Deflate file
+gets its own decoder on open.
+
+[Views](fsarchive/view.go) acquire an immutable root with an atomic load.
+Close clears the root. Subviews retain their own nodes. Each directory
+cursor owns a metadata snapshot sorted by raw name bytes. For more than
+16 children, the first complete sort publishes the order for all views.
+Concurrent scans can build the same order independently. Callers can
+modify their returned entries without affecting the index or other scans.
+
+[Files](fsarchive/file.go) retain their payload and the shared pool.
+Go can reclaim backing once the last dependent reference disappears.
+Tar and verified Store handles support independent positioned reads.
+The first successful Store CRC check covers all later opens of that member.
+Deflate handles check compressed extent, output length and CRC at EOF.
+Failures are terminal. Failure, EOF and close each release the decoder slot.
+All four profiles support coherent reads and reject writes before lookup.
 
 ### Host paths
 
@@ -317,6 +451,63 @@ state after refusal. The minimal backend exercises absent capabilities.
 database rollback and commit, mirroring and log rotation. Memory, Linux
 and macOS run all four. Windows omits log rotation because it requires coherence.
 
+### Archive qualification
+
+The [archive suite](fsarchive/archive_test.go) runs the shared read-only
+cases separately on Go tar, tar.gz, ZIP Store and ZIP Deflate fixtures.
+[Python fixtures](fsarchive/testdata/generate.py) cover empty images, PAX
+timestamps, 40,000-byte files in both Store and Deflate, streaming ZIP64
+descriptors and compressed empty directories. The tests check that live
+handles keep their original contents after source reuse and parent close,
+and that failed captures return no view. The [tar tests](fsarchive/tar_test.go)
+also wrap malformed records in valid gzip streams and check for the same
+failure codes. [Capture diagnostics](fsarchive/contract_test.go) retain
+member names in the `OpError` cause, including empty spellings in JSON
+logs. A failed tar header merge uses the PAX or GNU name when available
+and otherwise includes the ustar prefix.
+
+Manual checks with default limits covered these writers.
+
+| Writer | Images opened |
+| --- | --- |
+| GNU tar 1.35 | ustar, GNU and PAX, each plain and gzipped |
+| bsdtar 3.8.10 | Tar, ZIP Store, ZIP Deflate and forced ZIP64 |
+| Info-ZIP 3.0 | Regular files to disk and streamed output |
+| 7-Zip 26.06 and JDK 21 `jar` | ZIP with empty files and nested directories |
+| Go 1.27.5 | ZIP with 65,536 files and tar with 65,535 forward hard links |
+
+On Linux amd64 and 386, cursors on both large images listed 65,536
+entries after view close. The first and last files had identical contents.
+Their IDs matched in the tar and differed in the ZIP.
+
+Piping bsdtar's forced ZIP64 output added zero padding after the end
+record. Info-ZIP recorded piped standard input as a FIFO with data.
+Both images failed at capture with `ErrFormat`. Redirecting Info-ZIP's
+standard input from a regular file produced a readable entry.
+
+| Fault injected | Observed result |
+| --- | --- |
+| Name collision or bad hard link | `ErrFormat` at capture |
+| Missing tar end blocks or conflicting ZIP headers | `ErrFormat` at capture |
+| Extra gzip member or sparse tar | `ErrNotSupported` at capture |
+| Truncated second gzip header | `ErrFormat` with `io.ErrUnexpectedEOF` |
+| Truncated ZIP comment | `ErrFormat` with `io.ErrUnexpectedEOF` |
+| ZIP padded to 10 KiB | `ErrFormat` with `zip.ErrFormat` |
+| Encrypted or multi-disk ZIP | `ErrNotSupported` at capture |
+| Bad ZIP link CRC | `ErrFormat` at capture |
+| Bad stored file CRC | `ErrFormat` on open |
+| Bad Deflate file CRC | `ErrFormat` on terminal read |
+| Exhausted [budgets](fsarchive/limits_test.go) | `ErrLimit` at capture |
+| No free decoder | `ErrLimit` until close, failure or EOF |
+| Source sentinel | Nil code, `EffectNone` and original cause |
+| Source failure during cancellation | Read error and cancel cause retained |
+| Canceled input limit probe | Nil code, `EffectNone` and cancel cause |
+| Canceled gzip or ZIP decoding | Nil code, `EffectNone` and cancel cause |
+
+The archive tests use the core interfaces directly. Mount routing,
+link following, whole-file helpers and cross-domain copy remain in
+their respective [later milestones][roadmap].
+
 ### Directory lifetime after removal
 
 The [shared test](native/directory_lifetime_test.go) reuses a removed
@@ -400,7 +591,7 @@ that the conformance suite detects violations such as shared offsets,
 incorrect sizes and silent data corruption.
 
 Gobra with Silicon checks partial correctness and overflow on 32-bit and
-64-bit integers. The runner checks memory and native implementations in
+64-bit integers. The runner checks memory, archive and native code in
 separate groups against the same public interfaces and [handle
 predicates](verification/handles.gobra). Negative controls must fail at
 the expected line for the expected reason.
@@ -411,6 +602,14 @@ The [models and proof clients](verification/) cover these areas.
   error chains.
 - **Memory** covers lock and map access, lookup and creation, snapshot
   bounds, file contents, offsets, zero-filled growth and refused resizes.
+- **Archives** cover constructor validation, access after close, policy
+  denial, budget and offset arithmetic, capture read sizes, tar alignment
+  and member boundaries. The section read proof checks the exact count,
+  returned bytes and preservation of the unused destination suffix.
+  The [archive client](verification/archive.gobra) assumes the contracts
+  for detecting nil readers and handing off an admitted view.
+  `just verify` also runs [three bit-vector checks](verification/archive.smt2)
+  of narrowing and padding with Z3 and requires three `unsat` results.
 - **Linux and macOS** cover root binding and retention, descriptor handoff,
   cleanup errors, open retries, metadata and I/O bounds. The Darwin proofs
   also check component bounds and UTF-8 validation, regular-file admission,
@@ -420,9 +619,10 @@ The [models and proof clients](verification/) cover these areas.
   UTF-16 and record bounds, directory batches and file methods.
 
 Proofs assume runtime and library contracts, annotated adapters and
-serialized use of each handle. Native syscall semantics, exact descriptor
-lifetimes, Windows routing and ACLs, memory rename atomicity and cache
-publication rely on review and tests.
+serialized use of each handle. Archive parsing, codecs, checksums and
+concurrent backing and decoder lifetimes rely on tests and review.
+The same applies to native syscall semantics, exact descriptor lifetimes,
+Windows routing and ACLs, memory rename atomicity and cache publication.
 
 ### Memory lock cycles
 
@@ -437,13 +637,14 @@ Termination and scheduler fairness remain outside the proof.
 
 ## Planned v1 interfaces
 
-The next [roadmap][roadmap] milestone is 8, covering tar and ZIP.
+The next [roadmap][roadmap] milestone is 9, covering WebDAV.
 The remaining work includes these backends and extensions.
 
-- Read-only tar and ZIP images and an immutable WebDAV export. Each
-  [remote deployment][remote] needs independent binding and failure tests.
-- Restricted views and optional seeking, positioned I/O, identity, atomic
-  publication, durability and locking. Append handles omit `io.WriterAt`.
+- An immutable WebDAV export. Each [remote deployment][remote] needs
+  independent binding and failure tests.
+- Restricted views and wider backend support for seeking, positioned I/O,
+  identity, atomic publication, durability and locking. Append handles
+  omit `io.WriterAt`.
 - [Composite mounts][mounts] with longest-component routing, protected
   ancestors and explicit permission to descend across mounts for removal.
 - [Higher-level helpers][helpers] for resolution, walking, recursive
